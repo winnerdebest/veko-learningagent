@@ -291,3 +291,78 @@ async def build_study_deck_from_image(
         source_text=synth_text[:MAX_SOURCE_CHARS],
         **draft.model_dump(),
     )
+
+
+
+def combine_images_to_pdf(images: list[tuple[bytes, str]]) -> bytes:
+    """Combine multiple slide/note photos into a single multi-page PDF for R2 storage & page rendering."""
+    out_doc = pymupdf.open()
+    try:
+        for img_bytes, mime in images:
+            ext = "png" if "png" in mime else ("webp" if "webp" in mime else "jpeg")
+            img_doc = pymupdf.open(stream=img_bytes, filetype=ext)
+            try:
+                pdf_page_bytes = img_doc.convert_to_pdf()
+                page_doc = pymupdf.open("pdf", pdf_page_bytes)
+                try:
+                    out_doc.insert_pdf(page_doc)
+                finally:
+                    page_doc.close()
+            finally:
+                img_doc.close()
+        return out_doc.tobytes()
+    finally:
+        out_doc.close()
+
+
+async def build_study_deck_from_images(
+    images: list[tuple[bytes, str]],
+    label: str = "notes_photos.pdf",
+) -> StudyDeck:
+    """Build a single StudyDeck from multiple snapped photos of notes or lecture slides."""
+    if not images:
+        raise ValueError("Please provide at least one image.")
+    if len(images) == 1:
+        return await build_study_deck_from_image(images[0][0], label, images[0][1])
+    if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
+        raise RuntimeError(
+            "GEMINI_API_KEY is not configured. Copy backend/.env.example to backend/.env and add your key."
+        )
+
+    page_count = len(images)
+    client = genai.Client(api_key=settings.gemini_api_key)
+    prompt = _build_extraction_prompt(page_count) + (
+        f"\nYou are given {page_count} consecutive photos of lecture slides, whiteboards, or handwritten notes "
+        f"(Page 1 through Page {page_count}). Read all visible text, formulas, and diagrams carefully across all "
+        "pages in order and combine them into one cohesive Study Deck with accurate 1-based page_start/page_end."
+    )
+    contents: list[object] = [prompt]
+    for idx, (img_bytes, mime) in enumerate(images, start=1):
+        contents.append(f"--- Photo Page {idx} ---")
+        contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
+
+    model_used, draft = await _race_models(client, contents)
+
+    for idx, q in enumerate(draft.questions, start=1):
+        if not q.id:
+            q.id = f"q{idx}"
+    for sec in draft.sections:
+        if sec.page_start < 1 or sec.page_start > page_count:
+            sec.page_start = 1
+        if sec.page_end < sec.page_start or sec.page_end > page_count:
+            sec.page_end = sec.page_start
+
+    synth_text = "\n".join(
+        [f"# {draft.title}", *draft.summary]
+        + [f"{s.title}: {s.explanation} {' '.join(s.key_points)}" for s in draft.sections]
+    )
+
+    return StudyDeck(
+        deck_id=uuid.uuid4().hex[:10],
+        filename=label,
+        source_pages=page_count,
+        extraction_mode="multi_image_notes",
+        extraction_model=model_used,
+        source_text=synth_text[:MAX_SOURCE_CHARS],
+        **draft.model_dump(),
+    )

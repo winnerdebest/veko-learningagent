@@ -31,7 +31,9 @@ from app.personas import PERSONAS, VOICE_OPTIONS
 from app.services.gemini_live import run_voice_quiz_session
 from app.services.pdf_extractor import (
     build_study_deck_from_image,
+    build_study_deck_from_images,
     build_study_deck_from_pdf,
+    combine_images_to_pdf,
 )
 from app.store import deck_store, profile_store, user_store
 
@@ -235,6 +237,67 @@ async def upload_pdf(
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"Failed to generate study deck: {exc}"
+        ) from exc
+
+
+@app.post("/api/upload-images", response_model=StudyDeck)
+async def upload_images(
+    files: list[UploadFile] = File(...),
+    user_id: str = Depends(get_current_user_id),
+) -> StudyDeck:
+    if not files:
+        raise HTTPException(status_code=400, detail="Please upload at least one photo.")
+    if len(files) > 15:
+        raise HTTPException(status_code=400, detail="Maximum 15 photos per study deck.")
+
+    images: list[tuple[bytes, str]] = []
+    total_bytes = 0
+    max_bytes = settings.max_pdf_mb * 1024 * 1024
+
+    for f in files:
+        fname = (f.filename or "note.jpg").lower()
+        mime = next(
+            (m for ext, m in IMAGE_EXT_MIME.items() if fname.endswith(ext)),
+            f.content_type if (f.content_type or "").startswith("image/") else "image/jpeg",
+        )
+        data = await f.read()
+        if not data:
+            continue
+        total_bytes += len(data)
+        if total_bytes > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Combined photos exceed the {settings.max_pdf_mb} MB limit.",
+            )
+        images.append((data, mime))
+
+    if not images:
+        raise HTTPException(status_code=400, detail="Uploaded photos were empty.")
+
+    try:
+        label = f"{len(images)}_note_pages.pdf" if len(images) > 1 else (files[0].filename or "note.jpg")
+        deck = await build_study_deck_from_images(images, label=label)
+        if len(images) > 1:
+            combined_pdf = combine_images_to_pdf(images)
+            return deck_store.save(
+                deck,
+                user_id=user_id,
+                file_bytes=combined_pdf,
+                file_mime="application/pdf",
+            )
+        return deck_store.save(
+            deck,
+            user_id=user_id,
+            file_bytes=images[0][0],
+            file_mime=images[0][1],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to generate study deck from photos: {exc}"
         ) from exc
 
 
