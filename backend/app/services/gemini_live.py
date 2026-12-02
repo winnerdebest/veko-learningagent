@@ -5,6 +5,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import types
 
+from app.auth import DEFAULT_DEV_USER_ID
 from app.config import settings
 from app.models import AnswerRecord, QuizScoreState, SessionMode, StudyDeck, TutorVibe
 from app.personas import PERSONAS, build_system_instruction, control_prompt, opening_prompt
@@ -193,6 +194,7 @@ async def run_voice_quiz_session(
     mode: SessionMode = SessionMode.STUDY,
     live_model: str | None = None,
     voice_name: str | None = None,
+    user_id: str = DEFAULT_DEV_USER_ID,
 ) -> None:
     """Bridge a client WebSocket (16kHz PCM in / 24kHz PCM out + JSON) to Gemini Live API."""
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
@@ -209,7 +211,7 @@ async def run_voice_quiz_session(
     persona = PERSONAS[vibe]
     model_name = live_model or settings.live_model
     voice = voice_name or persona.voice_name
-    student_profile = profile_store.get()
+    student_profile = profile_store.get(user_id)
     deck_progress = deck_store.get_progress(deck)
     system_instruction = build_system_instruction(
         deck, vibe, mode, student_profile, deck_progress
@@ -425,6 +427,7 @@ async def run_voice_quiz_session(
                                     elif fc.name == "save_student_profile":
                                         args = fc.args or {}
                                         updated = profile_store.update(
+                                            user_id=user_id,
                                             name=args.get("name", ""),
                                             department=args.get("department", ""),
                                             exam_anxiety=args.get("exam_anxiety", ""),

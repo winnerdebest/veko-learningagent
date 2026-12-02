@@ -1,24 +1,45 @@
 from pathlib import Path
 import pymupdf
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, Response
 
+from app.auth import (
+    DEFAULT_DEV_USER_ID,
+    create_access_token,
+    decode_access_token,
+    get_current_user_id,
+    get_optional_user_id,
+    hash_password,
+    verify_password,
+)
 from app.config import settings
-from app.models import DeckProgress, DeckSummary, SessionMode, StudentProfile, StudyDeck, TutorVibe
+from app.models import (
+    AuthResponse,
+    DeckProgress,
+    DeckSummary,
+    LoginRequest,
+    OnboardingUpdateRequest,
+    RegisterRequest,
+    SessionMode,
+    StudentProfile,
+    StudyDeck,
+    TutorVibe,
+    UserOut,
+)
 from app.personas import PERSONAS, VOICE_OPTIONS
 from app.services.gemini_live import run_voice_quiz_session
 from app.services.pdf_extractor import (
     build_study_deck_from_image,
     build_study_deck_from_pdf,
 )
-from app.store import deck_store, profile_store
+from app.store import deck_store, profile_store, user_store
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 app = FastAPI(
     title="Veko AI Voice Study & Quiz API",
-    version="0.1.0",
+    version="0.2.0",
 )
 
 app.add_middleware(
@@ -40,13 +61,79 @@ async def health() -> dict:
     has_key = bool(
         settings.gemini_api_key and not settings.gemini_api_key.startswith("your_")
     )
+    db_backend = "postgres" if settings.effective_database_url.startswith("postgresql") else "sqlite"
     return {
         "status": "ok",
         "api_key_configured": has_key,
+        "database": db_backend,
+        "r2_configured": settings.r2_configured,
         "extraction_model": settings.extraction_model,
         "live_model": settings.live_model,
-        "saved_decks": len(deck_store.list_summaries()),
+        "saved_decks": deck_store.count_all(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Auth & Onboarding
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/auth/guest", response_model=AuthResponse)
+async def create_guest_session() -> AuthResponse:
+    user = user_store.create_guest()
+    token = create_access_token(user.id)
+    return AuthResponse(token=token, user=user)
+
+
+@app.post("/api/auth/register", response_model=AuthResponse)
+async def register_account(
+    payload: RegisterRequest,
+    current_user_id: str | None = Depends(get_optional_user_id),
+) -> AuthResponse:
+    try:
+        user = user_store.register(
+            email=payload.email,
+            password_hash=hash_password(payload.password),
+            name=payload.name,
+            upgrade_user_id=current_user_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    token = create_access_token(user.id)
+    return AuthResponse(token=token, user=user)
+
+
+@app.post("/api/auth/login", response_model=AuthResponse)
+async def login_account(payload: LoginRequest) -> AuthResponse:
+    row = user_store.get_by_email(payload.email)
+    if not row or not row.password_hash or not verify_password(payload.password, row.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    user = user_store.get(row.id)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    token = create_access_token(user.id)
+    return AuthResponse(token=token, user=user)
+
+
+@app.get("/api/me", response_model=UserOut)
+async def get_me(user_id: str = Depends(get_current_user_id)) -> UserOut:
+    return user_store.ensure_user(user_id)
+
+
+@app.patch("/api/me/onboarding", response_model=UserOut)
+async def update_onboarding(
+    payload: OnboardingUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+) -> UserOut:
+    updates = payload.model_dump(exclude_unset=True)
+    if "onboarding_completed" not in updates:
+        updates["onboarding_completed"] = True
+    return user_store.update_fields(user_id, **updates)
+
+
+# ---------------------------------------------------------------------------
+# Personas, Options & Profile
+# ---------------------------------------------------------------------------
 
 
 @app.get("/api/personas")
@@ -73,14 +160,18 @@ async def session_options() -> dict:
 
 
 @app.get("/api/profile", response_model=StudentProfile)
-async def get_profile() -> StudentProfile:
-    return profile_store.get()
+async def get_profile(user_id: str = Depends(get_current_user_id)) -> StudentProfile:
+    return profile_store.get(user_id)
 
 
 @app.delete("/api/profile", response_model=StudentProfile)
-async def reset_profile() -> StudentProfile:
-    return profile_store.reset()
+async def reset_profile(user_id: str = Depends(get_current_user_id)) -> StudentProfile:
+    return profile_store.reset(user_id)
 
+
+# ---------------------------------------------------------------------------
+# Uploads & Study Decks (Multi-User Scoped + R2 Storage)
+# ---------------------------------------------------------------------------
 
 IMAGE_EXT_MIME = {
     ".jpg": "image/jpeg",
@@ -92,7 +183,10 @@ IMAGE_EXT_MIME = {
 
 @app.post("/api/upload-pdf", response_model=StudyDeck)
 @app.post("/api/upload-material", response_model=StudyDeck)
-async def upload_pdf(file: UploadFile = File(...)) -> StudyDeck:
+async def upload_pdf(
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_current_user_id),
+) -> StudyDeck:
     filename = file.filename or "lecture.pdf"
     lower = filename.lower()
     is_pdf = lower.endswith(".pdf") or file.content_type == "application/pdf"
@@ -120,9 +214,20 @@ async def upload_pdf(file: UploadFile = File(...)) -> StudyDeck:
     try:
         if is_pdf:
             deck = await build_study_deck_from_pdf(raw_bytes, filename)
-            return deck_store.save(deck, pdf_bytes=raw_bytes)
-        deck = await build_study_deck_from_image(raw_bytes, filename, img_mime or "image/jpeg")
-        return deck_store.save(deck)
+            return deck_store.save(
+                deck,
+                user_id=user_id,
+                file_bytes=raw_bytes,
+                file_mime="application/pdf",
+            )
+        mime = img_mime or "image/jpeg"
+        deck = await build_study_deck_from_image(raw_bytes, filename, mime)
+        return deck_store.save(
+            deck,
+            user_id=user_id,
+            file_bytes=raw_bytes,
+            file_mime=mime,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -134,11 +239,22 @@ async def upload_pdf(file: UploadFile = File(...)) -> StudyDeck:
 
 
 @app.get("/api/decks/{deck_id}/pages/{page_num}.png")
-async def render_deck_page(deck_id: str, page_num: int) -> Response:
-    pdf_path = deck_store.get_pdf_path(deck_id)
-    if not pdf_path:
-        raise HTTPException(status_code=404, detail="Original PDF not stored for this deck (re-upload to enable slide view).")
-    doc = pymupdf.open(pdf_path)
+async def render_deck_page(
+    deck_id: str,
+    page_num: int,
+    user_id: str = Depends(get_current_user_id),
+) -> Response:
+    stored = deck_store.get_file_bytes(deck_id, user_id=user_id)
+    if not stored:
+        raise HTTPException(
+            status_code=404,
+            detail="Original file not stored for this deck (re-upload to enable slide view).",
+        )
+    raw_bytes, mime = stored
+    if mime.startswith("image/"):
+        return Response(content=raw_bytes, media_type=mime)
+
+    doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
     try:
         if page_num < 1 or page_num > len(doc):
             raise HTTPException(status_code=404, detail=f"Page {page_num} out of range (1-{len(doc)}).")
@@ -149,39 +265,44 @@ async def render_deck_page(deck_id: str, page_num: int) -> Response:
 
 
 @app.get("/api/decks", response_model=list[DeckSummary])
-async def list_decks() -> list[DeckSummary]:
-    return deck_store.list_summaries()
+async def list_decks(user_id: str = Depends(get_current_user_id)) -> list[DeckSummary]:
+    return deck_store.list_summaries(user_id=user_id)
 
 
 @app.get("/api/decks/{deck_id}", response_model=StudyDeck)
-async def get_deck(deck_id: str) -> StudyDeck:
-    deck = deck_store.get(deck_id)
+async def get_deck(deck_id: str, user_id: str = Depends(get_current_user_id)) -> StudyDeck:
+    deck = deck_store.get(deck_id, user_id=user_id)
     if not deck:
         raise HTTPException(status_code=404, detail="Study deck not found.")
     return deck
 
 
 @app.get("/api/decks/{deck_id}/progress", response_model=DeckProgress)
-async def get_deck_progress(deck_id: str) -> DeckProgress:
-    deck = deck_store.get(deck_id)
+async def get_deck_progress(deck_id: str, user_id: str = Depends(get_current_user_id)) -> DeckProgress:
+    deck = deck_store.get(deck_id, user_id=user_id)
     if not deck:
         raise HTTPException(status_code=404, detail="Study deck not found.")
     return deck_store.get_progress(deck)
 
 
 @app.delete("/api/decks/{deck_id}/progress", response_model=DeckProgress)
-async def reset_deck_progress(deck_id: str) -> DeckProgress:
-    deck = deck_store.get(deck_id)
+async def reset_deck_progress(deck_id: str, user_id: str = Depends(get_current_user_id)) -> DeckProgress:
+    deck = deck_store.get(deck_id, user_id=user_id)
     if not deck:
         raise HTTPException(status_code=404, detail="Study deck not found.")
     return deck_store.reset_progress(deck)
 
 
 @app.delete("/api/decks/{deck_id}")
-async def delete_deck(deck_id: str) -> dict:
-    if not deck_store.delete(deck_id):
+async def delete_deck(deck_id: str, user_id: str = Depends(get_current_user_id)) -> dict:
+    if not deck_store.delete(deck_id, user_id=user_id):
         raise HTTPException(status_code=404, detail="Study deck not found.")
     return {"deleted": deck_id}
+
+
+# ---------------------------------------------------------------------------
+# Voice Study Session WebSocket
+# ---------------------------------------------------------------------------
 
 
 @app.websocket("/ws/voice-quiz")
@@ -193,9 +314,19 @@ async def voice_quiz_ws(
     mode: SessionMode = Query(SessionMode.STUDY),
     model: str | None = Query(None),
     voice: str | None = Query(None),
+    token: str | None = Query(None),
 ) -> None:
     await websocket.accept()
-    deck = deck_store.get(deck_id)
+    if token:
+        user_id = decode_access_token(token)
+        if not user_id:
+            await websocket.send_json({"type": "error", "message": "Invalid or expired auth token."})
+            await websocket.close(code=1008)
+            return
+    else:
+        user_id = DEFAULT_DEV_USER_ID
+
+    deck = deck_store.get(deck_id, user_id=user_id)
     if not deck:
         await websocket.send_json({"type": "error", "message": f"Deck '{deck_id}' not found."})
         await websocket.close(code=1008)
@@ -207,7 +338,7 @@ async def voice_quiz_ws(
     if voice and voice not in VOICE_OPTIONS:
         voice = None
 
-    await run_voice_quiz_session(websocket, deck, vibe, mode, model, voice)
+    await run_voice_quiz_session(websocket, deck, vibe, mode, model, voice, user_id=user_id)
 
 
 @app.get("/test-voice", include_in_schema=False)

@@ -1,83 +1,370 @@
 import json
+import mimetypes
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from app.config import settings
+from typing import Callable
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.auth import DEFAULT_DEV_USER_ID
+from app.db import DeckProgressRow, DeckRow, SessionLocal, UserRow, build_engine, init_db
 from app.models import (
     DeckProgress,
     DeckSummary,
+    KeyConcept,
+    QuizQuestion,
     SectionProgress,
     SectionStatus,
     StudentProfile,
     StudyDeck,
+    StudySection,
+    UserOut,
 )
+from app.services.storage import StorageService, storage_service
+
+
+def _row_to_user_out(row: UserRow) -> UserOut:
+    return UserOut(
+        id=row.id,
+        email=row.email,
+        is_guest=row.is_guest,
+        name=row.name,
+        country=row.country,
+        exam_system=row.exam_system,
+        education_level=row.education_level,
+        department=row.department,
+        default_vibe=row.default_vibe,
+        study_struggle=row.study_struggle,
+        next_exam_date=row.next_exam_date,
+        exam_anxiety=row.exam_anxiety,
+        prior_familiarity=row.prior_familiarity,
+        exam_timing=row.exam_timing,
+        notes=row.notes,
+        theme_preference=row.theme_preference,
+        onboarding_completed=row.onboarding_completed,
+        created_at=row.created_at,
+    )
+
+
+def _row_to_student_profile(row: UserRow) -> StudentProfile:
+    return StudentProfile(
+        name=row.name,
+        country=row.country,
+        exam_system=row.exam_system,
+        education_level=row.education_level,
+        department=row.department,
+        default_vibe=row.default_vibe,
+        study_struggle=row.study_struggle,
+        next_exam_date=row.next_exam_date,
+        exam_anxiety=row.exam_anxiety,
+        prior_familiarity=row.prior_familiarity,
+        exam_timing=row.exam_timing,
+        notes=row.notes,
+        theme_preference=row.theme_preference,
+        onboarding_completed=row.onboarding_completed,
+    )
+
+
+def _row_to_deck(row: DeckRow) -> StudyDeck:
+    return StudyDeck(
+        deck_id=row.id,
+        user_id=row.user_id,
+        title=row.title,
+        filename=row.filename,
+        source_pages=row.source_pages,
+        extraction_mode=row.extraction_mode,
+        extraction_model=row.extraction_model,
+        summary=json.loads(row.summary_json or "[]"),
+        sections=[StudySection.model_validate(s) for s in json.loads(row.sections_json or "[]")],
+        key_concepts=[KeyConcept.model_validate(c) for c in json.loads(row.key_concepts_json or "[]")],
+        questions=[QuizQuestion.model_validate(q) for q in json.loads(row.questions_json or "[]")],
+        source_text=row.source_text or "",
+        file_key=row.file_key,
+        file_mime=row.file_mime,
+        created_at=row.created_at,
+    )
+
+
+class UserStore:
+    """Multi-user account & onboarding store backed by Postgres (or local SQLite)."""
+
+    def __init__(self, session_factory: Callable[[], Session] = SessionLocal) -> None:
+        self._session_factory = session_factory
+
+    def ensure_user(self, user_id: str) -> UserOut:
+        with self._session_factory() as db:
+            row = db.get(UserRow, user_id)
+            if row is None:
+                row = UserRow(id=user_id, is_guest=True)
+                db.add(row)
+                db.commit()
+                db.refresh(row)
+            return _row_to_user_out(row)
+
+    def create_guest(self) -> UserOut:
+        user_id = uuid.uuid4().hex
+        with self._session_factory() as db:
+            row = UserRow(id=user_id, is_guest=True)
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            return _row_to_user_out(row)
+
+    def get(self, user_id: str) -> UserOut | None:
+        with self._session_factory() as db:
+            row = db.get(UserRow, user_id)
+            return _row_to_user_out(row) if row else None
+
+    def get_by_email(self, email: str) -> UserRow | None:
+        clean = email.strip().lower()
+        with self._session_factory() as db:
+            return db.scalar(select(UserRow).where(UserRow.email == clean))
+
+    def register(
+        self,
+        email: str,
+        password_hash: str,
+        name: str = "",
+        upgrade_user_id: str | None = None,
+    ) -> UserOut:
+        clean = email.strip().lower()
+        with self._session_factory() as db:
+            existing = db.scalar(select(UserRow).where(UserRow.email == clean))
+            if existing is not None:
+                raise ValueError("An account with this email already exists.")
+
+            row: UserRow | None = None
+            if upgrade_user_id:
+                candidate = db.get(UserRow, upgrade_user_id)
+                if candidate and candidate.is_guest and not candidate.email:
+                    row = candidate
+
+            if row is None:
+                row = UserRow(id=uuid.uuid4().hex)
+                db.add(row)
+
+            row.email = clean
+            row.password_hash = password_hash
+            row.is_guest = False
+            if name.strip():
+                row.name = name.strip()
+            row.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(row)
+            return _row_to_user_out(row)
+
+    def update_fields(self, user_id: str, **kwargs) -> UserOut:
+        allowed = {
+            "name",
+            "country",
+            "exam_system",
+            "education_level",
+            "department",
+            "default_vibe",
+            "study_struggle",
+            "next_exam_date",
+            "exam_anxiety",
+            "prior_familiarity",
+            "exam_timing",
+            "notes",
+            "theme_preference",
+            "onboarding_completed",
+        }
+        with self._session_factory() as db:
+            row = db.get(UserRow, user_id)
+            if row is None:
+                row = UserRow(id=user_id, is_guest=True)
+                db.add(row)
+            for k, v in kwargs.items():
+                if k not in allowed or v is None:
+                    continue
+                if isinstance(v, bool):
+                    setattr(row, k, v)
+                else:
+                    val = str(v).strip()
+                    if val:
+                        setattr(row, k, val)
+            row.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(row)
+            return _row_to_user_out(row)
+
+    def get_profile(self, user_id: str = DEFAULT_DEV_USER_ID) -> StudentProfile:
+        with self._session_factory() as db:
+            row = db.get(UserRow, user_id)
+            if row is None:
+                return StudentProfile()
+            return _row_to_student_profile(row)
+
+    def update_profile(self, user_id: str = DEFAULT_DEV_USER_ID, **kwargs) -> StudentProfile:
+        user = self.update_fields(user_id, **kwargs)
+        return StudentProfile(**user.model_dump(include=set(StudentProfile.model_fields.keys())))
+
+    def reset_profile(self, user_id: str = DEFAULT_DEV_USER_ID) -> StudentProfile:
+        with self._session_factory() as db:
+            row = db.get(UserRow, user_id)
+            if row is not None:
+                row.name = ""
+                row.country = ""
+                row.exam_system = ""
+                row.education_level = ""
+                row.department = ""
+                row.default_vibe = "chill"
+                row.study_struggle = ""
+                row.next_exam_date = ""
+                row.exam_anxiety = ""
+                row.prior_familiarity = ""
+                row.exam_timing = ""
+                row.notes = ""
+                row.onboarding_completed = False
+                row.updated_at = datetime.now(timezone.utc)
+                db.commit()
+        return StudentProfile()
 
 
 class DeckStore:
-    """In-memory deck store backed by local JSON files for fast prototyping."""
+    """Multi-user deck & progress store backed by Postgres/SQLite + Cloudflare R2."""
 
-    def __init__(self, data_dir: Path | None = None) -> None:
-        self._data_dir = data_dir or settings.data_dir
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        self._decks: dict[str, StudyDeck] = {}
-        self._load_existing()
-
-    def _load_existing(self) -> None:
-        for path in sorted(self._data_dir.glob("*.json")):
-            if path.name.endswith(".progress.json"):
-                continue
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                deck = StudyDeck.model_validate(raw)
-                self._decks[deck.deck_id] = deck
-            except Exception:
-                # Skip corrupt local dev files rather than crashing startup
-                continue
-
-    def save(self, deck: StudyDeck, pdf_bytes: bytes | None = None) -> StudyDeck:
-        self._decks[deck.deck_id] = deck
-        file_path = self._data_dir / f"{deck.deck_id}.json"
-        file_path.write_text(deck.model_dump_json(indent=2), encoding="utf-8")
-        if pdf_bytes:
-            (self._data_dir / f"{deck.deck_id}.pdf").write_bytes(pdf_bytes)
-        return deck
-
-    def get_pdf_path(self, deck_id: str) -> Path | None:
-        pdf_path = self._data_dir / f"{deck_id}.pdf"
-        return pdf_path if pdf_path.exists() else None
-
-    def get(self, deck_id: str) -> StudyDeck | None:
-        return self._decks.get(deck_id)
-
-    def list_summaries(self) -> list[DeckSummary]:
-        ordered = sorted(
-            self._decks.values(),
-            key=lambda d: d.created_at,
-            reverse=True,
-        )
-        return [
-            DeckSummary(
-                deck_id=d.deck_id,
-                title=d.title,
-                filename=d.filename,
-                source_pages=d.source_pages,
-                section_count=len(d.sections),
-                question_count=len(d.questions),
-                created_at=d.created_at,
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        session_factory: Callable[[], Session] | None = None,
+        storage: StorageService | None = None,
+    ) -> None:
+        if session_factory is not None:
+            self._session_factory = session_factory
+            self._storage = storage or storage_service
+        elif data_dir is not None:
+            # Isolated SQLite + local storage for unit tests passing tmp_path
+            data_dir.mkdir(parents=True, exist_ok=True)
+            test_engine = build_engine(f"sqlite:///{(data_dir / 'test_veko.db').as_posix()}")
+            init_db(test_engine)
+            self._session_factory = sessionmaker(
+                bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False
             )
-            for d in ordered
-        ]
+            self._storage = storage or StorageService(local_dir=data_dir / "uploads", force_local=True)
+        else:
+            self._session_factory = SessionLocal
+            self._storage = storage or storage_service
 
-    def delete(self, deck_id: str) -> bool:
-        existed = deck_id in self._decks
-        self._decks.pop(deck_id, None)
-        for suffix in (".json", ".pdf", ".progress.json"):
-            file_path = self._data_dir / f"{deck_id}{suffix}"
-            if file_path.exists():
-                file_path.unlink()
-        return existed
+    def _ensure_owner(self, db: Session, user_id: str) -> None:
+        if db.get(UserRow, user_id) is None:
+            db.add(UserRow(id=user_id, is_guest=True))
+            db.flush()
 
-    def _progress_path(self, deck_id: str) -> Path:
-        return self._data_dir / f"{deck_id}.progress.json"
+    def save(
+        self,
+        deck: StudyDeck,
+        pdf_bytes: bytes | None = None,
+        user_id: str = DEFAULT_DEV_USER_ID,
+        file_bytes: bytes | None = None,
+        file_mime: str | None = None,
+    ) -> StudyDeck:
+        owner_id = user_id or deck.user_id or DEFAULT_DEV_USER_ID
+        raw_bytes = file_bytes if file_bytes is not None else pdf_bytes
+        mime = file_mime or ("application/pdf" if pdf_bytes is not None else None)
+        file_key = deck.file_key
+
+        if raw_bytes:
+            ext = Path(deck.filename).suffix.lower()
+            if not ext and mime:
+                ext = mimetypes.guess_extension(mime) or ""
+            if not ext:
+                ext = ".pdf" if mime == "application/pdf" else ".bin"
+            file_key = f"uploads/{owner_id}/{deck.deck_id}{ext}"
+            self._storage.upload_bytes(file_key, raw_bytes, content_type=mime or "application/octet-stream")
+
+        with self._session_factory() as db:
+            self._ensure_owner(db, owner_id)
+            row = db.get(DeckRow, deck.deck_id)
+            if row is None:
+                row = DeckRow(id=deck.deck_id, user_id=owner_id)
+                db.add(row)
+            row.user_id = owner_id
+            row.title = deck.title
+            row.filename = deck.filename
+            row.source_pages = deck.source_pages
+            row.extraction_mode = deck.extraction_mode
+            row.extraction_model = deck.extraction_model
+            row.summary_json = json.dumps(deck.summary)
+            row.sections_json = json.dumps([s.model_dump() for s in deck.sections])
+            row.key_concepts_json = json.dumps([c.model_dump() for c in deck.key_concepts])
+            row.questions_json = json.dumps([q.model_dump() for q in deck.questions])
+            row.source_text = deck.source_text
+            if file_key:
+                row.file_key = file_key
+            if mime:
+                row.file_mime = mime
+            row.created_at = deck.created_at
+            db.commit()
+            db.refresh(row)
+            return _row_to_deck(row)
+
+    def get(self, deck_id: str, user_id: str | None = None) -> StudyDeck | None:
+        with self._session_factory() as db:
+            row = db.get(DeckRow, deck_id)
+            if row is None:
+                return None
+            if user_id and row.user_id != user_id:
+                return None
+            return _row_to_deck(row)
+
+    def get_file_bytes(self, deck_id: str, user_id: str | None = None) -> tuple[bytes, str] | None:
+        with self._session_factory() as db:
+            row = db.get(DeckRow, deck_id)
+            if row is None:
+                return None
+            if user_id and row.user_id != user_id:
+                return None
+            if not row.file_key:
+                return None
+            data = self._storage.download_bytes(row.file_key)
+            if data is None:
+                return None
+            return data, (row.file_mime or "application/pdf")
+
+    def list_summaries(self, user_id: str | None = None) -> list[DeckSummary]:
+        with self._session_factory() as db:
+            stmt = select(DeckRow).order_by(DeckRow.created_at.desc())
+            if user_id:
+                stmt = stmt.where(DeckRow.user_id == user_id)
+            rows = db.scalars(stmt).all()
+            return [
+                DeckSummary(
+                    deck_id=r.id,
+                    title=r.title,
+                    filename=r.filename,
+                    source_pages=r.source_pages,
+                    section_count=len(json.loads(r.sections_json or "[]")),
+                    question_count=len(json.loads(r.questions_json or "[]")),
+                    created_at=r.created_at,
+                )
+                for r in rows
+            ]
+
+    def count_all(self) -> int:
+        with self._session_factory() as db:
+            return len(db.scalars(select(DeckRow.id)).all())
+
+    def delete(self, deck_id: str, user_id: str | None = None) -> bool:
+        with self._session_factory() as db:
+            row = db.get(DeckRow, deck_id)
+            if row is None:
+                return False
+            if user_id and row.user_id != user_id:
+                return False
+            file_key = row.file_key
+            # Remove progress explicitly for SQLite setups where FK cascade may not be enabled
+            prog = db.scalar(select(DeckProgressRow).where(DeckProgressRow.deck_id == deck_id))
+            if prog is not None:
+                db.delete(prog)
+            db.delete(row)
+            db.commit()
+        if file_key:
+            self._storage.delete_object(file_key)
+        return True
 
     def _default_progress(self, deck: StudyDeck) -> DeckProgress:
         sections = [
@@ -99,13 +386,22 @@ class DeckStore:
         )
 
     def get_progress(self, deck: StudyDeck) -> DeckProgress:
-        path = self._progress_path(deck.deck_id)
-        if path.exists():
+        with self._session_factory() as db:
+            row = db.scalar(select(DeckProgressRow).where(DeckProgressRow.deck_id == deck.deck_id))
+            if row is None:
+                return self._default_progress(deck)
             try:
-                return DeckProgress.model_validate_json(path.read_text(encoding="utf-8"))
+                sections = [SectionProgress.model_validate(s) for s in json.loads(row.sections_json or "[]")]
+                return DeckProgress(
+                    deck_id=row.deck_id,
+                    current_section=row.current_section,
+                    total_sections=row.total_sections,
+                    completion_pct=row.completion_pct,
+                    sections=sections,
+                    updated_at=row.updated_at,
+                )
             except Exception:
-                pass
-        return self._default_progress(deck)
+                return self._default_progress(deck)
 
     def update_progress(
         self,
@@ -125,7 +421,6 @@ class DeckStore:
             by_idx[mark_section_index].status = valid_statuses[mark_status]
 
         if current_section_index and current_section_index in by_idx:
-            # If moving away from a previous in_progress section without an explicit mark, mark it covered
             prev = progress.current_section
             if (
                 prev
@@ -149,18 +444,34 @@ class DeckStore:
             else 0
         )
         progress.updated_at = datetime.now(timezone.utc)
-        self._progress_path(deck.deck_id).write_text(progress.model_dump_json(indent=2), encoding="utf-8")
+
+        owner_id = deck.user_id or DEFAULT_DEV_USER_ID
+        with self._session_factory() as db:
+            self._ensure_owner(db, owner_id)
+            row = db.scalar(select(DeckProgressRow).where(DeckProgressRow.deck_id == deck.deck_id))
+            if row is None:
+                row = DeckProgressRow(deck_id=deck.deck_id, user_id=owner_id)
+                db.add(row)
+            row.current_section = progress.current_section
+            row.total_sections = progress.total_sections
+            row.completion_pct = progress.completion_pct
+            row.sections_json = json.dumps([s.model_dump(mode="json") for s in progress.sections])
+            row.updated_at = progress.updated_at
+            db.commit()
+
         return progress
 
     def reset_progress(self, deck: StudyDeck) -> DeckProgress:
-        path = self._progress_path(deck.deck_id)
-        if path.exists():
-            path.unlink()
+        with self._session_factory() as db:
+            row = db.scalar(select(DeckProgressRow).where(DeckProgressRow.deck_id == deck.deck_id))
+            if row is not None:
+                db.delete(row)
+                db.commit()
         return self._default_progress(deck)
 
     def search_deck_text(self, deck_id: str, query: str, max_chars: int = 3500) -> str:
         """Return the most relevant page snippets from a deck's full source_text."""
-        deck = self._decks.get(deck_id)
+        deck = self.get(deck_id)
         if not deck or not deck.source_text:
             return "No raw PDF text available for this deck."
 
@@ -197,39 +508,22 @@ class DeckStore:
 
 
 class ProfileStore:
-    """Persists the student's profile locally so Veko remembers who they are across sessions."""
+    """Backwards-compatible facade delegating to UserStore for a given user_id."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        self._path = path or (settings.data_dir.parent / "student_profile.json")
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._profile = self._load()
+    def __init__(self, users: UserStore) -> None:
+        self._users = users
 
-    def _load(self) -> StudentProfile:
-        if self._path.exists():
-            try:
-                return StudentProfile.model_validate_json(self._path.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-        return StudentProfile()
+    def get(self, user_id: str = DEFAULT_DEV_USER_ID) -> StudentProfile:
+        return self._users.get_profile(user_id)
 
-    def get(self) -> StudentProfile:
-        return self._profile
+    def update(self, user_id: str = DEFAULT_DEV_USER_ID, **kwargs) -> StudentProfile:
+        return self._users.update_profile(user_id, **kwargs)
 
-    def update(self, **kwargs: str) -> StudentProfile:
-        data = self._profile.model_dump()
-        for k, v in kwargs.items():
-            if k in data and v is not None and str(v).strip():
-                data[k] = str(v).strip()
-        self._profile = StudentProfile.model_validate(data)
-        self._path.write_text(self._profile.model_dump_json(indent=2), encoding="utf-8")
-        return self._profile
-
-    def reset(self) -> StudentProfile:
-        self._profile = StudentProfile()
-        if self._path.exists():
-            self._path.unlink()
-        return self._profile
+    def reset(self, user_id: str = DEFAULT_DEV_USER_ID) -> StudentProfile:
+        return self._users.reset_profile(user_id)
 
 
+init_db()
+user_store = UserStore()
 deck_store = DeckStore()
-profile_store = ProfileStore()
+profile_store = ProfileStore(user_store)

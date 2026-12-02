@@ -189,11 +189,26 @@ def build_system_instruction(
     else:
         source_block = raw_text or "(no raw text available, use the outline above)"
 
-    if profile and (profile.name or profile.department):
+    if profile and (profile.name or profile.department or profile.onboarding_completed):
+        parts = [f"Name={profile.name or 'unknown'}"]
+        if profile.department:
+            parts.append(f"Department/Major={profile.department}")
+        if profile.education_level:
+            parts.append(f"Level={profile.education_level}")
+        if profile.country:
+            parts.append(f"Country={profile.country}")
+        if profile.exam_system:
+            parts.append(f"Exam System={profile.exam_system}")
+        if profile.study_struggle:
+            parts.append(f"Main Struggle={profile.study_struggle}")
+        if profile.next_exam_date:
+            parts.append(f"Next Exam={profile.next_exam_date}")
+        if profile.notes:
+            parts.append(f"Past Notes={profile.notes}")
         profile_block = (
-            f"Known student info: Name={profile.name or 'unknown'}, "
-            f"Department/Major={profile.department or 'unknown'}, "
-            f"Past notes={profile.notes or 'none'}."
+            "Known student info (from onboarding/previous chats—do NOT re-ask these): "
+            + ", ".join(parts)
+            + "."
         )
     else:
         profile_block = "No profile yet—you haven't met this student yet! Ask their name & department naturally first."

@@ -78,6 +78,7 @@ class StudyDeckDraft(BaseModel):
 
 class StudyDeck(StudyDeckDraft):
     deck_id: str
+    user_id: str = ""
     filename: str
     source_pages: int
     extraction_mode: str = "text"
@@ -86,6 +87,8 @@ class StudyDeck(StudyDeckDraft):
         default="",
         description="Raw text from the PDF so the tutor can teach directly from the material.",
     )
+    file_key: str | None = None
+    file_mime: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -117,11 +120,59 @@ class QuizScoreState(BaseModel):
 
 class StudentProfile(BaseModel):
     name: str = ""
+    country: str = ""
+    exam_system: str = ""
+    education_level: str = ""
     department: str = ""
+    default_vibe: str = "chill"
+    study_struggle: str = ""
+    next_exam_date: str = ""
     exam_anxiety: str = ""          # e.g. "chilling", "nervous", "terrified"
     prior_familiarity: str = ""     # e.g. "cold", "skimmed", "studied"
     exam_timing: str = ""           # e.g. "tomorrow morning", "next week"
     notes: str = ""                 # any extra personal context Veko picked up
+    theme_preference: str = "paper"
+    onboarding_completed: bool = False
+
+
+class UserOut(StudentProfile):
+    id: str
+    email: str | None = None
+    is_guest: bool = True
+    created_at: datetime
+
+
+class AuthResponse(BaseModel):
+    token: str
+    user: UserOut
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=6, max_length=128)
+    name: str = ""
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class OnboardingUpdateRequest(BaseModel):
+    name: str | None = None
+    country: str | None = None
+    exam_system: str | None = None
+    education_level: str | None = None
+    department: str | None = None
+    default_vibe: str | None = None
+    study_struggle: str | None = None
+    next_exam_date: str | None = None
+    exam_anxiety: str | None = None
+    prior_familiarity: str | None = None
+    exam_timing: str | None = None
+    notes: str | None = None
+    theme_preference: str | None = None
+    onboarding_completed: bool | None = None
 
 
 class SectionStatus(str, Enum):
@@ -147,4 +198,3 @@ class DeckProgress(BaseModel):
     completion_pct: int = 0
     sections: list[SectionProgress] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-

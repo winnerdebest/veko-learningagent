@@ -130,3 +130,97 @@ def test_deck_progress_tracks_jumps_and_persistence(tmp_path) -> None:
     assert reloaded.current_section == 4
     assert reloaded.completion_pct == 25
     assert reloaded.sections[0].status == SectionStatus.MASTERED
+
+
+
+def test_guest_onboarding_and_account_upgrade() -> None:
+    import uuid
+
+    # 1. Create guest session
+    guest_resp = client.post("/api/auth/guest")
+    assert guest_resp.status_code == 200
+    guest_data = guest_resp.json()
+    token = guest_data["token"]
+    user_id = guest_data["user"]["id"]
+    assert guest_data["user"]["is_guest"] is True
+    assert guest_data["user"]["onboarding_completed"] is False
+
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 2. Save onboarding answers
+    ob_resp = client.patch(
+        "/api/me/onboarding",
+        headers=headers,
+        json={
+            "name": "Ada",
+            "country": "Nigeria",
+            "exam_system": "WAEC / University",
+            "education_level": "Undergraduate",
+            "department": "Computer Science",
+            "default_vibe": "savage",
+            "study_struggle": "Cramming night before",
+            "theme_preference": "dark",
+        },
+    )
+    assert ob_resp.status_code == 200
+    ob_user = ob_resp.json()
+    assert ob_user["id"] == user_id
+    assert ob_user["name"] == "Ada"
+    assert ob_user["department"] == "Computer Science"
+    assert ob_user["onboarding_completed"] is True
+
+    # 3. Verify GET /api/me returns the saved profile
+    me_resp = client.get("/api/me", headers=headers)
+    assert me_resp.status_code == 200
+    assert me_resp.json()["country"] == "Nigeria"
+
+    # 4. Upgrade guest account to email + password (preserving same user ID & onboarding)
+    email = f"ada-{uuid.uuid4().hex[:8]}@example.com"
+    reg_resp = client.post(
+        "/api/auth/register",
+        headers=headers,
+        json={"email": email, "password": "secretpassword123"},
+    )
+    assert reg_resp.status_code == 200
+    reg_data = reg_resp.json()
+    assert reg_data["user"]["id"] == user_id
+    assert reg_data["user"]["is_guest"] is False
+    assert reg_data["user"]["onboarding_completed"] is True
+
+    # 5. Login with email + password
+    login_resp = client.post(
+        "/api/auth/login",
+        json={"email": email, "password": "secretpassword123"},
+    )
+    assert login_resp.status_code == 200
+    assert login_resp.json()["user"]["id"] == user_id
+
+
+def test_multi_user_deck_isolation() -> None:
+    import uuid
+    from app.models import StudyDeck
+    from app.store import deck_store
+
+    u1 = client.post("/api/auth/guest").json()
+    u2 = client.post("/api/auth/guest").json()
+    h1 = {"Authorization": f"Bearer {u1['token']}"}
+    h2 = {"Authorization": f"Bearer {u2['token']}"}
+
+    deck_id = f"iso-{uuid.uuid4().hex[:8]}"
+    deck_store.save(
+        StudyDeck(
+            deck_id=deck_id,
+            filename="u1.pdf",
+            source_pages=1,
+            title="User 1 Secret Notes",
+            summary=["only for user 1"],
+        ),
+        user_id=u1["user"]["id"],
+    )
+
+    try:
+        assert client.get(f"/api/decks/{deck_id}", headers=h1).status_code == 200
+        assert client.get(f"/api/decks/{deck_id}", headers=h2).status_code == 404
+        assert client.delete(f"/api/decks/{deck_id}", headers=h2).status_code == 404
+    finally:
+        assert client.delete(f"/api/decks/{deck_id}", headers=h1).status_code == 200

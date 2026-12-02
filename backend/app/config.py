@@ -25,10 +25,45 @@ class Settings(BaseSettings):
     max_pdf_mb: int = 20
     data_dir: Path = BACKEND_ROOT / ".data" / "decks"
 
+    # Database (Postgres on Render, local SQLite fallback when unset)
+    database_url: str = ""
+
+    # Auth / JWT
+    jwt_secret: str = "veko-dev-secret-change-in-production"
+    jwt_expire_days: int = 90
+
+    # Cloudflare R2 Object Storage (S3-compatible)
+    r2_endpoint_url: str = ""
+    r2_bucket_name: str = "veko-uploads"
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+
     @property
     def live_models(self) -> list[str]:
         opts = [m.strip() for m in self.live_model_options.split(",") if m.strip()]
         return list(dict.fromkeys([self.live_model, *opts]))
+
+    @property
+    def effective_database_url(self) -> str:
+        raw = self.database_url.strip()
+        if not raw:
+            db_path = self.data_dir.parent / "veko.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            return f"sqlite:///{db_path.as_posix()}"
+        if raw.startswith("postgres://"):
+            return "postgresql+psycopg://" + raw[len("postgres://") :]
+        if raw.startswith("postgresql://") and "+psycopg" not in raw:
+            return "postgresql+psycopg://" + raw[len("postgresql://") :]
+        return raw
+
+    @property
+    def r2_configured(self) -> bool:
+        return bool(
+            self.r2_endpoint_url.strip()
+            and self.r2_bucket_name.strip()
+            and self.r2_access_key_id.strip()
+            and self.r2_secret_access_key.strip()
+        )
 
 
 settings = Settings()

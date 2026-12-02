@@ -1,0 +1,107 @@
+from datetime import datetime, timezone
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+from app.config import settings
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class UserRow(Base):
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    email: Mapped[str | None] = mapped_column(String(255), unique=True, index=True, nullable=True)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    is_guest: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    # Onboarding & profile fields
+    name: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    country: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    exam_system: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    education_level: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    department: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    default_vibe: Mapped[str] = mapped_column(String(32), default="chill", nullable=False)
+    study_struggle: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    next_exam_date: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    exam_anxiety: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    prior_familiarity: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    exam_timing: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    theme_preference: Mapped[str] = mapped_column(String(32), default="paper", nullable=False)
+    onboarding_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class DeckRow(Base):
+    __tablename__ = "decks"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_pages: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    extraction_mode: Mapped[str] = mapped_column(String(64), default="text", nullable=False)
+    extraction_model: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+
+    summary_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    sections_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    key_concepts_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    questions_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    source_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+    # Cloudflare R2 object key + MIME type
+    file_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    file_mime: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class DeckProgressRow(Base):
+    __tablename__ = "deck_progress"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    deck_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("decks.id", ondelete="CASCADE"), unique=True, index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    current_section: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_sections: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    completion_pct: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    sections_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    score_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+def build_engine(database_url: str | None = None):
+    url = database_url or settings.effective_database_url
+    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+
+
+engine = build_engine()
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+def init_db(target_engine=None) -> None:
+    Base.metadata.create_all(bind=target_engine or engine)
+
+
+def get_session() -> Session:
+    return SessionLocal()
