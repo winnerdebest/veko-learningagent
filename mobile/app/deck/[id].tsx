@@ -1,0 +1,519 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import * as Haptics from 'expo-haptics';
+import {
+  BookOpen,
+  Check,
+  ChevronLeft,
+  Coffee,
+  Flame,
+  Mic,
+  RotateCcw,
+  Zap,
+} from 'lucide-react-native';
+
+import { api, DeckProgress, StudyDeck, TutorVibe } from '@/api/client';
+import { GroupedCard } from '@/components/ui/GroupedCard';
+import { SpringButton } from '@/components/ui/SpringButton';
+import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
+import { useAuth } from '@/context/AuthContext';
+import { useTheme } from '@/theme/ThemeProvider';
+import { RADII } from '@/theme/tokens';
+
+const VIBE_OPTIONS: { id: TutorVibe; label: string; icon: typeof Coffee }[] = [
+  { id: 'chill', label: 'Chill', icon: Coffee },
+  { id: 'savage', label: 'Savage', icon: Flame },
+  { id: 'brainrot', label: 'Brainrot', icon: Zap },
+];
+
+export default function DeckDetailScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const router = useRouter();
+  const { colors } = useTheme();
+  const { token, user } = useAuth();
+
+  const [deck, setDeck] = useState<StudyDeck | null>(null);
+  const [progress, setProgress] = useState<DeckProgress | null>(null);
+  const [vibe, setVibe] = useState<TutorVibe>(user?.default_vibe || 'chill');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    if (!token || !id) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const [d, p] = await Promise.all([
+        api.getDeck(token, id),
+        api.getDeckProgress(token, id),
+      ]);
+      setDeck(d);
+      setProgress(p);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load study deck.');
+    } finally {
+      setLoading(false);
+    }
+  }, [id, token]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const handleResetProgress = async () => {
+    if (!token || !id) return;
+    Haptics.selectionAsync().catch(() => {});
+    try {
+      const fresh = await api.resetDeckProgress(token, id);
+      setProgress(fresh);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleStartSession = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    if (!id) return;
+    router.push({
+      pathname: '/session/[id]',
+      params: { id, vibe, title: deck?.title || 'Study Session' },
+    });
+  };
+
+  const statusByIndex = new Map(
+    (progress?.sections || []).map((s) => [s.index, s.status])
+  );
+
+  return (
+    <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
+      {/* iOS Top Navigation */}
+      <View style={styles.navBar}>
+        <Pressable
+          onPress={() => {
+            Haptics.selectionAsync().catch(() => {});
+            router.back();
+          }}
+          hitSlop={12}
+          style={[styles.navBtn, { backgroundColor: colors.surface }]}
+        >
+          <ChevronLeft size={21} color={colors.ink} strokeWidth={2} />
+        </Pressable>
+
+        <Text style={[styles.navTitle, { color: colors.ink }]} numberOfLines={1}>
+          {deck?.title || 'Study Deck'}
+        </Text>
+
+        <Pressable
+          onPress={handleResetProgress}
+          hitSlop={12}
+          style={[styles.navBtn, { backgroundColor: colors.surface }]}
+        >
+          <RotateCcw size={17} color={colors.inkSecondary} strokeWidth={2} />
+        </Pressable>
+      </View>
+
+      {loading ? (
+        <View style={styles.center}>
+          <ActivityIndicator color={colors.accent} size="large" />
+        </View>
+      ) : error || !deck ? (
+        <View style={styles.center}>
+          <Text style={[styles.errText, { color: colors.inkSecondary }]}>
+            {error || 'Study deck not found.'}
+          </Text>
+          <SpringButton label="Go Back" onPress={() => router.back()} style={{ marginTop: 16 }} />
+        </View>
+      ) : (
+        <>
+          <ScrollView
+            contentContainerStyle={styles.scrollContent}
+            showsVerticalScrollIndicator={false}
+          >
+            {/* Unified Voice Session Card */}
+            <GroupedCard style={styles.sessionCard}>
+              <View style={styles.sessionTop}>
+                <VekoCompanion mood={vibe as VekoMood} size={66} speaking />
+                <View style={styles.flex}>
+                  <Text style={[styles.eyebrow, { color: colors.accent }]}>
+                    {deck.source_pages} {deck.source_pages === 1 ? 'PAGE' : 'PAGES'} ·{' '}
+                    {deck.sections.length} SECTIONS
+                  </Text>
+                  <Text style={[styles.deckHeadline, { color: colors.ink }]}>
+                    {deck.title}
+                  </Text>
+                </View>
+              </View>
+
+              {/* Progress Bar */}
+              <View style={styles.progressRow}>
+                <View style={[styles.progressTrack, { backgroundColor: colors.surfaceSubtle }]}>
+                  <View
+                    style={[
+                      styles.progressFill,
+                      {
+                        backgroundColor: colors.accent,
+                        width: `${progress?.completion_pct || 0}%`,
+                      },
+                    ]}
+                  />
+                </View>
+                <Text style={[styles.progressPct, { color: colors.inkSecondary }]}>
+                  {progress?.completion_pct || 0}%
+                </Text>
+              </View>
+
+              {/* Inline Vibe Picker */}
+              <View style={styles.vibeRow}>
+                {VIBE_OPTIONS.map((item) => {
+                  const Icon = item.icon;
+                  const active = vibe === item.id;
+                  return (
+                    <Pressable
+                      key={item.id}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setVibe(item.id);
+                      }}
+                      style={[
+                        styles.vibeChip,
+                        {
+                          backgroundColor: active ? colors.accentSoft : colors.surfaceSubtle,
+                          borderColor: active ? colors.accent : 'transparent',
+                        },
+                      ]}
+                    >
+                      <Icon
+                        size={14}
+                        color={active ? colors.accent : colors.inkSecondary}
+                        strokeWidth={2}
+                      />
+                      <Text
+                        style={[
+                          styles.vibeChipText,
+                          { color: active ? colors.accent : colors.inkSecondary },
+                        ]}
+                      >
+                        {item.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </GroupedCard>
+
+            {/* Key Takeaways */}
+            {deck.summary.length > 0 ? (
+              <>
+                <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>
+                  KEY TAKEAWAYS
+                </Text>
+                <GroupedCard>
+                  <View style={styles.takeawayList}>
+                    {deck.summary.map((point, idx) => (
+                      <View key={idx} style={styles.takeawayRow}>
+                        <View style={[styles.bullet, { backgroundColor: colors.accent }]} />
+                        <Text style={[styles.takeawayText, { color: colors.ink }]}>{point}</Text>
+                      </View>
+                    ))}
+                  </View>
+                </GroupedCard>
+              </>
+            ) : null}
+
+            {/* Teachable Sections */}
+            {deck.sections.length > 0 ? (
+              <>
+                <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>
+                  STUDY PATH
+                </Text>
+                <View style={styles.sectionStack}>
+                  {deck.sections.map((sec, idx) => {
+                    const num = idx + 1;
+                    const st = statusByIndex.get(num) || 'not_started';
+                    const done = st === 'covered' || st === 'mastered';
+                    return (
+                      <GroupedCard key={num} style={styles.secCard}>
+                        <View style={styles.secHeader}>
+                          <View
+                            style={[
+                              styles.secBadge,
+                              {
+                                backgroundColor: done ? colors.accent : colors.surfaceSubtle,
+                              },
+                            ]}
+                          >
+                            {done ? (
+                              <Check size={13} color={colors.accentInk} strokeWidth={2.6} />
+                            ) : (
+                              <Text style={[styles.secNum, { color: colors.ink }]}>{num}</Text>
+                            )}
+                          </View>
+                          <View style={styles.flex}>
+                            <Text style={[styles.secTitle, { color: colors.ink }]}>
+                              {sec.title}
+                            </Text>
+                            {sec.page_start > 0 ? (
+                              <Text style={[styles.secPages, { color: colors.inkTertiary }]}>
+                                pp. {sec.page_start}
+                                {sec.page_end > sec.page_start ? `–${sec.page_end}` : ''}
+                              </Text>
+                            ) : null}
+                          </View>
+                        </View>
+                        <Text style={[styles.secExplain, { color: colors.inkSecondary }]}>
+                          {sec.explanation}
+                        </Text>
+                      </GroupedCard>
+                    );
+                  })}
+                </View>
+              </>
+            ) : null}
+
+            {/* Key Concepts */}
+            {deck.key_concepts.length > 0 ? (
+              <>
+                <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>
+                  HIGH-YIELD TERMS
+                </Text>
+                <GroupedCard padded={false}>
+                  {deck.key_concepts.map((c, idx) => (
+                    <View key={c.term}>
+                      <View style={styles.conceptRow}>
+                        <View style={styles.conceptHeader}>
+                          <BookOpen size={14} color={colors.accent} strokeWidth={2} />
+                          <Text style={[styles.conceptTerm, { color: colors.ink }]}>
+                            {c.term}
+                          </Text>
+                        </View>
+                        <Text style={[styles.conceptDef, { color: colors.inkSecondary }]}>
+                          {c.definition}
+                        </Text>
+                      </View>
+                      {idx < deck.key_concepts.length - 1 ? (
+                        <View style={[styles.divider, { backgroundColor: colors.border }]} />
+                      ) : null}
+                    </View>
+                  ))}
+                </GroupedCard>
+              </>
+            ) : null}
+          </ScrollView>
+
+          {/* Sticky Bottom Unified Start Session Bar */}
+          <View style={[styles.footer, { backgroundColor: colors.bg, borderTopColor: colors.border }]}>
+            <SpringButton
+              label="Start Session"
+              onPress={handleStartSession}
+              icon={<Mic size={18} color={colors.bg} strokeWidth={2.1} />}
+            />
+          </View>
+        </>
+      )}
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1 },
+  flex: { flex: 1 },
+  center: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+  },
+  errText: {
+    fontSize: 15,
+    textAlign: 'center',
+  },
+  navBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    gap: 12,
+  },
+  navBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navTitle: {
+    flex: 1,
+    fontSize: 17,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+    textAlign: 'center',
+  },
+  scrollContent: {
+    paddingHorizontal: 20,
+    paddingTop: 6,
+    paddingBottom: 30,
+  },
+  sessionCard: {
+    padding: 18,
+  },
+  sessionTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  eyebrow: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    marginBottom: 4,
+  },
+  deckHeadline: {
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: -0.45,
+    lineHeight: 25,
+  },
+  progressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 14,
+  },
+  progressTrack: {
+    flex: 1,
+    height: 7,
+    borderRadius: RADII.pill,
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: '100%',
+    borderRadius: RADII.pill,
+  },
+  progressPct: {
+    fontSize: 12,
+    fontWeight: '700',
+    minWidth: 32,
+    textAlign: 'right',
+  },
+  vibeRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 16,
+  },
+  vibeChip: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9,
+    borderRadius: RADII.pill,
+    borderWidth: 1.5,
+  },
+  vibeChipText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  sectionLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    marginTop: 22,
+    marginBottom: 10,
+    marginLeft: 4,
+  },
+  takeawayList: {
+    gap: 10,
+  },
+  takeawayRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  bullet: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginTop: 7,
+  },
+  takeawayText: {
+    flex: 1,
+    fontSize: 14.5,
+    lineHeight: 20,
+  },
+  sectionStack: {
+    gap: 11,
+  },
+  secCard: {
+    padding: 16,
+  },
+  secHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    marginBottom: 8,
+  },
+  secBadge: {
+    width: 28,
+    height: 28,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  secNum: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  secTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.25,
+  },
+  secPages: {
+    fontSize: 12,
+    marginTop: 1,
+  },
+  secExplain: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  conceptRow: {
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+  },
+  conceptHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    marginBottom: 4,
+  },
+  conceptTerm: {
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  conceptDef: {
+    fontSize: 13.5,
+    lineHeight: 19,
+  },
+  divider: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 16,
+  },
+  footer: {
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 16,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+});

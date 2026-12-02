@@ -1,0 +1,236 @@
+package expo.modules.vekoaudio
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.util.Base64
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.sqrt
+
+class VekoAudioModule : Module() {
+  private val running = AtomicBoolean(false)
+  private val muted = AtomicBoolean(false)
+
+  private var audioRecord: AudioRecord? = null
+  private var audioTrack: AudioTrack? = null
+  private var aec: AcousticEchoCanceler? = null
+  private var ns: NoiseSuppressor? = null
+
+  private var recordThread: Thread? = null
+  private var playThread: Thread? = null
+  private val playQueue = LinkedBlockingQueue<ByteArray>()
+
+  override fun definition() = ModuleDefinition {
+    Name("VekoAudio")
+
+    Events("onAudioChunk")
+
+    AsyncFunction("start") { inputRate: Int, outputRate: Int ->
+      stopInternal()
+      startInternal(inputRate, outputRate)
+    }
+
+    AsyncFunction("stop") {
+      stopInternal()
+    }
+
+    Function("setMuted") { isMuted: Boolean ->
+      muted.set(isMuted)
+    }
+
+    Function("playPcmBase64") { base64: String ->
+      if (!running.get()) return@Function
+      try {
+        val bytes = Base64.decode(base64, Base64.DEFAULT)
+        if (bytes.isNotEmpty()) {
+          playQueue.offer(bytes)
+        }
+      } catch (_: Exception) {
+      }
+    }
+
+    Function("flushPlayback") {
+      playQueue.clear()
+      try {
+        audioTrack?.let { track ->
+          if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+            track.pause()
+            track.flush()
+            track.play()
+          }
+        }
+      } catch (_: Exception) {
+      }
+    }
+
+    OnDestroy {
+      stopInternal()
+    }
+  }
+
+  @SuppressLint("MissingPermission")
+  private fun startInternal(inputRate: Int, outputRate: Int) {
+    val ctx = appContext.reactContext
+    val audioManager = ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+    @Suppress("DEPRECATION")
+    audioManager?.isSpeakerphoneOn = true
+
+    val minRecBuf = AudioRecord.getMinBufferSize(
+      inputRate,
+      AudioFormat.CHANNEL_IN_MONO,
+      AudioFormat.ENCODING_PCM_16BIT
+    ).coerceAtLeast(3200)
+
+    val record = AudioRecord(
+      MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+      inputRate,
+      AudioFormat.CHANNEL_IN_MONO,
+      AudioFormat.ENCODING_PCM_16BIT,
+      minRecBuf * 2
+    )
+
+    if (record.state != AudioRecord.STATE_INITIALIZED) {
+      record.release()
+      throw IllegalStateException("Microphone failed to initialize. Please grant RECORD_AUDIO permission.")
+    }
+
+    val sessionId = record.audioSessionId
+    if (AcousticEchoCanceler.isAvailable()) {
+      aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+    }
+    if (NoiseSuppressor.isAvailable()) {
+      ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+    }
+
+    val minPlayBuf = AudioTrack.getMinBufferSize(
+      outputRate,
+      AudioFormat.CHANNEL_OUT_MONO,
+      AudioFormat.ENCODING_PCM_16BIT
+    ).coerceAtLeast(4800)
+
+    val track = AudioTrack.Builder()
+      .setAudioAttributes(
+        AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+          .build()
+      )
+      .setAudioFormat(
+        AudioFormat.Builder()
+          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+          .setSampleRate(outputRate)
+          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+          .build()
+      )
+      .setBufferSizeInBytes(minPlayBuf * 3)
+      .setTransferMode(AudioTrack.MODE_STREAM)
+      .setSessionId(sessionId)
+      .build()
+
+    audioRecord = record
+    audioTrack = track
+    playQueue.clear()
+    running.set(true)
+
+    track.play()
+    record.startRecording()
+
+    // 100ms chunks at 16kHz 16-bit mono = 3200 bytes
+    val chunkBytes = (inputRate / 10) * 2
+    recordThread = Thread {
+      val buf = ByteArray(chunkBytes)
+      while (running.get()) {
+        val read = record.read(buf, 0, buf.size)
+        if (read > 0 && !muted.get()) {
+          val slice = if (read == buf.size) buf else buf.copyOf(read)
+          val rms = computeRms(slice, read)
+          val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+          sendEvent("onAudioChunk", mapOf("base64" to b64, "rms" to rms))
+        }
+      }
+    }.apply { start() }
+
+    playThread = Thread {
+      while (running.get()) {
+        try {
+          val chunk = playQueue.take()
+          if (!running.get()) break
+          track.write(chunk, 0, chunk.size)
+        } catch (_: InterruptedException) {
+          break
+        } catch (_: Exception) {
+        }
+      }
+    }.apply { start() }
+  }
+
+  private fun computeRms(bytes: ByteArray, length: Int): Double {
+    var sum = 0.0
+    var count = 0
+    var i = 0
+    while (i + 1 < length) {
+      val lo = bytes[i].toInt() and 0xFF
+      val hi = bytes[i + 1].toInt()
+      val sample = ((hi shl 8) or lo).toShort().toDouble() / 32768.0
+      sum += sample * sample
+      count++
+      i += 2
+    }
+    return if (count > 0) sqrt(sum / count) else 0.0
+  }
+
+  private fun stopInternal() {
+    running.set(false)
+    playQueue.clear()
+    playThread?.interrupt()
+    recordThread?.interrupt()
+    playThread = null
+    recordThread = null
+
+    try {
+      audioRecord?.stop()
+    } catch (_: Exception) {
+    }
+    try {
+      audioRecord?.release()
+    } catch (_: Exception) {
+    }
+    audioRecord = null
+
+    try {
+      aec?.release()
+    } catch (_: Exception) {
+    }
+    aec = null
+    try {
+      ns?.release()
+    } catch (_: Exception) {
+    }
+    ns = null
+
+    try {
+      audioTrack?.stop()
+    } catch (_: Exception) {
+    }
+    try {
+      audioTrack?.release()
+    } catch (_: Exception) {
+    }
+    audioTrack = null
+
+    val ctx = appContext.reactContext
+    val audioManager = ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    audioManager?.mode = AudioManager.MODE_NORMAL
+  }
+}

@@ -1,0 +1,49 @@
+import { requireOptionalNativeModule, EventSubscription } from 'expo-modules-core';
+
+export interface AudioChunkEvent {
+  base64: string;
+  rms: number;
+}
+
+interface VekoAudioNativeModule {
+  start(inputRate: number, outputRate: number): Promise<void>;
+  stop(): Promise<void>;
+  setMuted(muted: boolean): void;
+  playPcmBase64(base64: string): void;
+  flushPlayback(): void;
+  addListener(
+    eventName: 'onAudioChunk',
+    listener: (event: AudioChunkEvent) => void
+  ): EventSubscription;
+}
+
+const NativeModule = requireOptionalNativeModule<VekoAudioNativeModule>('VekoAudio');
+
+export const VekoAudio = {
+  isAvailable: Boolean(NativeModule),
+  start: async (inputRate = 16000, outputRate = 24000): Promise<void> => {
+    if (!NativeModule) {
+      throw new Error('VekoAudio native module requires the Veko Custom Dev Build.');
+    }
+    return NativeModule.start(inputRate, outputRate);
+  },
+  stop: async (): Promise<void> => {
+    if (!NativeModule) return;
+    return NativeModule.stop();
+  },
+  setMuted: (muted: boolean): void => {
+    NativeModule?.setMuted(muted);
+  },
+  playPcmBase64: (base64: string): void => {
+    NativeModule?.playPcmBase64(base64);
+  },
+  flushPlayback: (): void => {
+    NativeModule?.flushPlayback();
+  },
+  addAudioChunkListener: (
+    listener: (event: AudioChunkEvent) => void
+  ): EventSubscription | null => {
+    if (!NativeModule) return null;
+    return NativeModule.addListener('onAudioChunk', listener);
+  },
+};
