@@ -219,13 +219,12 @@ async def run_voice_quiz_session(
     )
     score_state = QuizScoreState(total_questions=len(deck.questions))
 
-    is_native_audio = "native-audio" in model_name.lower()
     client = genai.Client(
         api_key=settings.gemini_api_key,
-        http_options={"api_version": "v1alpha" if is_native_audio else "v1beta"},
+        http_options={"api_version": "v1beta"},
     )
 
-    live_config_kwargs = dict(
+    live_config = types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
@@ -249,14 +248,10 @@ async def run_voice_quiz_session(
             automatic_activity_detection=types.AutomaticActivityDetection(
                 start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                 end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                silence_duration_ms=350,
+                silence_duration_ms=400,
             )
         ),
     )
-    if is_native_audio:
-        live_config_kwargs["enable_affective_dialog"] = True
-        live_config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-    live_config = types.LiveConnectConfig(**live_config_kwargs)
 
     async def send_text_turn(text: str) -> None:
         await session.send_client_content(
