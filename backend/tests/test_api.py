@@ -45,7 +45,8 @@ def test_study_prompt_includes_notes_and_human_rules() -> None:
     prompt = build_system_instruction(deck, TutorVibe.CHILL, SessionMode.STUDY)
     assert "Glycolysis happens in the cytoplasm." in prompt
     assert "PERSONALIZED, INTERACTIVE STUDY PARTNER" in prompt
-    assert "PHASE 1 — QUICK PERSONAL WARM-UP" in prompt
+    assert "PHASE 1 — QUICK OPENING" in prompt
+    assert "PHASE 3 — MASTERY GATE BEFORE MOVING ON" in prompt
     assert "Great question" in prompt  # listed as a banned phrase
 
 
