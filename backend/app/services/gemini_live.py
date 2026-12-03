@@ -244,6 +244,14 @@ async def run_voice_quiz_session(
         context_window_compression=types.ContextWindowCompressionConfig(
             sliding_window=types.SlidingWindow(),
         ),
+        # High VAD sensitivity so loudspeaker AEC ducking never swallows normal room speech
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(
+                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                silence_duration_ms=700,
+            )
+        ),
     )
     if is_native_audio:
         live_config_kwargs["enable_affective_dialog"] = True

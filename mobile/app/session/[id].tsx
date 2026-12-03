@@ -98,6 +98,21 @@ function base64ToUint8(b64: string): Uint8Array {
   return out;
 }
 
+function boostPcm16(bytes: Uint8Array, gain: number): Uint8Array {
+  if (gain <= 1.01) return bytes;
+  const out = new Uint8Array(bytes.length);
+  for (let i = 0; i + 1 < bytes.length; i += 2) {
+    let sample = bytes[i] | (bytes[i + 1] << 8);
+    if (sample >= 0x8000) sample -= 0x10000;
+    let boosted = Math.round(sample * gain);
+    if (boosted > 32767) boosted = 32767;
+    else if (boosted < -32768) boosted = -32768;
+    out[i] = boosted & 0xff;
+    out[i + 1] = (boosted >> 8) & 0xff;
+  }
+  return out;
+}
+
 function findActivePointIndex(points: string[], caption: string): number {
   if (!points.length || !caption.trim()) return 0;
   const words = caption
@@ -171,6 +186,7 @@ export default function VoiceSessionScreen() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const speakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const speakerOnRef = useRef<boolean>(true);
   const activeSectionRef = useRef<number>(1);
   const transcriptBySectionRef = useRef<Record<number, TranscriptTurn[]>>({});
   const sectionStartedAtRef = useRef<number>(Date.now());
@@ -303,10 +319,12 @@ export default function VoiceSessionScreen() {
       wsRef.current = ws;
 
       sub = VekoAudio.addAudioChunkListener((ev) => {
-        micLevel.value = withTiming(Math.min(1, ev.rms * 6.5), { duration: 90 });
+        micLevel.value = withTiming(Math.min(1, ev.rms * 7.5), { duration: 90 });
         if (ws.readyState === WebSocket.OPEN && ev.base64) {
-          const bytes = base64ToUint8(ev.base64);
-          ws.send(bytes.buffer as ArrayBuffer);
+          const raw = base64ToUint8(ev.base64);
+          // Compensate for Android/iOS loudspeaker AEC mic ducking
+          const pcm = speakerOnRef.current ? boostPcm16(raw, 2.2) : raw;
+          ws.send(pcm.buffer as ArrayBuffer);
         }
       });
 
@@ -341,6 +359,30 @@ export default function VoiceSessionScreen() {
             }
             if (msg.score) setScore(msg.score);
             ws.send(JSON.stringify({ type: 'start' }));
+          } else if (msg.type === 'ai_transcript' && msg.text) {
+            const nextText = `${pendingVekoTurnRef.current}${msg.text}`;
+            pendingVekoTurnRef.current = nextText;
+            setVekoCaption(nextText.trim());
+          } else if (msg.type === 'user_transcript' && msg.text) {
+            if (pendingVekoTurnRef.current.trim()) {
+              const prevVeko = pendingVekoTurnRef.current.trim();
+              appendTurn(activeSectionRef.current, 'veko', prevVeko);
+              setVekoHistory((prev) =>
+                prev[prev.length - 1] === prevVeko ? prev : [...prev.slice(-6), prevVeko]
+              );
+              pendingVekoTurnRef.current = '';
+            }
+            appendTurn(activeSectionRef.current, 'user', msg.text);
+          } else if (msg.type === 'turn_complete') {
+            if (pendingVekoTurnRef.current.trim()) {
+              const full = pendingVekoTurnRef.current.trim();
+              appendTurn(activeSectionRef.current, 'veko', full);
+              setVekoHistory((prev) =>
+                prev[prev.length - 1] === full ? prev : [...prev.slice(-6), full]
+              );
+              setVekoCaption(full);
+              pendingVekoTurnRef.current = '';
+            }
           } else if (msg.type === 'transcript') {
             if (msg.role === 'veko' && msg.text) {
               if (msg.finished) {
@@ -438,6 +480,7 @@ export default function VoiceSessionScreen() {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setSpeakerOn((prev) => {
       const next = !prev;
+      speakerOnRef.current = next;
       VekoAudio.setSpeakerphone(next);
       return next;
     });
