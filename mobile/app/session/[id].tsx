@@ -411,8 +411,14 @@ export default function VoiceSessionScreen() {
         micLevel.value = withTiming(Math.min(1, ev.rms * 7.5), { duration: 90 });
         if (ws.readyState === WebSocket.OPEN && ev.base64) {
           const raw = base64ToUint8(ev.base64);
-          // Compensate for Android/iOS loudspeaker AEC mic ducking
-          const pcm = speakerOnRef.current ? boostPcm16(raw, 2.2) : raw;
+          // Clean RMS noise gate: send true digital silence for room hiss so VAD closes turns fast,
+          // and gentle 1.5x clarity on actual speech
+          const pcm =
+            ev.rms < 0.012
+              ? new Uint8Array(raw.length)
+              : speakerOnRef.current
+              ? boostPcm16(raw, 1.5)
+              : raw;
           ws.send(pcm.buffer as ArrayBuffer);
         }
       });
