@@ -27,6 +27,7 @@ interface CalibrationViewProps {
   vibe: TutorVibe;
   submitting: boolean;
   errorMsg: string | null;
+  ctaLabel?: string;
   onComplete: () => void;
 }
 
@@ -38,6 +39,7 @@ export function CalibrationView({
   vibe,
   submitting,
   errorMsg,
+  ctaLabel = 'Open My Study Desk',
   onComplete,
 }: CalibrationViewProps) {
   const { colors } = useTheme();
@@ -208,7 +210,7 @@ export function CalibrationView({
 
       <View style={styles.ctaWrap}>
         <SpringButton
-          label="Open My Study Desk"
+          label={ctaLabel}
           onPress={onComplete}
           loading={submitting}
         />

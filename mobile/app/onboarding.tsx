@@ -297,6 +297,7 @@ export default function OnboardingScreen() {
           vibe={vibe}
           submitting={submitting}
           errorMsg={errorMsg}
+          ctaLabel={token && user ? 'Save Study Profile' : 'Save My Study Plan'}
           onComplete={handleFinish}
         />
       </SafeAreaView>

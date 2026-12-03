@@ -13,12 +13,12 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Linking from 'expo-linking';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
+import Animated, { FadeIn, FadeInDown, FadeInRight } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import Svg, { Path } from 'react-native-svg';
-import { ChevronLeft, Eye, EyeOff } from 'lucide-react-native';
+import { Check, ChevronLeft, Eye, EyeOff, Mail } from 'lucide-react-native';
 
-import { API_BASE_URL } from '@/api/client';
+import { API_BASE_URL, TutorVibe } from '@/api/client';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion } from '@/components/veko/VekoCompanion';
@@ -26,7 +26,13 @@ import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII } from '@/theme/tokens';
 
-function GoogleLogo({ size = 19 }: { size?: number }) {
+const VIBE_LABELS: Record<TutorVibe, string> = {
+  chill: 'Chill Study Buddy',
+  savage: 'Savage Tutor',
+  brainrot: 'Brainrot / ELI5',
+};
+
+function GoogleLogo({ size = 20 }: { size?: number }) {
   return (
     <Svg width={size} height={size} viewBox="0 0 24 24">
       <Path
@@ -49,7 +55,7 @@ function GoogleLogo({ size = 19 }: { size?: number }) {
   );
 }
 
-function AppleLogo({ size = 19, color }: { size?: number; color: string }) {
+function AppleLogo({ size = 20, color }: { size?: number; color: string }) {
   return (
     <Svg width={size} height={size} viewBox="0 0 24 24" fill={color}>
       <Path d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z" />
@@ -70,6 +76,8 @@ export default function AuthScreen() {
   const [authMode, setAuthMode] = useState<'signup' | 'login'>(
     params.mode === 'login' ? 'login' : 'signup'
   );
+  // Progressive 2-stage flow: 'methods' (clean 3-button gate) -> 'email' (focused email form)
+  const [view, setView] = useState<'methods' | 'email'>('methods');
   const [name, setName] = useState(pendingOnboarding?.name || '');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -136,7 +144,7 @@ export default function AuthScreen() {
     }
   }, [params.token, params.error, handleOAuthCallbackToken]);
 
-  // Also listen for deep-link URL events if screen stays mounted while browser is open
+  // Also listen for deep-link URL events while screen stays mounted
   useEffect(() => {
     const sub = Linking.addEventListener('url', ({ url }) => {
       const parsed = Linking.parse(url);
@@ -162,8 +170,7 @@ export default function AuthScreen() {
     try {
       const startUrl = `${API_BASE_URL}/api/auth/google/start?redirect_to=${encodeURIComponent('veko://auth')}`;
       await Linking.openURL(startUrl);
-      // Reset spinner if user dismisses browser without completing
-      setTimeout(() => setGoogleLoading(false), 4000);
+      setTimeout(() => setGoogleLoading(false), 4500);
     } catch {
       setGoogleLoading(false);
       setErrorMsg('Could not open Google sign-in. Please check your browser.');
@@ -207,15 +214,34 @@ export default function AuthScreen() {
     }
   };
 
+  const handleBack = () => {
+    Haptics.selectionAsync().catch(() => {});
+    setErrorMsg(null);
+    setInfoMsg(null);
+    if (view === 'email') {
+      setView('methods');
+      return;
+    }
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/onboarding');
+    }
+  };
+
   const isDark = colors.mode === 'dark';
   const fromOnboarding = Boolean(pendingOnboarding);
   const firstName = (pendingOnboarding?.name || '').trim().split(/\s+/)[0];
+  const savedVibe = pendingOnboarding?.default_vibe
+    ? VIBE_LABELS[pendingOnboarding.default_vibe]
+    : null;
+  const savedFocus = pendingOnboarding?.department || pendingOnboarding?.education_level || null;
 
   const headline =
     authMode === 'login'
       ? 'Welcome back'
       : fromOnboarding && firstName
-      ? `Ready when you are, ${firstName}`
+      ? `Save your plan, ${firstName}`
       : fromOnboarding
       ? 'Save your study plan'
       : 'Create your Veko account';
@@ -224,7 +250,7 @@ export default function AuthScreen() {
     authMode === 'login'
       ? 'Sign in to pick up your decks and voice sessions.'
       : fromOnboarding
-      ? 'Sign up in seconds to drop your first note and start studying out loud.'
+      ? 'Lock in your setup so you can drop your first note and start talking with Veko.'
       : 'Your lectures, study decks, and progress synced across devices.';
 
   const emailDisabled = !email.trim() || password.length < (authMode === 'signup' ? 6 : 1);
@@ -235,215 +261,289 @@ export default function AuthScreen() {
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
+        {/* Top Bar — keeps onboarding continuity when coming from Calibration */}
         <View style={styles.topBar}>
-          {router.canGoBack() ? (
-            <Pressable
-              onPress={() => {
-                Haptics.selectionAsync().catch(() => {});
-                router.back();
-              }}
-              hitSlop={12}
-              style={[styles.backBtn, { backgroundColor: colors.surfaceSubtle }]}
-            >
-              <ChevronLeft size={20} color={colors.ink} strokeWidth={2.2} />
-            </Pressable>
+          <Pressable
+            onPress={handleBack}
+            hitSlop={12}
+            style={[styles.backBtn, { backgroundColor: colors.surfaceSubtle }]}
+          >
+            <ChevronLeft size={20} color={colors.ink} strokeWidth={2.2} />
+          </Pressable>
+
+          {fromOnboarding && authMode === 'signup' ? (
+            <View style={[styles.progressTrack, { backgroundColor: colors.surfaceSubtle }]}>
+              <View style={[styles.progressFill, { backgroundColor: colors.accent }]} />
+            </View>
+          ) : (
+            <View style={styles.flex} />
+          )}
+
+          {fromOnboarding && authMode === 'signup' ? (
+            <Text style={[styles.stepTag, { color: colors.accent }]}>Final step</Text>
           ) : (
             <View style={styles.backPlaceholder} />
           )}
         </View>
 
-        <ScrollView
-          contentContainerStyle={styles.content}
-          keyboardShouldPersistTaps="handled"
-          showsVerticalScrollIndicator={false}
-        >
-          {/* Floating 3D Emerald-Mint Mascot */}
-          <Animated.View entering={FadeIn.duration(260)} style={styles.headerBlock}>
-            <VekoCompanion mood="happy" size={92} variant="mascot3d" />
-            <Text style={[styles.title, { color: colors.ink }]}>{headline}</Text>
-            <Text style={[styles.subtitle, { color: colors.inkSecondary }]}>{subtitle}</Text>
-          </Animated.View>
+        {view === 'methods' ? (
+          <View style={styles.methodsContainer}>
+            {/* Center Hero */}
+            <Animated.View entering={FadeIn.duration(280)} style={styles.heroCenter}>
+              <VekoCompanion mood="happy" size={114} speaking variant="mascot3d" />
 
-          {/* Social Sign-In Buttons */}
-          <Animated.View entering={FadeInDown.delay(60).duration(260)} style={styles.socialStack}>
-            <Pressable
-              onPress={handleGooglePress}
-              disabled={googleLoading || loading}
-              style={({ pressed }) => [
-                styles.socialBtn,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.borderStrong,
-                  opacity: pressed ? 0.85 : 1,
-                },
-              ]}
-            >
-              {googleLoading ? (
-                <ActivityIndicator size="small" color={colors.ink} />
-              ) : (
-                <GoogleLogo size={19} />
-              )}
-              <Text style={[styles.socialBtnText, { color: colors.ink }]}>
-                {googleLoading ? 'Opening Google...' : 'Continue with Google'}
-              </Text>
-            </Pressable>
+              {fromOnboarding && authMode === 'signup' && (savedVibe || savedFocus) ? (
+                <View
+                  style={[
+                    styles.planPill,
+                    { backgroundColor: colors.surface, borderColor: colors.border },
+                  ]}
+                >
+                  <View style={[styles.planCheck, { backgroundColor: colors.accent }]}>
+                    <Check size={11} color={colors.accentInk} strokeWidth={3} />
+                  </View>
+                  <Text style={[styles.planPillText, { color: colors.ink }]} numberOfLines={1}>
+                    {[savedVibe, savedFocus].filter(Boolean).join(' · ')}
+                  </Text>
+                </View>
+              ) : null}
 
-            <Pressable
-              onPress={handleApplePress}
-              style={({ pressed }) => [
-                styles.socialBtn,
-                {
-                  backgroundColor: isDark ? '#FFFFFF' : '#111111',
-                  borderColor: 'transparent',
-                  opacity: pressed ? 0.82 : 0.72,
-                },
-              ]}
-            >
-              <AppleLogo size={19} color={isDark ? '#000000' : '#FFFFFF'} />
-              <Text style={[styles.socialBtnText, { color: isDark ? '#000000' : '#FFFFFF' }]}>
-                Continue with Apple
-              </Text>
-              <View
-                style={[
-                  styles.soonPill,
+              <Text style={[styles.title, { color: colors.ink }]}>{headline}</Text>
+              <Text style={[styles.subtitle, { color: colors.inkSecondary }]}>{subtitle}</Text>
+            </Animated.View>
+
+            {/* Clean 3-Button Progressive Gate */}
+            <Animated.View entering={FadeInDown.delay(80).duration(280)} style={styles.bottomStack}>
+              {errorMsg ? (
+                <Text style={[styles.bannerError, { color: colors.danger }]}>{errorMsg}</Text>
+              ) : null}
+
+              {infoMsg ? (
+                <Animated.View
+                  entering={FadeIn.duration(200)}
+                  style={[styles.infoBanner, { backgroundColor: colors.accentSoft }]}
+                >
+                  <Text style={[styles.infoText, { color: colors.accent }]}>{infoMsg}</Text>
+                </Animated.View>
+              ) : null}
+
+              <Pressable
+                onPress={handleGooglePress}
+                disabled={googleLoading}
+                style={({ pressed }) => [
+                  styles.primarySocialBtn,
                   {
-                    backgroundColor: isDark
-                      ? 'rgba(0, 0, 0, 0.1)'
-                      : 'rgba(255, 255, 255, 0.16)',
+                    backgroundColor: colors.surface,
+                    borderColor: colors.borderStrong,
+                    opacity: pressed ? 0.86 : 1,
                   },
                 ]}
               >
-                <Text
+                {googleLoading ? (
+                  <ActivityIndicator size="small" color={colors.ink} />
+                ) : (
+                  <GoogleLogo size={20} />
+                )}
+                <Text style={[styles.socialBtnText, { color: colors.ink }]}>
+                  {googleLoading ? 'Opening Google...' : 'Continue with Google'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={handleApplePress}
+                style={({ pressed }) => [
+                  styles.primarySocialBtn,
+                  {
+                    backgroundColor: isDark ? '#FFFFFF' : '#111111',
+                    borderColor: 'transparent',
+                    opacity: pressed ? 0.82 : 0.72,
+                  },
+                ]}
+              >
+                <AppleLogo size={20} color={isDark ? '#000000' : '#FFFFFF'} />
+                <Text style={[styles.socialBtnText, { color: isDark ? '#000000' : '#FFFFFF' }]}>
+                  Continue with Apple
+                </Text>
+                <View
                   style={[
-                    styles.soonText,
-                    { color: isDark ? 'rgba(0, 0, 0, 0.65)' : 'rgba(255, 255, 255, 0.82)' },
+                    styles.soonPill,
+                    {
+                      backgroundColor: isDark
+                        ? 'rgba(0, 0, 0, 0.1)'
+                        : 'rgba(255, 255, 255, 0.16)',
+                    },
                   ]}
                 >
-                  iOS Soon
-                </Text>
-              </View>
-            </Pressable>
-          </Animated.View>
-
-          {infoMsg ? (
-            <Animated.View
-              entering={FadeIn.duration(200)}
-              style={[styles.infoBanner, { backgroundColor: colors.accentSoft }]}
-            >
-              <Text style={[styles.infoText, { color: colors.accent }]}>{infoMsg}</Text>
-            </Animated.View>
-          ) : null}
-
-          {/* Divider */}
-          <View style={styles.dividerRow}>
-            <View style={[styles.dividerLine, { backgroundColor: colors.border }]} />
-            <Text style={[styles.dividerLabel, { color: colors.inkTertiary }]}>
-              or continue with email
-            </Text>
-            <View style={[styles.dividerLine, { backgroundColor: colors.border }]} />
-          </View>
-
-          {/* Sign Up / Sign In Segmented Switch */}
-          <Animated.View entering={FadeInDown.delay(110).duration(260)}>
-            <View style={[styles.segmented, { backgroundColor: colors.surfaceSubtle }]}>
-              {(['signup', 'login'] as const).map((tab) => {
-                const active = authMode === tab;
-                return (
-                  <Pressable
-                    key={tab}
-                    onPress={() => {
-                      Haptics.selectionAsync().catch(() => {});
-                      setAuthMode(tab);
-                      setErrorMsg(null);
-                    }}
+                  <Text
                     style={[
-                      styles.segmentItem,
-                      active ? { backgroundColor: colors.surface } : null,
+                      styles.soonText,
+                      { color: isDark ? 'rgba(0, 0, 0, 0.65)' : 'rgba(255, 255, 255, 0.84)' },
                     ]}
                   >
-                    <Text
-                      style={[
-                        styles.segmentText,
-                        {
-                          color: active ? colors.ink : colors.inkSecondary,
-                          fontWeight: active ? '600' : '500',
-                        },
-                      ]}
-                    >
-                      {tab === 'signup' ? 'Create Account' : 'Sign In'}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
+                    iOS Soon
+                  </Text>
+                </View>
+              </Pressable>
 
-            {/* Native iOS Inset Grouped Inputs */}
-            <GroupedCard padded={false} style={styles.formCard}>
-              {authMode === 'signup' ? (
-                <>
+              <Pressable
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  setErrorMsg(null);
+                  setInfoMsg(null);
+                  setView('email');
+                }}
+                style={({ pressed }) => [
+                  styles.emailTriggerBtn,
+                  {
+                    backgroundColor: colors.surfaceSubtle,
+                    opacity: pressed ? 0.82 : 1,
+                  },
+                ]}
+              >
+                <Mail size={18} color={colors.ink} strokeWidth={2} />
+                <Text style={[styles.socialBtnText, { color: colors.ink }]}>
+                  Continue with Email
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  setErrorMsg(null);
+                  setInfoMsg(null);
+                  setAuthMode((m) => (m === 'signup' ? 'login' : 'signup'));
+                }}
+                style={styles.switchModeBtn}
+              >
+                <Text style={[styles.switchModeText, { color: colors.inkSecondary }]}>
+                  {authMode === 'signup' ? (
+                    <>
+                      Already have an account?{' '}
+                      <Text style={{ color: colors.accent, fontWeight: '600' }}>Sign in</Text>
+                    </>
+                  ) : (
+                    <>
+                      New to Veko?{' '}
+                      <Text style={{ color: colors.accent, fontWeight: '600' }}>
+                        Create account
+                      </Text>
+                    </>
+                  )}
+                </Text>
+              </Pressable>
+            </Animated.View>
+          </View>
+        ) : (
+          /* Stage 2: Focused Email Form (only shown when user taps Continue with Email) */
+          <ScrollView
+            contentContainerStyle={styles.emailContent}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
+            <Animated.View entering={FadeInRight.duration(240)}>
+              <Text style={[styles.emailTitle, { color: colors.ink }]}>
+                {authMode === 'signup' ? 'Sign up with email' : 'Sign in with email'}
+              </Text>
+              <Text style={[styles.emailSub, { color: colors.inkSecondary }]}>
+                {authMode === 'signup'
+                  ? firstName
+                    ? `We’ll save everything under ${firstName}.`
+                    : 'Enter your email and pick a password to save your decks.'
+                  : 'Welcome back. Enter your email and password.'}
+              </Text>
+
+              <GroupedCard padded={false} style={styles.formCard}>
+                {/* Only ask for Name if they skipped onboarding */}
+                {authMode === 'signup' && !fromOnboarding ? (
+                  <>
+                    <TextInput
+                      value={name}
+                      onChangeText={setName}
+                      placeholder="First name"
+                      placeholderTextColor={colors.inkTertiary}
+                      autoCapitalize="words"
+                      textContentType="name"
+                      style={[styles.input, { color: colors.ink }]}
+                    />
+                    <View style={[styles.inputDivider, { backgroundColor: colors.border }]} />
+                  </>
+                ) : null}
+
+                <TextInput
+                  value={email}
+                  onChangeText={setEmail}
+                  placeholder="Email address"
+                  placeholderTextColor={colors.inkTertiary}
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoFocus
+                  textContentType="emailAddress"
+                  style={[styles.input, { color: colors.ink }]}
+                />
+                <View style={[styles.inputDivider, { backgroundColor: colors.border }]} />
+
+                <View style={styles.passwordRow}>
                   <TextInput
-                    value={name}
-                    onChangeText={setName}
-                    placeholder="First name"
+                    value={password}
+                    onChangeText={setPassword}
+                    placeholder={authMode === 'signup' ? 'Password (6+ characters)' : 'Password'}
                     placeholderTextColor={colors.inkTertiary}
-                    autoCapitalize="words"
-                    textContentType="name"
-                    style={[styles.input, { color: colors.ink }]}
+                    secureTextEntry={!showPassword}
+                    textContentType={authMode === 'signup' ? 'newPassword' : 'password'}
+                    style={[styles.passwordInput, { color: colors.ink }]}
                   />
-                  <View style={[styles.inputDivider, { backgroundColor: colors.border }]} />
-                </>
+                  <Pressable
+                    onPress={() => setShowPassword((v) => !v)}
+                    hitSlop={10}
+                    style={styles.eyeBtn}
+                  >
+                    {showPassword ? (
+                      <EyeOff size={18} color={colors.inkTertiary} strokeWidth={2} />
+                    ) : (
+                      <Eye size={18} color={colors.inkTertiary} strokeWidth={2} />
+                    )}
+                  </Pressable>
+                </View>
+              </GroupedCard>
+
+              {errorMsg ? (
+                <Text style={[styles.errorText, { color: colors.danger }]}>{errorMsg}</Text>
               ) : null}
 
-              <TextInput
-                value={email}
-                onChangeText={setEmail}
-                placeholder="Email address"
-                placeholderTextColor={colors.inkTertiary}
-                keyboardType="email-address"
-                autoCapitalize="none"
-                autoCorrect={false}
-                textContentType="emailAddress"
-                style={[styles.input, { color: colors.ink }]}
+              <SpringButton
+                label={authMode === 'signup' ? 'Create Account & Start Studying' : 'Sign In'}
+                onPress={handleSubmitEmail}
+                loading={loading}
+                disabled={emailDisabled}
+                style={styles.submitBtn}
               />
-              <View style={[styles.inputDivider, { backgroundColor: colors.border }]} />
 
-              <View style={styles.passwordRow}>
-                <TextInput
-                  value={password}
-                  onChangeText={setPassword}
-                  placeholder={authMode === 'signup' ? 'Password (6+ characters)' : 'Password'}
-                  placeholderTextColor={colors.inkTertiary}
-                  secureTextEntry={!showPassword}
-                  textContentType={authMode === 'signup' ? 'newPassword' : 'password'}
-                  style={[styles.passwordInput, { color: colors.ink }]}
-                />
-                <Pressable
-                  onPress={() => setShowPassword((v) => !v)}
-                  hitSlop={10}
-                  style={styles.eyeBtn}
-                >
-                  {showPassword ? (
-                    <EyeOff size={18} color={colors.inkTertiary} strokeWidth={2} />
+              <Pressable
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  setErrorMsg(null);
+                  setAuthMode((m) => (m === 'signup' ? 'login' : 'signup'));
+                }}
+                style={styles.switchModeBtn}
+              >
+                <Text style={[styles.switchModeText, { color: colors.inkSecondary }]}>
+                  {authMode === 'signup' ? (
+                    <>
+                      Already have an account?{' '}
+                      <Text style={{ color: colors.accent, fontWeight: '600' }}>Sign in</Text>
+                    </>
                   ) : (
-                    <Eye size={18} color={colors.inkTertiary} strokeWidth={2} />
+                    <>
+                      Need an account?{' '}
+                      <Text style={{ color: colors.accent, fontWeight: '600' }}>Sign up</Text>
+                    </>
                   )}
-                </Pressable>
-              </View>
-            </GroupedCard>
-
-            {errorMsg ? (
-              <Text style={[styles.errorText, { color: colors.danger }]}>{errorMsg}</Text>
-            ) : null}
-
-            <SpringButton
-              label={authMode === 'signup' ? 'Create Account & Continue' : 'Sign In'}
-              onPress={handleSubmitEmail}
-              loading={loading}
-              disabled={emailDisabled || googleLoading}
-              style={styles.submitBtn}
-            />
-          </Animated.View>
-        </ScrollView>
+                </Text>
+              </Pressable>
+            </Animated.View>
+          </ScrollView>
+        )}
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -457,10 +557,12 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
     paddingHorizontal: 18,
     paddingTop: 6,
-    height: 44,
-    justifyContent: 'center',
+    height: 48,
   },
   backBtn: {
     width: 34,
@@ -473,35 +575,87 @@ const styles = StyleSheet.create({
     width: 34,
     height: 34,
   },
-  content: {
-    paddingHorizontal: 22,
-    paddingBottom: 36,
+  progressTrack: {
+    flex: 1,
+    height: 5,
+    borderRadius: 3,
+    overflow: 'hidden',
   },
-  headerBlock: {
+  progressFill: {
+    width: '100%',
+    height: '100%',
+    borderRadius: 3,
+  },
+  stepTag: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    letterSpacing: -0.1,
+  },
+  methodsContainer: {
+    flex: 1,
+    justifyContent: 'space-between',
+    paddingHorizontal: 22,
+    paddingBottom: 20,
+  },
+  heroCenter: {
+    flex: 1,
     alignItems: 'center',
-    marginBottom: 24,
+    justifyContent: 'center',
+    paddingBottom: 12,
+  },
+  planPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: RADII.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginTop: 14,
+    maxWidth: '92%',
+  },
+  planCheck: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  planPillText: {
+    fontSize: 13,
+    fontWeight: '600',
+    letterSpacing: -0.15,
   },
   title: {
-    fontSize: 28,
+    fontSize: 30,
     fontWeight: '700',
-    letterSpacing: -0.7,
+    letterSpacing: -0.8,
     textAlign: 'center',
-    marginTop: 10,
+    marginTop: 14,
   },
   subtitle: {
-    fontSize: 15,
-    lineHeight: 21,
+    fontSize: 15.5,
+    lineHeight: 22,
     textAlign: 'center',
-    marginTop: 6,
+    marginTop: 8,
     maxWidth: 310,
   },
-  socialStack: {
+  bottomStack: {
     gap: 11,
   },
-  socialBtn: {
-    height: 52,
+  primarySocialBtn: {
+    height: 54,
     borderRadius: RADII.lg,
     borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    paddingHorizontal: 16,
+  },
+  emailTriggerBtn: {
+    height: 54,
+    borderRadius: RADII.lg,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -524,8 +678,13 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     letterSpacing: 0.1,
   },
+  bannerError: {
+    fontSize: 13.5,
+    fontWeight: '500',
+    textAlign: 'center',
+    marginBottom: 2,
+  },
   infoBanner: {
-    marginTop: 12,
     paddingHorizontal: 14,
     paddingVertical: 10,
     borderRadius: RADII.md,
@@ -536,36 +695,28 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     textAlign: 'center',
   },
-  dividerRow: {
-    flexDirection: 'row',
+  switchModeBtn: {
+    paddingVertical: 12,
     alignItems: 'center',
-    gap: 12,
-    marginVertical: 20,
   },
-  dividerLine: {
-    flex: 1,
-    height: StyleSheet.hairlineWidth,
+  switchModeText: {
+    fontSize: 14.5,
   },
-  dividerLabel: {
-    fontSize: 12.5,
-    fontWeight: '500',
+  emailContent: {
+    paddingHorizontal: 22,
+    paddingTop: 18,
+    paddingBottom: 36,
   },
-  segmented: {
-    flexDirection: 'row',
-    padding: 3,
-    borderRadius: RADII.md,
-    marginBottom: 14,
+  emailTitle: {
+    fontSize: 28,
+    fontWeight: '700',
+    letterSpacing: -0.7,
   },
-  segmentItem: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 8,
-    borderRadius: RADII.md - 2,
-  },
-  segmentText: {
-    fontSize: 13.5,
-    letterSpacing: -0.15,
+  emailSub: {
+    fontSize: 15,
+    lineHeight: 21,
+    marginTop: 6,
+    marginBottom: 22,
   },
   formCard: {
     overflow: 'hidden',
@@ -573,7 +724,7 @@ const styles = StyleSheet.create({
   input: {
     fontSize: 16,
     paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingVertical: 15,
   },
   inputDivider: {
     height: StyleSheet.hairlineWidth,
@@ -587,7 +738,7 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 16,
     paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingVertical: 15,
   },
   eyeBtn: {
     paddingHorizontal: 14,
@@ -600,6 +751,6 @@ const styles = StyleSheet.create({
     marginLeft: 4,
   },
   submitBtn: {
-    marginTop: 16,
+    marginTop: 18,
   },
 });
