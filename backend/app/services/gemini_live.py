@@ -244,10 +244,9 @@ async def run_voice_quiz_session(
                 sliding_window=types.SlidingWindow(),
             ),
             session_resumption=types.SessionResumptionConfig(handle=handle),
-            # Natural turn-taking VAD: wait ~1.05s of silence so Veko never interrupts mid-sentence
+            # Balanced start sensitivity (hears speech & barge-in cleanly) + patient ~1.05s end wait
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
-                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
                     end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
                     silence_duration_ms=1050,
                 )
@@ -258,41 +257,6 @@ async def run_voice_quiz_session(
     active_session: list = [None]
     tool_in_flight = False
     resumption_handle: str | None = None
-    ai_turn_buffer: list[str] = []
-    auto_continue_task: list[asyncio.Task | None] = [None]
-    consecutive_auto_continues = 0
-
-    def cancel_auto_continue() -> None:
-        t = auto_continue_task[0]
-        if t and not t.done():
-            t.cancel()
-        auto_continue_task[0] = None
-
-    def _ended_with_question(text: str) -> bool:
-        clean = text.strip()
-        if not clean:
-            return True
-        if clean.endswith("?"):
-            return True
-        # Check the last 120 chars in case of trailing quotes/punctuation
-        tail = clean[-120:].lower()
-        return "?" in tail
-
-    async def _delayed_continue() -> None:
-        nonlocal consecutive_auto_continues
-        try:
-            await asyncio.sleep(2.2)
-            if client_closed.is_set() or tool_in_flight or active_session[0] is None:
-                return
-            consecutive_auto_continues += 1
-            await send_text_turn(
-                "(The student is listening quietly—continue teaching the rest of this current page/section "
-                "smoothly without repeating yourself, and ask a focused check-in question once you finish explaining this point.)"
-            )
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
 
     async def send_text_turn(text: str) -> None:
         sess = active_session[0]
@@ -337,8 +301,6 @@ async def run_voice_quiz_session(
 
                 if event_type == "start":
                     continue
-                cancel_auto_continue()
-                consecutive_auto_continues = 0
                 if event_type == "jump_section":
                     idx = int(event.get("section_index", 1))
                     updated = await asyncio.to_thread(
@@ -591,14 +553,10 @@ async def run_voice_quiz_session(
                                 continue
 
                             if getattr(server_content, "interrupted", False):
-                                cancel_auto_continue()
-                                ai_turn_buffer.clear()
                                 await _safe_send_json(websocket, {"type": "interrupted"})
 
                             input_tx = getattr(server_content, "input_transcription", None)
                             if input_tx and getattr(input_tx, "text", None):
-                                cancel_auto_continue()
-                                consecutive_auto_continues = 0
                                 await _safe_send_json(
                                     websocket,
                                     {
@@ -609,8 +567,6 @@ async def run_voice_quiz_session(
 
                             output_tx = getattr(server_content, "output_transcription", None)
                             if output_tx and getattr(output_tx, "text", None):
-                                cancel_auto_continue()
-                                ai_turn_buffer.append(output_tx.text)
                                 await _safe_send_json(
                                     websocket,
                                     {
@@ -627,17 +583,7 @@ async def run_voice_quiz_session(
                                         await _safe_send_bytes(websocket, inline_data.data)
 
                             if getattr(server_content, "turn_complete", False):
-                                full_ai = "".join(ai_turn_buffer).strip()
-                                ai_turn_buffer.clear()
                                 await _safe_send_json(websocket, {"type": "turn_complete"})
-                                # Only pause when Veko actually asked a question; otherwise auto-continue smoothly
-                                if (
-                                    full_ai
-                                    and not _ended_with_question(full_ai)
-                                    and consecutive_auto_continues < 2
-                                ):
-                                    cancel_auto_continue()
-                                    auto_continue_task[0] = asyncio.create_task(_delayed_continue())
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -657,7 +603,6 @@ async def run_voice_quiz_session(
                 )
                 break
     finally:
-        cancel_auto_continue()
         client_closed.set()
         active_session[0] = None
         upstream.cancel()

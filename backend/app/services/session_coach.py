@@ -109,8 +109,8 @@ SESSION TRANSCRIPT FOR SECTION {section_index}:
     client = genai.Client(api_key=settings.gemini_api_key)
     models_to_try = [settings.extraction_model] + [
         m.strip() for m in settings.extraction_fallback_models.split(",") if m.strip()
-    ]
-    models_to_try = list(dict.fromkeys(models_to_try))[:3]
+    ] + ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    models_to_try = list(dict.fromkeys(models_to_try))[:5]
 
     def _call(model_name: str) -> _CoachSummaryPayload:
         resp = client.models.generate_content(

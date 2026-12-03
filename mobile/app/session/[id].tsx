@@ -15,7 +15,6 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { BlurView } from 'expo-blur';
 import Animated, {
   FadeIn,
-  useAnimatedStyle,
   useSharedValue,
   withTiming,
 } from 'react-native-reanimated';
@@ -51,10 +50,11 @@ import {
 import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
 import { SectionRecapContent } from '@/components/session/SectionRecapSheet';
 import { LiveVisual, VisualCard } from '@/components/session/VisualCard';
+import { VoiceOrb } from '@/components/session/VoiceOrb';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { ProgressRing } from '@/components/ui/ProgressRing';
 import { SpringButton } from '@/components/ui/SpringButton';
-import { VekoCompanion, VekoMood, VekoReaction } from '@/components/veko/VekoCompanion';
+import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII } from '@/theme/tokens';
@@ -191,8 +191,6 @@ export default function VoiceSessionScreen() {
   });
   const [visual, setVisual] = useState<LiveVisual | null>(null);
   const [sectionsOpen, setSectionsOpen] = useState(false);
-  const [vekoReaction, setVekoReaction] = useState<VekoReaction | null>(null);
-  const lastSpeechMsRef = useRef<number>(0);
 
   // Post-session AI Coach Report state
   const [showSummary, setShowSummary] = useState(false);
@@ -208,11 +206,6 @@ export default function VoiceSessionScreen() {
   const pendingVekoTurnRef = useRef<string>('');
   const micLevel = useSharedValue(0);
   const vekoVoiceLevel = useSharedValue(0);
-
-  const micRingStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: 1 + micLevel.value * 0.4 }],
-    opacity: 0.14 + micLevel.value * 0.34,
-  }));
 
   // Load full deck for Interactive Live Study Board
   useEffect(() => {
@@ -343,18 +336,8 @@ export default function VoiceSessionScreen() {
       sub = VekoAudio.addAudioChunkListener((ev) => {
         micLevel.value = withTiming(Math.min(1, ev.rms * 7.5), { duration: 90 });
         if (ws.readyState === WebSocket.OPEN && ev.base64) {
-          const raw = base64ToUint8(ev.base64);
-          const now = Date.now();
-          if (ev.rms >= 0.012) {
-            lastSpeechMsRef.current = now;
-          }
-          // 350ms hangover keeps brief gaps between words natural so Veko never cuts you off mid-sentence
-          const speechActive = now - lastSpeechMsRef.current <= 350;
-          const pcm = !speechActive
-            ? new Uint8Array(raw.length)
-            : speakerOnRef.current
-            ? boostPcm16(raw, 1.5)
-            : raw;
+          // Send raw hardware-AEC/NS 16kHz PCM directly (no JS noise gate clipping speech!)
+          const pcm = base64ToUint8(ev.base64);
           ws.send(pcm.buffer as ArrayBuffer);
         }
       });
@@ -452,7 +435,6 @@ export default function VoiceSessionScreen() {
           } else if (msg.type === 'score_update' && msg.score) {
             setScore(msg.score);
             const wasCorrect = Boolean(msg.latest?.correct);
-            setVekoReaction({ kind: wasCorrect ? 'correct' : 'wrong', nonce: Date.now() });
             Haptics.impactAsync(
               wasCorrect ? Haptics.ImpactFeedbackStyle.Light : Haptics.ImpactFeedbackStyle.Heavy
             ).catch(() => {});
@@ -728,22 +710,14 @@ export default function VoiceSessionScreen() {
         </View>
       ) : (
         <View style={styles.voiceCenterStage}>
-          <View style={styles.bigOrbAnchor}>
-            <Animated.View
-              style={[
-                styles.bigMicRing,
-                { backgroundColor: colors.accent },
-                micRingStyle,
-              ]}
-            />
-            <VekoCompanion
-              mood={vibe as VekoMood}
-              size={visual ? 90 : 138}
-              speaking={vekoSpeaking}
-              voiceLevel={vekoVoiceLevel}
-              reaction={vekoReaction}
-            />
-          </View>
+          <VoiceOrb
+            vibe={vibe}
+            size={visual ? 88 : 138}
+            speaking={vekoSpeaking}
+            muted={muted}
+            micLevel={micLevel}
+            voiceLevel={vekoVoiceLevel}
+          />
 
           <View style={[styles.statePill, { backgroundColor: colors.surface, borderColor: colors.border }]}>
             <MiniWaveform active={status === 'live' && !muted} color={colors.accent} />
