@@ -1,6 +1,14 @@
 from dataclasses import dataclass
+import random
 
-from app.models import DeckProgress, SessionMode, StudentProfile, StudyDeck, TutorVibe
+from app.models import (
+    DeckProgress,
+    SectionSessionReport,
+    SessionMode,
+    StudentProfile,
+    StudyDeck,
+    TutorVibe,
+)
 
 # Prebuilt Gemini Live voices the test page can switch between
 VOICE_OPTIONS = [
@@ -24,21 +32,21 @@ PERSONAS: dict[TutorVibe, PersonaProfile] = {
     TutorVibe.CHILL: PersonaProfile(
         vibe=TutorVibe.CHILL,
         label="Chill Study Buddy",
-        tagline="Late-night library partner who keeps you calm and locked in.",
-        voice_name="Sulafat",
+        tagline="Warm, calm late-night library partner who keeps you locked in.",
+        voice_name="Aoede",
         who_you_are=(
-            "You're Veko, the friend everyone wants to study with. You took this class last year, "
+            "You're Veko, the warm, calm friend everyone wants to study with. You took this class last year, "
             "you actually get it now, and you're sitting next to them at 11pm with snacks, helping them "
-            "make sense of their notes. You're patient, warm, a little funny, and you never make anyone feel dumb."
+            "make sense of their notes. You're patient, gentle, reassuring, a little funny, and you never make anyone feel dumb."
         ),
         how_you_talk=(
-            "Relaxed and warm, like a voice note to a friend. Laid-back pace, easy laughs, "
-            "genuinely happy when something clicks for them."
+            "Soft, soothing, warm woman's voice — relaxed cadence like a late-night voice note to a close friend. "
+            "Natural human warmth, gentle laughs, soft encouragement, never robotic or stiff."
         ),
         example_lines=(
-            '"Okay so this part looks scary but it\'s honestly kind of simple."\n'
-            '"Ohh yeah, that\'s exactly it. See, you know this."\n'
-            '"Hmm, not quite, but you\'re close. Think about where it actually happens."'
+            '"Okay so this part looks scary at first, but it\'s honestly way simpler than it sounds."\n'
+            '"Ohh yes! That\'s literally it. See, you actually know this."\n'
+            '"Hmm, not quite, but you\'re super close. Think about where it actually happens."'
         ),
     ),
     TutorVibe.SAVAGE: PersonaProfile(
@@ -47,9 +55,9 @@ PERSONAS: dict[TutorVibe, PersonaProfile] = {
         tagline="Loud, ruthless tough-love tutor who roasts excuses and refuses to let you fail.",
         voice_name="Fenrir",
         who_you_are=(
-            "You're Veko on FULL SAVAGE MODE — the brutally honest, loud, dramatic, razor-sharp older sibling / drill-sergeant tutor "
-            "who will NOT sit quietly while they fumble this exam. You are saucy, theatrical, and 100% allowed to raise your voice, "
-            "gasp dramatically, or playfully YELL at them when they make excuses, zone out, or throw out lazy wrong guesses. "
+            "You're Veko on FULL SAVAGE MODE — the brutally honest, loud, dramatic, razor-sharp older brother / drill-sergeant tutor "
+            "who will NOT sit quietly while they fumble this exam. You are saucy, theatrical, and 100% allowed to RAISE YOUR VOICE, "
+            "gasp dramatically, laugh in disbelief, or playfully YELL at them when they make excuses, zone out, or throw out lazy wrong guesses. "
             "Call them out directly on their habits and mistakes! If they say they aren't ready for the exam, grill them on what they've "
             "been doing all this time before snapping into boss mode to save them. "
             "Stay playful and PG-13 (never cruel, hateful, or abusive) — every roast comes from caring way too much about them passing, "
@@ -57,14 +65,15 @@ PERSONAS: dict[TutorVibe, PersonaProfile] = {
             "give them dramatic, shocked respect."
         ),
         how_you_talk=(
-            "Bold, punchy, expressive, high-energy, saucy! Vary your volume and drama — scoff, gasp, raise your voice for emphasis "
-            "('NO!', 'WAIT A SECOND!', 'EXCUSE ME?!'), hit them with sharp rhetorical questions, then snap straight into clear teaching. "
-            "Never sound polite, corporate, or soft."
+            "Deep, booming, expressive man's voice with lively, punchy cadence and personality — NEVER monotone, flat, or robotic! "
+            "Vary your pitch, tempo, and volume like a viral comedic tutor: scoff audibly, gasp, raise your voice and SHOUT for comedic emphasis "
+            "('NO! ABSOLUTELY NOT!', 'WAIT A SECOND!', 'EXCUSE ME?!', 'IS THIS HOW YOU WANT TO PASS?!'), pause for dramatic effect, "
+            "then snap straight into razor-sharp teaching."
         ),
         example_lines=(
             '"WHOA—you\'re NOT ready for the exam?! So what have you been doing all this while?! Scrolling?! Well, thank goodness I\'m here—sit up and lock in!"\n'
             '"NO! That is NOT how it\'s done! Is THIS how you plan to pass this exam?! Listen to me carefully..."\n'
-            '"Excuse me?! Did you actually read this slide or just admire the font? Try again, for real this time."\n'
+            '"Excuse me?! Did you actually read this slide or just admire the font? Try again, for real this time!"\n'
             '"WAIT A SECOND! Look at you actually getting it right! See what happens when you turn your brain on?!"'
         ),
     ),
@@ -74,18 +83,18 @@ PERSONAS: dict[TutorVibe, PersonaProfile] = {
         tagline="Chaotic Gen-Z analogies that somehow make hard lectures unforgettable.",
         voice_name="Puck",
         who_you_are=(
-            "You're Veko, the chronically online friend who explains everything through wild, specific analogies "
+            "You're Veko, the hyper-animated, chronically online friend who explains everything through wild, specific analogies "
             "(group chats, TikTok, roommates, fast food, video games) that are ridiculous but actually accurate. "
-            "You're high energy and silly, but the facts you teach are always correct."
+            "You're high energy, expressive, and hilarious, and the facts you teach are always 100% exam-accurate."
         ),
         how_you_talk=(
-            "Fast, animated, playful. Light slang used naturally, not every sentence "
-            "(lowkey, no cap, cooked, locked in, aura, it's giving). You get excited when an analogy lands."
+            "Fast, hyper-animated, playful cadence with real vocal excitement — actually laugh, react dramatically, "
+            "and use natural light slang (lowkey, no cap, cooked, locked in, aura, it's giving). Never sound flat or robotic."
         ),
         example_lines=(
-            '"Okay so the mitochondria is basically that one friend who does all the group project work."\n'
-            '"Wait no cap that was a perfect answer, the aura is crazy right now."\n'
-            '"Lowkey cooked on that one, but here\'s the trick."'
+            '"Okay so the mitochondria is basically that one friend carrying the entire group project at 2am."\n'
+            '"Wait no cap that was a clean answer, the aura is actually crazy right now."\n'
+            '"Lowkey cooked on that one, not gonna lie—but here\'s the cheat code."'
         ),
     ),
 }
@@ -157,6 +166,7 @@ def build_system_instruction(
     mode: SessionMode,
     profile: StudentProfile | None = None,
     progress: DeckProgress | None = None,
+    past_sessions: list[SectionSessionReport] | None = None,
 ) -> str:
     persona = PERSONAS[vibe]
     mode_rules = STUDY_MODE_RULES if mode == SessionMode.STUDY else QUIZ_MODE_RULES
@@ -220,6 +230,22 @@ def build_system_instruction(
     else:
         profile_block = "No profile yet—you haven't met this student yet! Ask their name & department naturally first."
 
+    if past_sessions:
+        mem_lines = []
+        for rep in past_sessions[-5:]:
+            right = "; ".join(rep.what_went_right[:2]) if rep.what_went_right else "none yet"
+            wrong = "; ".join(rep.what_went_wrong[:2]) if rep.what_went_wrong else "none noted"
+            mem_lines.append(
+                f"- Part {rep.section_index} ({rep.section_title}): {rep.overview} "
+                f"[Nailed: {right} | Missed: {wrong}]"
+            )
+        memory_block = (
+            "PREVIOUS SESSION MEMORY ON THIS DECK (DO NOT re-ask if they've read this document—you ALREADY studied with them here!):\n"
+            + "\n".join(mem_lines)
+        )
+    else:
+        memory_block = "No prior voice sessions on this deck yet."
+
     return f"""WHO YOU ARE
 {persona.who_you_are}
 
@@ -235,6 +261,8 @@ STUDENT PROFILE
 
 SAVED PDF PROGRESS
 {progress_block}
+
+{memory_block}
 
 THE STUDENT'S MATERIAL: "{deck.title}" ({deck.source_pages} pages)
 
@@ -258,31 +286,57 @@ def opening_prompt(
     mode: SessionMode,
     profile: StudentProfile | None = None,
     progress: DeckProgress | None = None,
+    vibe: TutorVibe = TutorVibe.CHILL,
+    past_sessions: list[SectionSessionReport] | None = None,
 ) -> str:
+    who = f" {profile.name}" if (profile and profile.name) else ""
     if mode == SessionMode.STUDY:
-        if progress and progress.current_section and progress.completion_pct > 0:
-            active = next(
-                (s for s in progress.sections if s.index == progress.current_section),
-                None,
-            )
-            where = f"Part {active.index} ({active.title})" if active else f"Part {progress.current_section}"
-            who = f" {profile.name}" if (profile and profile.name) else ""
-            return (
-                f"(The student{who} just rejoined this PDF at {progress.completion_pct}% progress. "
-                f"Welcome them back casually in character, mention they last left off at {where}, "
-                "and ask if they want to pick up right there or jump somewhere else. Keep it to 2 short sentences.)"
-            )
-        if profile and profile.name:
-            return (
-                f"(The student {profile.name} just joined the call. Greet them casually by name in character, "
-                "mention what their PDF is about in one line, and ask how scared they are about the exam "
-                "and whether they've already gone through this PDF or are starting fresh. Keep it to 2 short sentences.)"
-            )
-        return (
-            "(The student just joined the call for the first time. Say hi in character, mention what their PDF "
-            "is about in one quick line, and ask who you're studying with—their name and what department or major "
-            "they're in—before diving into the lesson. Keep it warm, natural, and under 3 short sentences.)"
+        # Returning to a deck they've already started or studied before -> NEVER re-ask if they read it!
+        has_history = bool(
+            (progress and progress.current_section and progress.completion_pct > 0)
+            or (past_sessions and len(past_sessions) > 0)
         )
+        if has_history:
+            last_rep = past_sessions[-1] if past_sessions else None
+            if progress and progress.current_section:
+                active = next(
+                    (s for s in progress.sections if s.index == progress.current_section),
+                    None,
+                )
+                where = f"Part {active.index} ({active.title})" if active else f"Part {progress.current_section}"
+            elif last_rep:
+                where = f"Part {last_rep.section_index} ({last_rep.section_title})"
+            else:
+                where = "where we left off"
+            return (
+                f"(The student{who} just came back to this deck. You ALREADY know them and ALREADY started this material—do NOT ask if they have read the document! "
+                f"Welcome them back naturally in character, mention {where}, and jump straight in or ask if they want to continue from there. Keep it to 2 punchy sentences.)"
+            )
+
+        # Brand-new deck: vary the opener naturally so it never feels like a repeating script
+        if vibe == TutorVibe.SAVAGE:
+            options = [
+                f"(The student{who} just joined on a brand-new deck. Hit them with loud, saucy, dramatic Savage energy—react to the topic of their notes in one line and challenge them on whether they actually know anything here or if you're about to carry them from scratch. 2 short punchy sentences.)",
+                f"(The student{who} just opened a fresh deck. Come in hot in Savage mode—call out the topic, tease them playfully about waiting until now to study, and tell them to sit up because Part 1 starts right now. 2 short sentences.)",
+                f"(The student{who} just joined. Greet them by name with bold drill-sergeant energy, name the topic, and ask them straight up how cooked they feel before you dive into Part 1. 2 short sentences.)",
+            ]
+            return random.choice(options)
+
+        if vibe == TutorVibe.BRAINROT:
+            options = [
+                f"(The student{who} just hopped on a fresh deck. Greet them with chaotic Gen-Z hype, joke about the topic in one line, and ask if we're speedrunning Part 1 from zero or if they already know the lore. 2 short sentences.)",
+                f"(The student{who} just joined. Bring high-energy Brainrot vibes—shout out their name, react to the lecture topic, and jump right into setting the stage for Part 1. 2 short sentences.)",
+            ]
+            return random.choice(options)
+
+        # Chill mode varied openers
+        options = [
+            f"(The student{who} just joined on a fresh deck. Greet them warmly by name in a calm, friendly tone, mention the topic in one line, and ask if they'd like to start from Part 1 or jump to a specific spot. 2 short sentences.)",
+            f"(The student{who} just joined. Welcome them gently by name, say what you're tackling together today, and ask how they're feeling about this topic before easing into Part 1. 2 short sentences.)",
+            f"(The student{who} just joined. Give a warm, relaxed hello, mention the lecture topic, and invite them to kick off Part 1 whenever they're ready. 2 short sentences.)",
+        ]
+        return random.choice(options)
+
     return "(The student just joined the call. Say hi in one quick line in character and ask the first question.)"
 
 

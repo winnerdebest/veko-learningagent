@@ -9,7 +9,7 @@ from app.auth import DEFAULT_DEV_USER_ID
 from app.config import settings
 from app.models import AnswerRecord, QuizScoreState, SessionMode, StudyDeck, TutorVibe
 from app.personas import PERSONAS, build_system_instruction, control_prompt, opening_prompt
-from app.store import deck_store, profile_store
+from app.store import deck_store, profile_store, section_session_store
 
 logger = logging.getLogger("veko.live")
 
@@ -213,17 +213,19 @@ async def run_voice_quiz_session(
     voice = voice_name or persona.voice_name
     student_profile = profile_store.get(user_id)
     deck_progress = deck_store.get_progress(deck)
+    past_sessions = section_session_store.list_for_deck(user_id, deck.deck_id)
     system_instruction = build_system_instruction(
-        deck, vibe, mode, student_profile, deck_progress
+        deck, vibe, mode, student_profile, deck_progress, past_sessions=past_sessions
     )
     score_state = QuizScoreState(total_questions=len(deck.questions))
 
+    is_native_audio = "native-audio" in model_name.lower()
     client = genai.Client(
         api_key=settings.gemini_api_key,
-        http_options={"api_version": "v1beta"},
+        http_options={"api_version": "v1alpha" if is_native_audio else "v1beta"},
     )
 
-    live_config = types.LiveConnectConfig(
+    live_config_kwargs = dict(
         response_modalities=[types.Modality.AUDIO],
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
@@ -243,6 +245,9 @@ async def run_voice_quiz_session(
             sliding_window=types.SlidingWindow(),
         ),
     )
+    if is_native_audio:
+        live_config_kwargs["enable_affective_dialog"] = True
+    live_config = types.LiveConnectConfig(**live_config_kwargs)
 
     async def send_text_turn(text: str) -> None:
         await session.send_client_content(
@@ -306,7 +311,15 @@ async def run_voice_quiz_session(
                         event_type = event.get("type", "")
 
                         if event_type == "start":
-                            await send_text_turn(opening_prompt(mode, student_profile, deck_progress))
+                            await send_text_turn(
+                                opening_prompt(
+                                    mode,
+                                    student_profile,
+                                    deck_progress,
+                                    vibe=vibe,
+                                    past_sessions=past_sessions,
+                                )
+                            )
                         elif event_type == "jump_section":
                             idx = int(event.get("section_index", 1))
                             updated = deck_store.update_progress(deck, current_section_index=idx)

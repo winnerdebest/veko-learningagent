@@ -14,11 +14,11 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     extraction_model: str = "gemini-3.5-flash-lite"
     extraction_fallback_models: str = "gemini-3.8-flash,gemini-4-hydrogen,gemini-3.7-flash,gemini-3.6-flash,gemini-3.1-flash-lite"
-    live_model: str = "gemini-3.8-live"
+    live_model: str = "gemini-2.5-flash-native-audio-preview-12-2025"
     # Models the test page is allowed to switch between for A/B voice comparisons
     live_model_options: str = (
-        "gemini-3.8-live,gemini-2.5-flash-native-audio-latest,"
-        "gemini-2.5-flash-native-audio-preview-12-2025,gemini-3.1-flash-live-preview"
+        "gemini-2.5-flash-native-audio-preview-12-2025,gemini-2.5-flash-native-audio-latest,"
+        "gemini-3.8-live,gemini-3.1-flash-live-preview"
     )
     host: str = "0.0.0.0"
     port: int = 8000
