@@ -12,8 +12,22 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Linking from 'expo-linking';
+import * as WebBrowser from 'expo-web-browser';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import Animated, { FadeIn, FadeInDown, FadeInRight } from 'react-native-reanimated';
+import Animated, {
+  Easing,
+  FadeIn,
+  FadeInDown,
+  FadeInRight,
+  FadeOut,
+  FadeOutLeft,
+  ZoomIn,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import Svg, { Path } from 'react-native-svg';
 import { Check, ChevronLeft, Eye, EyeOff, Mail } from 'lucide-react-native';
@@ -21,10 +35,15 @@ import { Check, ChevronLeft, Eye, EyeOff, Mail } from 'lucide-react-native';
 import { API_BASE_URL, TutorVibe } from '@/api/client';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { SpringButton } from '@/components/ui/SpringButton';
-import { VekoCompanion } from '@/components/veko/VekoCompanion';
+import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/theme/ThemeProvider';
-import { RADII } from '@/theme/tokens';
+import { RADII, SPRING_CONFIG } from '@/theme/tokens';
+
+// Complete any pending in-app auth session on cold resume
+WebBrowser.maybeCompleteAuthSession();
+
+const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
 const VIBE_LABELS: Record<TutorVibe, string> = {
   chill: 'Chill Study Buddy',
@@ -63,6 +82,154 @@ function AppleLogo({ size = 20, color }: { size?: number; color: string }) {
   );
 }
 
+function TactileButton({
+  onPress,
+  disabled,
+  style,
+  children,
+}: {
+  onPress: () => void;
+  disabled?: boolean;
+  style?: object;
+  children: React.ReactNode;
+}) {
+  const scale = useSharedValue(1);
+  const animStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: scale.value }],
+  }));
+  return (
+    <AnimatedPressable
+      onPress={onPress}
+      disabled={disabled}
+      onPressIn={() => {
+        scale.value = withSpring(0.975, SPRING_CONFIG);
+      }}
+      onPressOut={() => {
+        scale.value = withSpring(1, SPRING_CONFIG);
+      }}
+      style={[style, animStyle]}
+    >
+      {children}
+    </AnimatedPressable>
+  );
+}
+
+type HandoffStage = 'idle' | 'verifying' | 'syncing' | 'done';
+
+function AuthHandoffView({
+  stage,
+  firstName,
+  vibeLabel,
+  vibeMood,
+}: {
+  stage: Exclude<HandoffStage, 'idle'>;
+  firstName: string;
+  vibeLabel: string | null;
+  vibeMood: VekoMood;
+}) {
+  const { colors } = useTheme();
+  const pulse = useSharedValue(0.88);
+  const ringOpacity = useSharedValue(0.38);
+
+  useEffect(() => {
+    if (stage === 'done') {
+      pulse.value = withSpring(1.06, { damping: 14, stiffness: 180 });
+      ringOpacity.value = withTiming(0.22, { duration: 300 });
+      return;
+    }
+    pulse.value = withRepeat(
+      withTiming(1.16, { duration: 1100, easing: Easing.inOut(Easing.ease) }),
+      -1,
+      true
+    );
+    ringOpacity.value = withRepeat(
+      withTiming(0.12, { duration: 1100, easing: Easing.inOut(Easing.ease) }),
+      -1,
+      true
+    );
+  }, [stage, pulse, ringOpacity]);
+
+  const haloStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: pulse.value }],
+    opacity: ringOpacity.value,
+  }));
+
+  const title =
+    stage === 'verifying'
+      ? 'Signing you in...'
+      : stage === 'syncing'
+      ? vibeLabel
+        ? `Saving your ${vibeLabel} plan...`
+        : 'Setting up your study desk...'
+      : firstName
+      ? `You’re all set, ${firstName}`
+      : 'You’re all set';
+
+  const sub =
+    stage === 'done'
+      ? 'Opening your library now...'
+      : 'Just a second while Veko syncs your account.';
+
+  return (
+    <Animated.View entering={FadeIn.duration(240)} exiting={FadeOut.duration(200)} style={styles.handoffWrap}>
+      <View style={styles.haloContainer}>
+        <Animated.View
+          style={[
+            styles.haloRing,
+            { backgroundColor: colors.accent },
+            haloStyle,
+          ]}
+        />
+        <VekoCompanion
+          mood={stage === 'done' ? vibeMood : 'thinking'}
+          size={112}
+          speaking={stage !== 'done'}
+        />
+        {stage === 'done' ? (
+          <Animated.View
+            entering={ZoomIn.springify().damping(14).stiffness(220)}
+            style={[
+              styles.doneCheckBadge,
+              { backgroundColor: colors.accent, borderColor: colors.bg },
+            ]}
+          >
+            <Check size={18} color={colors.accentInk} strokeWidth={3} />
+          </Animated.View>
+        ) : null}
+      </View>
+
+      <Animated.Text
+        key={stage}
+        entering={FadeInDown.duration(220)}
+        style={[styles.handoffTitle, { color: colors.ink }]}
+      >
+        {title}
+      </Animated.Text>
+      <Text style={[styles.handoffSub, { color: colors.inkSecondary }]}>{sub}</Text>
+
+      {/* Progress dots showing live step */}
+      <View style={styles.handoffDots}>
+        {(['verifying', 'syncing', 'done'] as const).map((s, idx) => {
+          const currentIdx = stage === 'verifying' ? 0 : stage === 'syncing' ? 1 : 2;
+          const active = idx <= currentIdx;
+          return (
+            <View
+              key={s}
+              style={[
+                styles.handoffDot,
+                {
+                  backgroundColor: active ? colors.accent : colors.surfaceSubtle,
+                  width: idx === currentIdx ? 22 : 8,
+                },
+              ]}
+            />
+          );
+        })}
+      </View>
+    </Animated.View>
+  );
+}
+
 export default function AuthScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{
@@ -76,14 +243,14 @@ export default function AuthScreen() {
   const [authMode, setAuthMode] = useState<'signup' | 'login'>(
     params.mode === 'login' ? 'login' : 'signup'
   );
-  // Progressive 2-stage flow: 'methods' (clean 3-button gate) -> 'email' (focused email form)
   const [view, setView] = useState<'methods' | 'email'>('methods');
+  const [handoffStage, setHandoffStage] = useState<HandoffStage>('idle');
+
   const [name, setName] = useState(pendingOnboarding?.name || '');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
+  const [googleOpening, setGoogleOpening] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
@@ -101,13 +268,33 @@ export default function AuthScreen() {
     }
   }, [pendingOnboarding?.name, name]);
 
-  const finishAuthNavigation = useCallback(
-    (authedUser: { onboarding_completed: boolean }) => {
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      if (authedUser.onboarding_completed) {
-        router.replace('/(tabs)');
-      } else {
-        router.replace('/onboarding');
+  const runAnimatedHandoff = useCallback(
+    async (authAction: () => Promise<{ onboarding_completed: boolean; name?: string }>) => {
+      setErrorMsg(null);
+      setInfoMsg(null);
+      setHandoffStage('verifying');
+
+      const syncTimer = setTimeout(() => {
+        setHandoffStage((curr) => (curr === 'verifying' ? 'syncing' : curr));
+      }, 650);
+
+      try {
+        const authed = await authAction();
+        clearTimeout(syncTimer);
+        setHandoffStage('done');
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        setTimeout(() => {
+          if (authed.onboarding_completed) {
+            router.replace('/(tabs)');
+          } else {
+            router.replace('/onboarding');
+          }
+        }, 850);
+      } catch (err) {
+        clearTimeout(syncTimer);
+        setHandoffStage('idle');
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
+        throw err;
       }
     },
     [router]
@@ -117,19 +304,15 @@ export default function AuthScreen() {
     async (incomingToken: string) => {
       if (!incomingToken || handledTokenRef.current === incomingToken) return;
       handledTokenRef.current = incomingToken;
-      setGoogleLoading(true);
-      setErrorMsg(null);
+      setGoogleOpening(false);
       try {
-        const authed = await loginWithToken(incomingToken);
-        finishAuthNavigation(authed);
+        await runAnimatedHandoff(() => loginWithToken(incomingToken));
       } catch (err) {
         handledTokenRef.current = null;
         setErrorMsg(err instanceof Error ? err.message : 'Google sign-in failed. Please try again.');
-      } finally {
-        setGoogleLoading(false);
       }
     },
-    [finishAuthNavigation, loginWithToken]
+    [loginWithToken, runAnimatedHandoff]
   );
 
   // Handle veko://auth?token=... when opened via Expo Router params
@@ -137,14 +320,14 @@ export default function AuthScreen() {
     if (typeof params.token === 'string' && params.token) {
       handleOAuthCallbackToken(params.token);
     } else if (typeof params.error === 'string' && params.error) {
-      setGoogleLoading(false);
+      setGoogleOpening(false);
       if (params.error !== 'cancelled') {
         setErrorMsg('Google sign-in could not be completed. Please try again.');
       }
     }
   }, [params.token, params.error, handleOAuthCallbackToken]);
 
-  // Also listen for deep-link URL events while screen stays mounted
+  // Also listen for deep-link URL events (fallback when external browser is used)
   useEffect(() => {
     const sub = Linking.addEventListener('url', ({ url }) => {
       const parsed = Linking.parse(url);
@@ -153,7 +336,7 @@ export default function AuthScreen() {
       if (tok) {
         handleOAuthCallbackToken(tok);
       } else if (err) {
-        setGoogleLoading(false);
+        setGoogleOpening(false);
         if (err !== 'cancelled') {
           setErrorMsg('Google sign-in could not be completed. Please try again.');
         }
@@ -166,14 +349,42 @@ export default function AuthScreen() {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setErrorMsg(null);
     setInfoMsg(null);
-    setGoogleLoading(true);
+    setGoogleOpening(true);
+
+    const redirectUri = 'veko://auth';
+    const inAppUrl = `${API_BASE_URL}/api/auth/google/start?redirect_to=${encodeURIComponent(redirectUri)}&inapp=true`;
+
     try {
-      const startUrl = `${API_BASE_URL}/api/auth/google/start?redirect_to=${encodeURIComponent('veko://auth')}`;
-      await Linking.openURL(startUrl);
-      setTimeout(() => setGoogleLoading(false), 4500);
+      // Open native in-app mini browser (Chrome Custom Tabs on Android / ASWebAuthenticationSession on iOS)
+      const result = await WebBrowser.openAuthSessionAsync(inAppUrl, redirectUri, {
+        toolbarColor: colors.bg,
+        controlsColor: colors.accent,
+        showInRecents: false,
+      });
+
+      setGoogleOpening(false);
+
+      if (result.type === 'success' && result.url) {
+        const parsed = Linking.parse(result.url);
+        const tok = typeof parsed.queryParams?.token === 'string' ? parsed.queryParams.token : null;
+        const err = typeof parsed.queryParams?.error === 'string' ? parsed.queryParams.error : null;
+        if (tok) {
+          await handleOAuthCallbackToken(tok);
+        } else if (err && err !== 'cancelled') {
+          setErrorMsg('Google sign-in could not be completed. Please try again.');
+        }
+      }
+      // If result.type is 'cancel' or 'dismiss', stay cleanly on the 3-button gate with zero error
     } catch {
-      setGoogleLoading(false);
-      setErrorMsg('Could not open Google sign-in. Please check your browser.');
+      // Graceful fallback if running on an older dev APK without expo-web-browser compiled in
+      try {
+        const externalUrl = `${API_BASE_URL}/api/auth/google/start?redirect_to=${encodeURIComponent(redirectUri)}`;
+        await Linking.openURL(externalUrl);
+        setTimeout(() => setGoogleOpening(false), 3500);
+      } catch {
+        setGoogleOpening(false);
+        setErrorMsg('Could not open Google sign-in right now. Please try again.');
+      }
     }
   };
 
@@ -191,17 +402,13 @@ export default function AuthScreen() {
       return;
     }
 
-    setErrorMsg(null);
-    setInfoMsg(null);
-    setLoading(true);
     try {
-      const authed =
+      await runAnimatedHandoff(() =>
         authMode === 'signup'
-          ? await register(cleanEmail, password, name.trim() || pendingOnboarding?.name || '')
-          : await login(cleanEmail, password);
-      finishAuthNavigation(authed);
+          ? register(cleanEmail, password, name.trim() || pendingOnboarding?.name || '')
+          : login(cleanEmail, password)
+      );
     } catch (err) {
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
       setErrorMsg(
         err instanceof Error
           ? err.message
@@ -209,8 +416,6 @@ export default function AuthScreen() {
           ? 'Could not create your account.'
           : 'Invalid email or password.'
       );
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -231,11 +436,25 @@ export default function AuthScreen() {
 
   const isDark = colors.mode === 'dark';
   const fromOnboarding = Boolean(pendingOnboarding);
-  const firstName = (pendingOnboarding?.name || '').trim().split(/\s+/)[0];
+  const firstName = (pendingOnboarding?.name || name || '').trim().split(/\s+/)[0];
   const savedVibe = pendingOnboarding?.default_vibe
     ? VIBE_LABELS[pendingOnboarding.default_vibe]
     : null;
   const savedFocus = pendingOnboarding?.department || pendingOnboarding?.education_level || null;
+  const activeMood: VekoMood = (pendingOnboarding?.default_vibe as VekoMood) || 'happy';
+
+  if (handoffStage !== 'idle') {
+    return (
+      <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
+        <AuthHandoffView
+          stage={handoffStage}
+          firstName={firstName}
+          vibeLabel={savedVibe}
+          vibeMood={activeMood}
+        />
+      </SafeAreaView>
+    );
+  }
 
   const headline =
     authMode === 'login'
@@ -287,13 +506,21 @@ export default function AuthScreen() {
         </View>
 
         {view === 'methods' ? (
-          <View style={styles.methodsContainer}>
+          <Animated.View
+            key="methods"
+            entering={FadeIn.duration(240)}
+            exiting={FadeOutLeft.duration(180)}
+            style={styles.methodsContainer}
+          >
             {/* Center Hero */}
-            <Animated.View entering={FadeIn.duration(280)} style={styles.heroCenter}>
-              <VekoCompanion mood="happy" size={114} speaking variant="mascot3d" />
+            <View style={styles.heroCenter}>
+              <Animated.View entering={FadeInDown.springify().damping(18).stiffness(180)}>
+                <VekoCompanion mood={activeMood} size={108} speaking />
+              </Animated.View>
 
               {fromOnboarding && authMode === 'signup' && (savedVibe || savedFocus) ? (
-                <View
+                <Animated.View
+                  entering={FadeInDown.delay(60).springify().damping(18).stiffness(180)}
                   style={[
                     styles.planPill,
                     { backgroundColor: colors.surface, borderColor: colors.border },
@@ -305,15 +532,28 @@ export default function AuthScreen() {
                   <Text style={[styles.planPillText, { color: colors.ink }]} numberOfLines={1}>
                     {[savedVibe, savedFocus].filter(Boolean).join(' · ')}
                   </Text>
-                </View>
+                </Animated.View>
               ) : null}
 
-              <Text style={[styles.title, { color: colors.ink }]}>{headline}</Text>
-              <Text style={[styles.subtitle, { color: colors.inkSecondary }]}>{subtitle}</Text>
-            </Animated.View>
+              <Animated.Text
+                entering={FadeInDown.delay(100).springify().damping(18).stiffness(180)}
+                style={[styles.title, { color: colors.ink }]}
+              >
+                {headline}
+              </Animated.Text>
+              <Animated.Text
+                entering={FadeInDown.delay(140).duration(240)}
+                style={[styles.subtitle, { color: colors.inkSecondary }]}
+              >
+                {subtitle}
+              </Animated.Text>
+            </View>
 
-            {/* Clean 3-Button Progressive Gate */}
-            <Animated.View entering={FadeInDown.delay(80).duration(280)} style={styles.bottomStack}>
+            {/* Clean 3-Button Progressive Gate with Tactile Springs */}
+            <Animated.View
+              entering={FadeInDown.delay(160).springify().damping(20).stiffness(190)}
+              style={styles.bottomStack}
+            >
               {errorMsg ? (
                 <Text style={[styles.bannerError, { color: colors.danger }]}>{errorMsg}</Text>
               ) : null}
@@ -327,36 +567,35 @@ export default function AuthScreen() {
                 </Animated.View>
               ) : null}
 
-              <Pressable
+              <TactileButton
                 onPress={handleGooglePress}
-                disabled={googleLoading}
-                style={({ pressed }) => [
+                disabled={googleOpening}
+                style={[
                   styles.primarySocialBtn,
                   {
                     backgroundColor: colors.surface,
                     borderColor: colors.borderStrong,
-                    opacity: pressed ? 0.86 : 1,
                   },
                 ]}
               >
-                {googleLoading ? (
+                {googleOpening ? (
                   <ActivityIndicator size="small" color={colors.ink} />
                 ) : (
                   <GoogleLogo size={20} />
                 )}
                 <Text style={[styles.socialBtnText, { color: colors.ink }]}>
-                  {googleLoading ? 'Opening Google...' : 'Continue with Google'}
+                  {googleOpening ? 'Opening Google...' : 'Continue with Google'}
                 </Text>
-              </Pressable>
+              </TactileButton>
 
-              <Pressable
+              <TactileButton
                 onPress={handleApplePress}
-                style={({ pressed }) => [
+                style={[
                   styles.primarySocialBtn,
                   {
                     backgroundColor: isDark ? '#FFFFFF' : '#111111',
                     borderColor: 'transparent',
-                    opacity: pressed ? 0.82 : 0.72,
+                    opacity: 0.72,
                   },
                 ]}
               >
@@ -383,28 +622,25 @@ export default function AuthScreen() {
                     iOS Soon
                   </Text>
                 </View>
-              </Pressable>
+              </TactileButton>
 
-              <Pressable
+              <TactileButton
                 onPress={() => {
                   Haptics.selectionAsync().catch(() => {});
                   setErrorMsg(null);
                   setInfoMsg(null);
                   setView('email');
                 }}
-                style={({ pressed }) => [
+                style={[
                   styles.emailTriggerBtn,
-                  {
-                    backgroundColor: colors.surfaceSubtle,
-                    opacity: pressed ? 0.82 : 1,
-                  },
+                  { backgroundColor: colors.surfaceSubtle },
                 ]}
               >
                 <Mail size={18} color={colors.ink} strokeWidth={2} />
                 <Text style={[styles.socialBtnText, { color: colors.ink }]}>
                   Continue with Email
                 </Text>
-              </Pressable>
+              </TactileButton>
 
               <Pressable
                 onPress={() => {
@@ -432,9 +668,9 @@ export default function AuthScreen() {
                 </Text>
               </Pressable>
             </Animated.View>
-          </View>
+          </Animated.View>
         ) : (
-          /* Stage 2: Focused Email Form (only shown when user taps Continue with Email) */
+          /* Stage 2: Focused Email Form */
           <ScrollView
             contentContainerStyle={styles.emailContent}
             keyboardShouldPersistTaps="handled"
@@ -453,7 +689,6 @@ export default function AuthScreen() {
               </Text>
 
               <GroupedCard padded={false} style={styles.formCard}>
-                {/* Only ask for Name if they skipped onboarding */}
                 {authMode === 'signup' && !fromOnboarding ? (
                   <>
                     <TextInput
@@ -514,7 +749,6 @@ export default function AuthScreen() {
               <SpringButton
                 label={authMode === 'signup' ? 'Create Account & Start Studying' : 'Sign In'}
                 onPress={handleSubmitEmail}
-                loading={loading}
                 disabled={emailDisabled}
                 style={styles.submitBtn}
               />
@@ -752,5 +986,57 @@ const styles = StyleSheet.create({
   },
   submitBtn: {
     marginTop: 18,
+  },
+  handoffWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+  },
+  haloContainer: {
+    width: 156,
+    height: 156,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 24,
+  },
+  haloRing: {
+    position: 'absolute',
+    width: 144,
+    height: 144,
+    borderRadius: 72,
+  },
+  doneCheckBadge: {
+    position: 'absolute',
+    bottom: 14,
+    right: 16,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 3,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  handoffTitle: {
+    fontSize: 24,
+    fontWeight: '700',
+    letterSpacing: -0.5,
+    textAlign: 'center',
+  },
+  handoffSub: {
+    fontSize: 15,
+    textAlign: 'center',
+    lineHeight: 21,
+    marginTop: 6,
+  },
+  handoffDots: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 26,
+  },
+  handoffDot: {
+    height: 8,
+    borderRadius: 4,
   },
 });

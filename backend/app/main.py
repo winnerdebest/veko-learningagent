@@ -129,25 +129,27 @@ async def login_account(payload: LoginRequest) -> AuthResponse:
     return AuthResponse(token=token, user=user)
 
 
-def _create_oauth_state(redirect_uri: str) -> str:
+def _create_oauth_state(redirect_uri: str, direct_redirect: bool = False) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "purpose": "google_oauth",
         "redirect": redirect_uri,
+        "direct": direct_redirect,
         "exp": int((now + timedelta(minutes=10)).timestamp()),
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
 
 
-def _verify_oauth_state(state: str) -> str:
+def _verify_oauth_state(state: str) -> tuple[str, bool]:
     try:
         payload = jwt.decode(state, settings.jwt_secret, algorithms=["HS256"])
         if payload.get("purpose") != "google_oauth":
             raise ValueError("Invalid state purpose")
         redirect_uri = str(payload.get("redirect") or settings.mobile_auth_redirect_uri)
+        direct = bool(payload.get("direct", False))
         if not (redirect_uri.startswith("veko://") or redirect_uri.startswith("exp://")):
-            return settings.mobile_auth_redirect_uri
-        return redirect_uri
+            return settings.mobile_auth_redirect_uri, direct
+        return redirect_uri, direct
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid or expired Google sign-in session.") from exc
 
@@ -197,6 +199,7 @@ def _oauth_bounce_html(deep_link: str, title: str, subtitle: str) -> HTMLRespons
 @app.get("/api/auth/google/start")
 async def google_oauth_start(
     redirect_to: str | None = Query(default=None),
+    inapp: bool = Query(default=False),
 ) -> RedirectResponse:
     if not settings.google_oauth_configured:
         raise HTTPException(
@@ -204,7 +207,7 @@ async def google_oauth_start(
             detail="Google sign-in is not configured on the server yet.",
         )
     target_redirect = (redirect_to or settings.mobile_auth_redirect_uri).strip()
-    state = _create_oauth_state(target_redirect)
+    state = _create_oauth_state(target_redirect, direct_redirect=inapp)
     callback_url = f"{settings.backend_public_url.rstrip('/')}/api/auth/google/callback"
     params = urlencode(
         {
@@ -225,20 +228,29 @@ async def google_oauth_callback(
     code: str | None = Query(default=None),
     state: str | None = Query(default=None),
     error: str | None = Query(default=None),
-) -> HTMLResponse:
+) -> Response:
     target_redirect = settings.mobile_auth_redirect_uri
+    direct_redirect = False
     if state:
         try:
-            target_redirect = _verify_oauth_state(state)
+            target_redirect, direct_redirect = _verify_oauth_state(state)
         except HTTPException:
+            err_link = f"{target_redirect}?error=session_expired"
+            if direct_redirect:
+                return RedirectResponse(url=err_link, status_code=302)
             return _oauth_bounce_html(
-                f"{target_redirect}?error=session_expired",
+                err_link,
                 "Session expired",
                 "Please go back to Veko and try Google sign-in again.",
             )
 
+    def _finish(deep_link: str, title: str, subtitle: str) -> Response:
+        if direct_redirect:
+            return RedirectResponse(url=deep_link, status_code=302)
+        return _oauth_bounce_html(deep_link, title, subtitle)
+
     if error or not code:
-        return _oauth_bounce_html(
+        return _finish(
             f"{target_redirect}?error={urlencode({'e': error or 'cancelled'})[2:]}",
             "Sign-in cancelled",
             "Tap below to return to Veko.",
@@ -306,7 +318,7 @@ async def google_oauth_callback(
     veko_token = create_access_token(user.id)
     sep = "&" if "?" in target_redirect else "?"
     deep_link = f"{target_redirect}{sep}{urlencode({'token': veko_token})}"
-    return _oauth_bounce_html(
+    return _finish(
         deep_link,
         "You're signed in",
         "Taking you back to Veko now...",
