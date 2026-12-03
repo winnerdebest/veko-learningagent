@@ -6,6 +6,7 @@ public class VekoAudioModule: Module {
   private var playerNode: AVAudioPlayerNode?
   private var outFormat: AVAudioFormat?
   private var muted = false
+  private var speakerEnabled = true
 
   public func definition() -> ModuleDefinition {
     Name("VekoAudio")
@@ -21,6 +22,11 @@ public class VekoAudioModule: Module {
 
     Function("setMuted") { (isMuted: Bool) in
       self.muted = isMuted
+    }
+
+    Function("setSpeakerphone") { (enabled: Bool) in
+      self.speakerEnabled = enabled
+      self.applySpeakerRouting(enabled)
     }
 
     Function("playPcmBase64") { (base64: String) in
@@ -47,11 +53,25 @@ public class VekoAudioModule: Module {
     }
   }
 
+  private func applySpeakerRouting(_ enabled: Bool) {
+    let session = AVAudioSession.sharedInstance()
+    do {
+      try session.overrideOutputAudioPort(enabled ? .speaker : .none)
+    } catch {
+      // Ignore if Bluetooth or external route takes precedence
+    }
+  }
+
   private func startEngine(inputRate: Double, outputRate: Double) throws {
     stopEngine()
     let session = AVAudioSession.sharedInstance()
-    try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+    try session.setCategory(
+      .playAndRecord,
+      mode: .voiceChat,
+      options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+    )
     try session.setActive(true)
+    applySpeakerRouting(self.speakerEnabled)
 
     let eng = AVAudioEngine()
     let input = eng.inputNode
@@ -108,5 +128,6 @@ public class VekoAudioModule: Module {
     engine?.stop()
     engine = nil
     playerNode = nil
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
   }
 }

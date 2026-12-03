@@ -89,6 +89,34 @@ class DeckProgressRow(Base):
     )
 
 
+class SectionSessionRow(Base):
+    __tablename__ = "section_sessions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    deck_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("decks.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    section_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    section_title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    vibe: Mapped[str] = mapped_column(String(32), default="chill", nullable=False)
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    overview: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    what_went_right_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    what_went_wrong_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    patterns_noticed_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    focus_next_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    transcript_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
 def build_engine(database_url: str | None = None):
     url = database_url or settings.effective_database_url
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}

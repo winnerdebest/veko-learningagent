@@ -32,6 +32,8 @@ from app.models import (
     LoginRequest,
     OnboardingUpdateRequest,
     RegisterRequest,
+    SectionSessionReport,
+    SectionSessionSummarizeRequest,
     SessionMode,
     StudentProfile,
     StudyDeck,
@@ -46,7 +48,8 @@ from app.services.pdf_extractor import (
     build_study_deck_from_pdf,
     combine_images_to_pdf,
 )
-from app.store import deck_store, profile_store, user_store
+from app.services.session_coach import generate_section_coach_report
+from app.store import deck_store, profile_store, section_session_store, user_store
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -662,6 +665,56 @@ async def delete_deck(deck_id: str, user_id: str = Depends(get_current_user_id))
     if not deck_store.delete(deck_id, user_id=user_id):
         raise HTTPException(status_code=404, detail="Study deck not found.")
     return {"deleted": deck_id}
+
+
+@app.get("/api/decks/{deck_id}/sessions", response_model=list[SectionSessionReport])
+async def list_deck_sessions(
+    deck_id: str,
+    user_id: str = Depends(get_current_user_id),
+) -> list[SectionSessionReport]:
+    deck = deck_store.get(deck_id, user_id=user_id)
+    if not deck:
+        raise HTTPException(status_code=404, detail="Study deck not found.")
+    return section_session_store.list_for_deck(user_id=user_id, deck_id=deck_id)
+
+
+@app.post("/api/decks/{deck_id}/sessions/summarize", response_model=SectionSessionReport)
+async def summarize_section_session(
+    deck_id: str,
+    payload: SectionSessionSummarizeRequest,
+    user_id: str = Depends(get_current_user_id),
+) -> SectionSessionReport:
+    deck = deck_store.get(deck_id, user_id=user_id)
+    if not deck:
+        raise HTTPException(status_code=404, detail="Study deck not found.")
+
+    sec_idx = max(1, min(payload.section_index, max(1, len(deck.sections))))
+    sec_title = payload.section_title.strip() or (
+        deck.sections[sec_idx - 1].title if 1 <= sec_idx <= len(deck.sections) else f"Section {sec_idx}"
+    )
+
+    coach = await generate_section_coach_report(
+        deck=deck,
+        section_index=sec_idx,
+        section_title=sec_title,
+        transcript=payload.transcript,
+        vibe=payload.vibe,
+    )
+
+    return section_session_store.save_report(
+        user_id=user_id,
+        deck_id=deck_id,
+        section_index=sec_idx,
+        section_title=sec_title,
+        vibe=payload.vibe,
+        duration_seconds=payload.duration_seconds,
+        overview=coach.overview,
+        what_went_right=coach.what_went_right,
+        what_went_wrong=coach.what_went_wrong,
+        patterns_noticed=coach.patterns_noticed,
+        focus_next=coach.focus_next,
+        transcript=payload.transcript,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -170,6 +170,35 @@ export interface DeckProgress {
   updated_at: string;
 }
 
+export interface TranscriptTurn {
+  role: 'user' | 'veko';
+  text: string;
+}
+
+export interface SectionSessionReport {
+  id: string;
+  deck_id: string;
+  section_index: number;
+  section_title: string;
+  vibe: string;
+  duration_seconds: number;
+  overview: string;
+  what_went_right: string[];
+  what_went_wrong: string[];
+  patterns_noticed: string[];
+  focus_next: string[];
+  transcript: TranscriptTurn[];
+  updated_at: string;
+}
+
+export interface SectionSessionSummarizePayload {
+  section_index: number;
+  section_title?: string;
+  vibe: TutorVibe;
+  duration_seconds: number;
+  transcript: TranscriptTurn[];
+}
+
 async function request<T>(
   path: string,
   options: {
@@ -451,6 +480,18 @@ export const api = {
     request<{ deleted: string }>(`/api/decks/${deckId}`, {
       method: 'DELETE',
       token,
+    }),
+  listDeckSessions: (token: string, deckId: string) =>
+    request<SectionSessionReport[]>(`/api/decks/${deckId}/sessions`, { token }),
+  summarizeSectionSession: (
+    token: string,
+    deckId: string,
+    payload: SectionSessionSummarizePayload
+  ) =>
+    request<SectionSessionReport>(`/api/decks/${deckId}/sessions/summarize`, {
+      method: 'POST',
+      token,
+      body: payload,
     }),
   uploadMaterial: uploadFile,
   uploadImages,

@@ -9,17 +9,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth import DEFAULT_DEV_USER_ID
-from app.db import DeckProgressRow, DeckRow, SessionLocal, UserRow, build_engine, init_db
+from app.db import DeckProgressRow, DeckRow, SectionSessionRow, SessionLocal, UserRow, build_engine, init_db
 from app.models import (
     DeckProgress,
     DeckSummary,
     KeyConcept,
     QuizQuestion,
     SectionProgress,
+    SectionSessionReport,
     SectionStatus,
     StudentProfile,
     StudyDeck,
     StudySection,
+    TranscriptTurn,
     UserOut,
 )
 from app.services.storage import StorageService, storage_service
@@ -549,7 +551,94 @@ class ProfileStore:
         return self._users.reset_profile(user_id)
 
 
+class SectionSessionStore:
+    """Stores per-section AI Coach Overviews & saved manuscripts."""
+
+    def __init__(self, session_factory: Callable[[], Session] = SessionLocal) -> None:
+        self._session_factory = session_factory
+
+    @staticmethod
+    def _row_to_report(row: SectionSessionRow) -> SectionSessionReport:
+        return SectionSessionReport(
+            id=row.id,
+            deck_id=row.deck_id,
+            section_index=row.section_index,
+            section_title=row.section_title,
+            vibe=row.vibe,
+            duration_seconds=row.duration_seconds,
+            overview=row.overview,
+            what_went_right=json.loads(row.what_went_right_json or "[]"),
+            what_went_wrong=json.loads(row.what_went_wrong_json or "[]"),
+            patterns_noticed=json.loads(row.patterns_noticed_json or "[]"),
+            focus_next=json.loads(row.focus_next_json or "[]"),
+            transcript=[
+                TranscriptTurn.model_validate(t)
+                for t in json.loads(row.transcript_json or "[]")
+            ],
+            updated_at=row.updated_at,
+        )
+
+    def save_report(
+        self,
+        *,
+        user_id: str,
+        deck_id: str,
+        section_index: int,
+        section_title: str,
+        vibe: str,
+        duration_seconds: int,
+        overview: str,
+        what_went_right: list[str],
+        what_went_wrong: list[str],
+        patterns_noticed: list[str],
+        focus_next: list[str],
+        transcript: list[TranscriptTurn],
+    ) -> SectionSessionReport:
+        with self._session_factory() as db:
+            row = db.scalar(
+                select(SectionSessionRow).where(
+                    SectionSessionRow.user_id == user_id,
+                    SectionSessionRow.deck_id == deck_id,
+                    SectionSessionRow.section_index == section_index,
+                )
+            )
+            if row is None:
+                row = SectionSessionRow(
+                    id=uuid.uuid4().hex,
+                    user_id=user_id,
+                    deck_id=deck_id,
+                    section_index=section_index,
+                )
+                db.add(row)
+            row.section_title = section_title
+            row.vibe = vibe
+            row.duration_seconds = duration_seconds
+            row.overview = overview
+            row.what_went_right_json = json.dumps(what_went_right)
+            row.what_went_wrong_json = json.dumps(what_went_wrong)
+            row.patterns_noticed_json = json.dumps(patterns_noticed)
+            row.focus_next_json = json.dumps(focus_next)
+            row.transcript_json = json.dumps([t.model_dump() for t in transcript])
+            row.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(row)
+            return self._row_to_report(row)
+
+    def list_for_deck(self, user_id: str, deck_id: str) -> list[SectionSessionReport]:
+        with self._session_factory() as db:
+            rows = db.scalars(
+                select(SectionSessionRow)
+                .where(
+                    SectionSessionRow.user_id == user_id,
+                    SectionSessionRow.deck_id == deck_id,
+                )
+                .order_by(SectionSessionRow.section_index.asc())
+            ).all()
+            return [self._row_to_report(r) for r in rows]
+
+
 init_db()
 user_store = UserStore()
 deck_store = DeckStore()
 profile_store = ProfileStore(user_store)
+section_session_store = SectionSessionStore()

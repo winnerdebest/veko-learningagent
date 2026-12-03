@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -9,20 +9,24 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { BlurView } from 'expo-blur';
 import * as Haptics from 'expo-haptics';
 import {
   BookOpen,
   Check,
   ChevronLeft,
   Coffee,
+  FileText,
   Flame,
   Mic,
   RotateCcw,
+  X,
   Zap,
 } from 'lucide-react-native';
 
-import { api, DeckProgress, StudyDeck, TutorVibe } from '@/api/client';
+import { api, DeckProgress, SectionSessionReport, StudyDeck, TutorVibe } from '@/api/client';
+import { SectionRecapContent } from '@/components/session/SectionRecapSheet';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
@@ -44,21 +48,24 @@ export default function DeckDetailScreen() {
 
   const [deck, setDeck] = useState<StudyDeck | null>(null);
   const [progress, setProgress] = useState<DeckProgress | null>(null);
+  const [reports, setReports] = useState<SectionSessionReport[]>([]);
+  const [selectedReport, setSelectedReport] = useState<SectionSessionReport | null>(null);
   const [vibe, setVibe] = useState<TutorVibe>(user?.default_vibe || 'chill');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!token || !id) return;
-    setLoading(true);
     setError(null);
     try {
-      const [d, p] = await Promise.all([
+      const [d, p, s] = await Promise.all([
         api.getDeck(token, id),
         api.getDeckProgress(token, id),
+        api.listDeckSessions(token, id).catch(() => [] as SectionSessionReport[]),
       ]);
       setDeck(d);
       setProgress(p);
+      setReports(s);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load study deck.');
     } finally {
@@ -66,9 +73,11 @@ export default function DeckDetailScreen() {
     }
   }, [id, token]);
 
-  useEffect(() => {
-    load();
-  }, [load]);
+  useFocusEffect(
+    useCallback(() => {
+      load();
+    }, [load])
+  );
 
   const handleResetProgress = async () => {
     if (!token || !id) return;
@@ -93,6 +102,7 @@ export default function DeckDetailScreen() {
   const statusByIndex = new Map(
     (progress?.sections || []).map((s) => [s.index, s.status])
   );
+  const reportBySection = new Map(reports.map((r) => [r.section_index, r]));
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
@@ -241,6 +251,7 @@ export default function DeckDetailScreen() {
                     const num = idx + 1;
                     const st = statusByIndex.get(num) || 'not_started';
                     const done = st === 'covered' || st === 'mastered';
+                    const secReport = reportBySection.get(num);
                     return (
                       <GroupedCard key={num} style={styles.secCard}>
                         <View style={styles.secHeader}>
@@ -269,10 +280,46 @@ export default function DeckDetailScreen() {
                               </Text>
                             ) : null}
                           </View>
+                          {secReport ? (
+                            <Pressable
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                setSelectedReport(secReport);
+                              }}
+                              style={[
+                                styles.recapPill,
+                                { backgroundColor: colors.accentSoft, borderColor: colors.accent },
+                              ]}
+                            >
+                              <FileText size={12} color={colors.accent} strokeWidth={2.2} />
+                              <Text style={[styles.recapPillText, { color: colors.accent }]}>
+                                Recap
+                              </Text>
+                            </Pressable>
+                          ) : null}
                         </View>
                         <Text style={[styles.secExplain, { color: colors.inkSecondary }]}>
                           {sec.explanation}
                         </Text>
+                        {secReport?.overview ? (
+                          <Pressable
+                            onPress={() => {
+                              Haptics.selectionAsync().catch(() => {});
+                              setSelectedReport(secReport);
+                            }}
+                            style={[
+                              styles.recapPreview,
+                              { backgroundColor: colors.surfaceSubtle },
+                            ]}
+                          >
+                            <Text
+                              style={[styles.recapPreviewText, { color: colors.ink }]}
+                              numberOfLines={2}
+                            >
+                              {secReport.overview}
+                            </Text>
+                          </Pressable>
+                        ) : null}
                       </GroupedCard>
                     );
                   })}
@@ -320,6 +367,47 @@ export default function DeckDetailScreen() {
           </View>
         </>
       )}
+
+      {/* Section-Scoped AI Coach Report & Manuscript Sheet */}
+      <Modal
+        visible={Boolean(selectedReport)}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setSelectedReport(null)}
+      >
+        <View style={styles.sheetBackdrop}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setSelectedReport(null)} />
+          <View
+            style={[
+              styles.sheet,
+              {
+                backgroundColor:
+                  colors.mode === 'dark' ? 'rgba(28, 28, 30, 0.96)' : 'rgba(242, 242, 247, 0.97)',
+                borderColor: colors.borderStrong,
+              },
+            ]}
+          >
+            <BlurView intensity={90} tint={colors.blurTint} style={StyleSheet.absoluteFill} />
+            <View style={[styles.handle, { backgroundColor: colors.borderStrong }]} />
+            <View style={styles.sheetTopBar}>
+              <Text style={[styles.sheetHeading, { color: colors.ink }]}>Coach Report</Text>
+              <Pressable
+                onPress={() => setSelectedReport(null)}
+                hitSlop={10}
+                style={[styles.closeBtn, { backgroundColor: colors.surfaceSubtle }]}
+              >
+                <X size={16} color={colors.inkSecondary} strokeWidth={2.3} />
+              </Pressable>
+            </View>
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={styles.sheetScroll}
+            >
+              {selectedReport ? <SectionRecapContent report={selectedReport} /> : null}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -515,5 +603,71 @@ const styles = StyleSheet.create({
     paddingTop: 12,
     paddingBottom: 16,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  recapPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADII.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  recapPillText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  recapPreview: {
+    marginTop: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: RADII.md,
+  },
+  recapPreviewText: {
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  sheetBackdrop: {
+    flex: 1,
+    justifyContent: 'flex-end',
+    backgroundColor: 'rgba(0, 0, 0, 0.42)',
+  },
+  sheet: {
+    maxHeight: '86%',
+    borderTopLeftRadius: RADII.xl,
+    borderTopRightRadius: RADII.xl,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    paddingBottom: 24,
+    overflow: 'hidden',
+  },
+  handle: {
+    width: 38,
+    height: 4.5,
+    borderRadius: 3,
+    alignSelf: 'center',
+    marginBottom: 12,
+  },
+  sheetTopBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  sheetHeading: {
+    fontSize: 19,
+    fontWeight: '700',
+    letterSpacing: -0.4,
+  },
+  closeBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sheetScroll: {
+    paddingBottom: 22,
   },
 });

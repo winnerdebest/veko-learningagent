@@ -198,3 +198,32 @@ class DeckProgress(BaseModel):
     completion_pct: int = 0
     sections: list[SectionProgress] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class TranscriptTurn(BaseModel):
+    role: str = Field(..., description="'user' or 'veko'")
+    text: str = Field(..., min_length=1)
+
+
+class SectionSessionSummarizeRequest(BaseModel):
+    section_index: int = Field(..., ge=1)
+    section_title: str = ""
+    vibe: str = "chill"
+    duration_seconds: int = Field(default=0, ge=0)
+    transcript: list[TranscriptTurn] = Field(default_factory=list)
+
+
+class SectionSessionReport(BaseModel):
+    id: str
+    deck_id: str
+    section_index: int
+    section_title: str
+    vibe: str = "chill"
+    duration_seconds: int = 0
+    overview: str = ""
+    what_went_right: list[str] = Field(default_factory=list)
+    what_went_wrong: list[str] = Field(default_factory=list)
+    patterns_noticed: list[str] = Field(default_factory=list)
+    focus_next: list[str] = Field(default_factory=list)
+    transcript: list[TranscriptTurn] = Field(default_factory=list)
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

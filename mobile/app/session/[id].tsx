@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Modal,
   PermissionsAndroid,
   Platform,
@@ -12,23 +13,43 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { BlurView } from 'expo-blur';
-import Animated, { FadeIn, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import Animated, {
+  FadeIn,
+  FadeInDown,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import {
+  BookOpen,
   Check,
   ChevronDown,
+  FileText,
   HelpCircle,
   Layers,
   Mic,
   MicOff,
+  Phone,
   PhoneOff,
   SkipForward,
+  Volume2,
   Wand2,
   X,
   Zap,
 } from 'lucide-react-native';
 
-import { API_BASE_URL, DeckProgress, TutorVibe } from '@/api/client';
+import {
+  api,
+  API_BASE_URL,
+  DeckProgress,
+  SectionSessionReport,
+  StudyDeck,
+  TranscriptTurn,
+  TutorVibe,
+} from '@/api/client';
+import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
+import { SectionRecapContent } from '@/components/session/SectionRecapSheet';
 import { LiveVisual, VisualCard } from '@/components/session/VisualCard';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { ProgressRing } from '@/components/ui/ProgressRing';
@@ -77,6 +98,31 @@ function base64ToUint8(b64: string): Uint8Array {
   return out;
 }
 
+function findActivePointIndex(points: string[], caption: string): number {
+  if (!points.length || !caption.trim()) return 0;
+  const words = caption
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 3);
+  if (!words.length) return 0;
+
+  let bestIdx = 0;
+  let bestScore = 0;
+  points.forEach((pt, idx) => {
+    const low = pt.toLowerCase();
+    let score = 0;
+    for (const w of words) {
+      if (low.includes(w)) score++;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = idx;
+    }
+  });
+  return bestScore > 0 ? bestIdx : 0;
+}
+
 interface ScoreState {
   answered: number;
   correct: number;
@@ -96,13 +142,17 @@ export default function VoiceSessionScreen() {
   const { token } = useAuth();
 
   const vibe = (rawVibe as TutorVibe) || 'chill';
+  const [deck, setDeck] = useState<StudyDeck | null>(null);
   const [status, setStatus] = useState<'connecting' | 'live' | 'ended' | 'error'>('connecting');
   const [statusNote, setStatusNote] = useState('Connecting to Veko...');
   const [muted, setMuted] = useState(false);
+  const [speakerOn, setSpeakerOn] = useState(true);
+  const [boardTab, setBoardTab] = useState<'notes' | 'transcript'>('notes');
   const [vekoSpeaking, setVekoSpeaking] = useState(false);
   const [vekoCaption, setVekoCaption] = useState('');
   const [userCaption, setUserCaption] = useState('');
   const [progress, setProgress] = useState<DeckProgress | null>(null);
+  const [activeSectionIdx, setActiveSectionIdx] = useState(1);
   const [score, setScore] = useState<ScoreState>({
     answered: 0,
     correct: 0,
@@ -112,16 +162,56 @@ export default function VoiceSessionScreen() {
   });
   const [visual, setVisual] = useState<LiveVisual | null>(null);
   const [sectionsOpen, setSectionsOpen] = useState(false);
-  const [showVerdict, setShowVerdict] = useState(false);
+  const [liveTurns, setLiveTurns] = useState<TranscriptTurn[]>([]);
+
+  // Post-session AI Coach Report state
+  const [showSummary, setShowSummary] = useState(false);
+  const [summarizing, setSummarizing] = useState(false);
+  const [coachReport, setCoachReport] = useState<SectionSessionReport | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const speakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeSectionRef = useRef<number>(1);
+  const transcriptBySectionRef = useRef<Record<number, TranscriptTurn[]>>({});
+  const sectionStartedAtRef = useRef<number>(Date.now());
+  const pendingVekoTurnRef = useRef<string>('');
   const micLevel = useSharedValue(0);
 
   const micRingStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: 1 + micLevel.value * 0.45 }],
-    opacity: 0.14 + micLevel.value * 0.32,
+    transform: [{ scale: 1 + micLevel.value * 0.4 }],
+    opacity: 0.14 + micLevel.value * 0.34,
   }));
+
+  // Load full deck for Interactive Live Study Board
+  useEffect(() => {
+    if (!token || !id) return;
+    api
+      .getDeck(token, String(id))
+      .then((d) => setDeck(d))
+      .catch(() => {});
+  }, [id, token]);
+
+  const appendTurn = useCallback((secIdx: number, role: 'user' | 'veko', text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const prevList = transcriptBySectionRef.current[secIdx] || [];
+    const last = prevList[prevList.length - 1];
+    let nextList: TranscriptTurn[];
+    if (last && last.role === role) {
+      // Merge streaming fragments of the same turn cleanly
+      const merged =
+        clean.startsWith(last.text) || clean.length > last.text.length + 12
+          ? clean
+          : `${last.text} ${clean}`.trim();
+      nextList = [...prevList.slice(0, -1), { role, text: merged }];
+    } else {
+      nextList = [...prevList, { role, text: clean }];
+    }
+    transcriptBySectionRef.current[secIdx] = nextList;
+    if (secIdx === activeSectionRef.current) {
+      setLiveTurns(nextList);
+    }
+  }, []);
 
   const sendEvent = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -140,6 +230,29 @@ export default function VoiceSessionScreen() {
     wsRef.current = null;
     await VekoAudio.stop().catch(() => {});
   }, []);
+
+  const saveSectionReportInBackground = useCallback(
+    (secIdx: number) => {
+      if (!token || !id) return;
+      const turns = transcriptBySectionRef.current[secIdx] || [];
+      if (turns.length < 2) return;
+      const secObj = deck?.sections?.[secIdx - 1];
+      const durationSec = Math.max(
+        10,
+        Math.round((Date.now() - sectionStartedAtRef.current) / 1000)
+      );
+      api
+        .summarizeSectionSession(token, String(id), {
+          section_index: secIdx,
+          section_title: secObj?.title || `Section ${secIdx}`,
+          vibe,
+          duration_seconds: durationSec,
+          transcript: turns,
+        })
+        .catch(() => {});
+    },
+    [deck?.sections, id, token, vibe]
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -171,6 +284,7 @@ export default function VoiceSessionScreen() {
       }
 
       try {
+        VekoAudio.setSpeakerphone(true);
         await VekoAudio.start(16000, 24000);
       } catch (err) {
         if (!mounted) return;
@@ -221,23 +335,51 @@ export default function VoiceSessionScreen() {
           if (msg.type === 'ready') {
             setStatus('live');
             setStatusNote('Listening');
-            if (msg.progress) setProgress(msg.progress);
+            if (msg.progress) {
+              setProgress(msg.progress);
+              const cur = msg.progress.current_section || 1;
+              activeSectionRef.current = cur;
+              setActiveSectionIdx(cur);
+              sectionStartedAtRef.current = Date.now();
+            }
             if (msg.score) setScore(msg.score);
             ws.send(JSON.stringify({ type: 'start' }));
           } else if (msg.type === 'transcript') {
             if (msg.role === 'veko' && msg.text) {
-              setVekoCaption((prev) =>
-                msg.finished ? msg.text : prev.length > 260 ? msg.text : `${prev}${msg.text}`
-              );
+              if (msg.finished) {
+                const full = msg.text.trim();
+                pendingVekoTurnRef.current = '';
+                setVekoCaption(full);
+                appendTurn(activeSectionRef.current, 'veko', full);
+              } else {
+                const nextText =
+                  pendingVekoTurnRef.current.length > 320
+                    ? msg.text
+                    : `${pendingVekoTurnRef.current}${msg.text}`;
+                pendingVekoTurnRef.current = nextText;
+                setVekoCaption(nextText);
+              }
             } else if (msg.role === 'user' && msg.text) {
+              if (pendingVekoTurnRef.current.trim()) {
+                appendTurn(activeSectionRef.current, 'veko', pendingVekoTurnRef.current);
+                pendingVekoTurnRef.current = '';
+              }
               setUserCaption(msg.text);
               setVekoCaption('');
+              appendTurn(activeSectionRef.current, 'user', msg.text);
             }
           } else if (msg.type === 'interrupted') {
             VekoAudio.flushPlayback();
             setVekoSpeaking(false);
           } else if (msg.type === 'deck_progress' && msg.progress) {
             setProgress(msg.progress);
+            const nextSec = msg.progress.current_section || 1;
+            if (nextSec !== activeSectionRef.current) {
+              activeSectionRef.current = nextSec;
+              setActiveSectionIdx(nextSec);
+              setLiveTurns(transcriptBySectionRef.current[nextSec] || []);
+              sectionStartedAtRef.current = Date.now();
+            }
           } else if (msg.type === 'score_update' && msg.score) {
             setScore(msg.score);
             Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -279,7 +421,7 @@ export default function VoiceSessionScreen() {
       sub?.remove();
       cleanup();
     };
-  }, [cleanup, id, micLevel, token, vibe]);
+  }, [appendTurn, cleanup, id, micLevel, token, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -290,14 +432,54 @@ export default function VoiceSessionScreen() {
     });
   };
 
+  const handleToggleSpeaker = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setSpeakerOn((prev) => {
+      const next = !prev;
+      VekoAudio.setSpeakerphone(next);
+      return next;
+    });
+  };
+
   const handleEndCall = async () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    // Flush any streaming Veko text into the active section transcript
+    if (pendingVekoTurnRef.current.trim()) {
+      appendTurn(activeSectionRef.current, 'veko', pendingVekoTurnRef.current);
+      pendingVekoTurnRef.current = '';
+    }
     sendEvent({ type: 'end' });
     await cleanup();
-    if (score.answered > 0) {
-      setShowVerdict(true);
-    } else {
+
+    const secIdx = activeSectionRef.current;
+    const turns = transcriptBySectionRef.current[secIdx] || [];
+    if (turns.length === 0 && score.answered === 0) {
       router.back();
+      return;
+    }
+
+    setShowSummary(true);
+    if (token && id && turns.length > 0) {
+      setSummarizing(true);
+      const secObj = deck?.sections?.[secIdx - 1];
+      const durationSec = Math.max(
+        10,
+        Math.round((Date.now() - sectionStartedAtRef.current) / 1000)
+      );
+      try {
+        const report = await api.summarizeSectionSession(token, String(id), {
+          section_index: secIdx,
+          section_title: secObj?.title || `Section ${secIdx}`,
+          vibe,
+          duration_seconds: durationSec,
+          transcript: turns,
+        });
+        setCoachReport(report);
+      } catch {
+        // Fallback to basic score summary if offline
+      } finally {
+        setSummarizing(false);
+      }
     }
   };
 
@@ -307,7 +489,7 @@ export default function VoiceSessionScreen() {
     if (type === 'quiz_now') {
       sendEvent({
         type: 'text',
-        text: '(The student tapped Quiz Me. Shift immediately into rapid-fire active recall questions on this deck.)',
+        text: '(The student tapped Quiz Me. Shift immediately into rapid-fire active recall questions on this section.)',
       });
     } else {
       sendEvent({ type });
@@ -317,43 +499,90 @@ export default function VoiceSessionScreen() {
   const handleJumpSection = (sectionIndex: number) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setSectionsOpen(false);
+    if (sectionIndex !== activeSectionRef.current) {
+      // Save recap for the section we're leaving if we actually studied it
+      if (pendingVekoTurnRef.current.trim()) {
+        appendTurn(activeSectionRef.current, 'veko', pendingVekoTurnRef.current);
+        pendingVekoTurnRef.current = '';
+      }
+      saveSectionReportInBackground(activeSectionRef.current);
+      activeSectionRef.current = sectionIndex;
+      setActiveSectionIdx(sectionIndex);
+      setLiveTurns(transcriptBySectionRef.current[sectionIndex] || []);
+      sectionStartedAtRef.current = Date.now();
+    }
     VekoAudio.flushPlayback();
     sendEvent({ type: 'jump_section', section_index: sectionIndex });
   };
 
-  if (showVerdict) {
+  const activeSection = useMemo(() => {
+    if (!deck?.sections?.length) return null;
+    return deck.sections[activeSectionIdx - 1] || deck.sections[0];
+  }, [deck?.sections, activeSectionIdx]);
+
+  const highlightedPointIdx = useMemo(
+    () => findActivePointIndex(activeSection?.key_points || [], vekoCaption),
+    [activeSection?.key_points, vekoCaption]
+  );
+
+  // Post-Session AI Coach Overview Screen (strictly scoped to the section studied!)
+  if (showSummary) {
     return (
       <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
-        <Animated.View entering={FadeIn.duration(280)} style={styles.verdictWrap}>
-          <VekoCompanion mood={vibe as VekoMood} size={96} speaking={false} />
-          <Text style={[styles.verdictEyebrow, { color: colors.accent }]}>SESSION COMPLETE</Text>
-          <Text style={[styles.verdictTitle, { color: colors.ink }]}>{score.verdict}</Text>
-          <GroupedCard style={styles.verdictCard}>
-            <View style={styles.verdictRow}>
-              <ProgressRing progress={score.readiness_pct} size={66} strokeWidth={6} />
-              <View style={styles.flex}>
-                <Text style={[styles.verdictScoreHeadline, { color: colors.ink }]}>
-                  {score.correct} / {score.answered} nailed
-                </Text>
-                <Text style={[styles.verdictScoreSub, { color: colors.inkSecondary }]}>
-                  {rawTitle || 'Study Deck'} · {progress?.completion_pct || 0}% covered
-                </Text>
-              </View>
+        <ScrollView
+          contentContainerStyle={styles.summaryScroll}
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={styles.summaryTopRow}>
+            <VekoCompanion mood={vibe as VekoMood} size={68} speaking={summarizing} />
+            <View style={styles.flex}>
+              <Text style={[styles.verdictEyebrow, { color: colors.accent }]}>
+                SECTION {activeSectionIdx} COMPLETE
+              </Text>
+              <Text style={[styles.summaryHeadline, { color: colors.ink }]}>
+                {summarizing ? 'Building your coach report...' : score.verdict || 'Session Recap'}
+              </Text>
             </View>
-          </GroupedCard>
-          <SpringButton
-            label="Back to Study Desk"
-            onPress={() => router.back()}
-            style={styles.verdictBtn}
-          />
-        </Animated.View>
+            {score.answered > 0 ? (
+              <ProgressRing progress={score.readiness_pct} size={56} strokeWidth={5} />
+            ) : null}
+          </View>
+
+          {summarizing ? (
+            <GroupedCard style={styles.summarizingCard}>
+              <ActivityIndicator color={colors.accent} />
+              <Text style={[styles.summarizingText, { color: colors.inkSecondary }]}>
+                Analyzing what you nailed, where you slipped, and study habits Veko noticed in{' '}
+                <Text style={{ color: colors.ink, fontWeight: '600' }}>
+                  {activeSection?.title || `Section ${activeSectionIdx}`}
+                </Text>
+                ...
+              </Text>
+            </GroupedCard>
+          ) : coachReport ? (
+            <SectionRecapContent report={coachReport} />
+          ) : (
+            <GroupedCard style={styles.verdictCard}>
+              <Text style={[styles.verdictScoreHeadline, { color: colors.ink }]}>
+                {score.correct} / {score.answered} nailed
+              </Text>
+              <Text style={[styles.verdictScoreSub, { color: colors.inkSecondary }]}>
+                {activeSection?.title || rawTitle || 'Study Deck'} · {progress?.completion_pct || 0}% covered
+              </Text>
+            </GroupedCard>
+          )}
+        </ScrollView>
+
+        <View style={[styles.summaryFooter, { backgroundColor: colors.bg, borderTopColor: colors.border }]}>
+          <SpringButton label="Back to Study Desk" onPress={() => router.back()} />
+        </View>
       </SafeAreaView>
     );
   }
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
-      {/* Top Bar: Progress Pill + Readiness Score */}
+      {/* Top Bar: Active Section Switcher Pill + Score */}
       <View style={styles.topBar}>
         <Pressable
           onPress={() => {
@@ -365,7 +594,7 @@ export default function VoiceSessionScreen() {
           <Layers size={14} color={colors.accent} strokeWidth={2.1} />
           <Text style={[styles.topPillText, { color: colors.ink }]} numberOfLines={1}>
             {progress && progress.total_sections > 0
-              ? `Part ${progress.current_section || 1}/${progress.total_sections} · ${progress.completion_pct}%`
+              ? `Part ${activeSectionIdx}/${progress.total_sections} · ${progress.completion_pct}%`
               : rawTitle || 'Study Session'}
           </Text>
           <ChevronDown size={14} color={colors.inkTertiary} strokeWidth={2} />
@@ -374,14 +603,14 @@ export default function VoiceSessionScreen() {
         {score.answered > 0 ? (
           <View style={[styles.scorePill, { backgroundColor: colors.accentSoft }]}>
             <Text style={[styles.scorePillText, { color: colors.accent }]}>
-              {score.readiness_pct}% · {score.verdict}
+              {score.readiness_pct}%
             </Text>
           </View>
         ) : null}
       </View>
 
-      {/* Center Stage: Reactive Veko Companion + Live Captions */}
-      <View style={styles.stage}>
+      {/* Alive Compact Voice Presence Header */}
+      <View style={styles.presenceHeader}>
         <View style={styles.orbAnchor}>
           <Animated.View
             style={[
@@ -390,43 +619,227 @@ export default function VoiceSessionScreen() {
               micRingStyle,
             ]}
           />
-          <VekoCompanion mood={vibe as VekoMood} size={118} speaking={vekoSpeaking} />
+          <VekoCompanion mood={vibe as VekoMood} size={74} speaking={vekoSpeaking} />
         </View>
 
-        <Text style={[styles.liveState, { color: status === 'error' ? colors.danger : colors.accent }]}>
-          {status === 'live'
-            ? muted
-              ? 'MUTED'
-              : vekoSpeaking
-              ? 'VEKO IS SPEAKING'
-              : 'LISTENING'
-            : statusNote.toUpperCase()}
-        </Text>
-
-        {status === 'error' ? (
-          <View style={styles.errorBox}>
-            <Text style={[styles.errorText, { color: colors.inkSecondary }]}>{statusNote}</Text>
-            <SpringButton label="Go Back" onPress={() => router.back()} style={{ marginTop: 18 }} />
+        <View style={styles.presenceMeta}>
+          <View style={styles.presenceStateRow}>
+            <MiniWaveform active={status === 'live' && !muted} color={colors.accent} />
+            <Text
+              style={[
+                styles.liveState,
+                { color: status === 'error' ? colors.danger : colors.accent },
+              ]}
+            >
+              {status === 'live'
+                ? muted
+                  ? 'MUTED'
+                  : vekoSpeaking
+                  ? 'VEKO IS SPEAKING'
+                  : 'LISTENING TO YOU'
+                : statusNote.toUpperCase()}
+            </Text>
           </View>
-        ) : (
-          <View style={styles.captionWrap}>
-            {vekoCaption ? (
-              <Text style={[styles.vekoCaption, { color: colors.ink }]} numberOfLines={4}>
-                {vekoCaption}
-              </Text>
-            ) : (
-              <Text style={[styles.vekoPlaceholder, { color: colors.inkTertiary }]}>
-                Just talk naturally — interrupt anytime.
-              </Text>
-            )}
-            {userCaption ? (
-              <Text style={[styles.userCaption, { color: colors.inkSecondary }]} numberOfLines={2}>
-                You: “{userCaption}”
-              </Text>
-            ) : null}
-          </View>
-        )}
+          <Text style={[styles.presenceSectionTitle, { color: colors.ink }]} numberOfLines={1}>
+            {activeSection?.title || rawTitle || 'Live Study Session'}
+          </Text>
+        </View>
       </View>
+
+      {/* Main Stage: Error OR Interactive Live Study Board */}
+      {status === 'error' ? (
+        <View style={styles.errorBox}>
+          <Text style={[styles.errorText, { color: colors.inkSecondary }]}>{statusNote}</Text>
+          <SpringButton label="Go Back" onPress={() => router.back()} style={{ marginTop: 18 }} />
+        </View>
+      ) : (
+        <View style={styles.boardWrap}>
+          {/* Segmented Toggle: Live Notes | Transcript */}
+          <View style={[styles.boardTabs, { backgroundColor: colors.surfaceSubtle }]}>
+            <Pressable
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setBoardTab('notes');
+              }}
+              style={[
+                styles.boardTabItem,
+                boardTab === 'notes' ? { backgroundColor: colors.surface } : null,
+              ]}
+            >
+              <BookOpen
+                size={13}
+                color={boardTab === 'notes' ? colors.accent : colors.inkSecondary}
+                strokeWidth={2}
+              />
+              <Text
+                style={[
+                  styles.boardTabText,
+                  {
+                    color: boardTab === 'notes' ? colors.ink : colors.inkSecondary,
+                    fontWeight: boardTab === 'notes' ? '600' : '500',
+                  },
+                ]}
+              >
+                Live Notes
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setBoardTab('transcript');
+              }}
+              style={[
+                styles.boardTabItem,
+                boardTab === 'transcript' ? { backgroundColor: colors.surface } : null,
+              ]}
+            >
+              <FileText
+                size={13}
+                color={boardTab === 'transcript' ? colors.accent : colors.inkSecondary}
+                strokeWidth={2}
+              />
+              <Text
+                style={[
+                  styles.boardTabText,
+                  {
+                    color: boardTab === 'transcript' ? colors.ink : colors.inkSecondary,
+                    fontWeight: boardTab === 'transcript' ? '600' : '500',
+                  },
+                ]}
+              >
+                Transcript{liveTurns.length > 0 ? ` (${liveTurns.length})` : ''}
+              </Text>
+            </Pressable>
+          </View>
+
+          {boardTab === 'notes' ? (
+            <ScrollView
+              style={styles.boardScroll}
+              contentContainerStyle={styles.boardScrollContent}
+              showsVerticalScrollIndicator={false}
+            >
+              {/* Live Spoken Caption Strip */}
+              <Animated.View
+                entering={FadeIn.duration(200)}
+                style={[
+                  styles.liveCaptionCard,
+                  {
+                    backgroundColor: colors.accentSoft,
+                    borderColor: colors.accent,
+                  },
+                ]}
+              >
+                <Text style={[styles.liveCaptionLabel, { color: colors.accent }]}>
+                  {vekoSpeaking ? 'VEKO NOW' : 'LIVE VOICE'}
+                </Text>
+                <Text style={[styles.liveCaptionText, { color: colors.ink }]} numberOfLines={3}>
+                  {vekoCaption || 'Just talk naturally — interrupt Veko anytime.'}
+                </Text>
+                {userCaption ? (
+                  <Text
+                    style={[styles.userEcho, { color: colors.inkSecondary }]}
+                    numberOfLines={1}
+                  >
+                    You: “{userCaption}”
+                  </Text>
+                ) : null}
+              </Animated.View>
+
+              {/* Active Section Interactive Notes */}
+              {activeSection ? (
+                <Animated.View key={`sec-${activeSectionIdx}`} entering={FadeInDown.duration(220)}>
+                  <GroupedCard style={styles.notesCard}>
+                    <Text style={[styles.notesEyebrow, { color: colors.inkTertiary }]}>
+                      SECTION {activeSectionIdx} KEY POINTS
+                    </Text>
+                    {activeSection.explanation ? (
+                      <Text style={[styles.notesExplain, { color: colors.inkSecondary }]}>
+                        {activeSection.explanation}
+                      </Text>
+                    ) : null}
+
+                    {activeSection.key_points.length > 0 ? (
+                      <View style={styles.keyPointList}>
+                        {activeSection.key_points.map((pt, idx) => {
+                          const isActive = idx === highlightedPointIdx && Boolean(vekoCaption);
+                          return (
+                            <View
+                              key={idx}
+                              style={[
+                                styles.keyPointRow,
+                                isActive
+                                  ? {
+                                      backgroundColor: colors.accentSoft,
+                                      borderColor: colors.accent,
+                                    }
+                                  : {
+                                      backgroundColor: colors.surfaceSubtle,
+                                      borderColor: 'transparent',
+                                    },
+                              ]}
+                            >
+                              <View
+                                style={[
+                                  styles.keyPointDot,
+                                  {
+                                    backgroundColor: isActive ? colors.accent : colors.inkTertiary,
+                                  },
+                                ]}
+                              />
+                              <Text
+                                style={[
+                                  styles.keyPointText,
+                                  {
+                                    color: colors.ink,
+                                    fontWeight: isActive ? '600' : '400',
+                                  },
+                                ]}
+                              >
+                                {pt}
+                              </Text>
+                            </View>
+                          );
+                        })}
+                      </View>
+                    ) : null}
+                  </GroupedCard>
+                </Animated.View>
+              ) : null}
+            </ScrollView>
+          ) : (
+            <ScrollView
+              style={styles.boardScroll}
+              contentContainerStyle={styles.boardScrollContent}
+              showsVerticalScrollIndicator={false}
+            >
+              <GroupedCard style={styles.transcriptCard}>
+                {liveTurns.length === 0 ? (
+                  <Text style={[styles.emptyTranscript, { color: colors.inkTertiary }]}>
+                    Your Section {activeSectionIdx} manuscript will appear here as you and Veko talk.
+                  </Text>
+                ) : (
+                  <View style={styles.transcriptList}>
+                    {liveTurns.map((t, i) => (
+                      <View key={i} style={styles.transcriptTurn}>
+                        <Text
+                          style={[
+                            styles.transcriptRole,
+                            { color: t.role === 'user' ? colors.inkTertiary : colors.accent },
+                          ]}
+                        >
+                          {t.role === 'user' ? 'YOU' : 'VEKO'}
+                        </Text>
+                        <Text style={[styles.transcriptText, { color: colors.ink }]}>{t.text}</Text>
+                      </View>
+                    ))}
+                  </View>
+                )}
+              </GroupedCard>
+            </ScrollView>
+          )}
+        </View>
+      )}
 
       {/* Slide-Up Visual Card (Mermaid Diagram / Code / Formula / PDF Page) */}
       {visual ? (
@@ -472,38 +885,71 @@ export default function VoiceSessionScreen() {
         </ScrollView>
       ) : null}
 
-      {/* Bottom FaceTime-Style Liquid Glass Call Dock */}
+      {/* Bottom FaceTime-Style Liquid Glass Call Dock (Mute · Speaker/Earpiece · End · Sections) */}
       <View style={styles.callDock}>
-        <Pressable
-          onPress={handleToggleMute}
-          style={[
-            styles.callBtn,
-            {
-              backgroundColor: muted ? colors.ink : colors.surface,
-              borderColor: colors.borderStrong,
-            },
-          ]}
-        >
-          {muted ? (
-            <MicOff size={24} color={colors.bg} strokeWidth={2} />
-          ) : (
-            <Mic size={24} color={colors.ink} strokeWidth={2} />
-          )}
-        </Pressable>
+        <View style={styles.dockItem}>
+          <Pressable
+            onPress={handleToggleMute}
+            style={[
+              styles.callBtn,
+              {
+                backgroundColor: muted ? colors.ink : colors.surface,
+                borderColor: colors.borderStrong,
+              },
+            ]}
+          >
+            {muted ? (
+              <MicOff size={22} color={colors.bg} strokeWidth={2} />
+            ) : (
+              <Mic size={22} color={colors.ink} strokeWidth={2} />
+            )}
+          </Pressable>
+          <Text style={[styles.dockLabel, { color: colors.inkSecondary }]}>
+            {muted ? 'Muted' : 'Mic'}
+          </Text>
+        </View>
 
-        <Pressable onPress={handleEndCall} style={[styles.endBtn, { backgroundColor: colors.danger }]}>
-          <PhoneOff size={26} color="#FFFFFF" strokeWidth={2.2} />
-        </Pressable>
+        <View style={styles.dockItem}>
+          <Pressable
+            onPress={handleToggleSpeaker}
+            style={[
+              styles.callBtn,
+              {
+                backgroundColor: speakerOn ? colors.accentSoft : colors.surface,
+                borderColor: speakerOn ? colors.accent : colors.borderStrong,
+              },
+            ]}
+          >
+            {speakerOn ? (
+              <Volume2 size={22} color={colors.accent} strokeWidth={2.1} />
+            ) : (
+              <Phone size={20} color={colors.ink} strokeWidth={2} />
+            )}
+          </Pressable>
+          <Text style={[styles.dockLabel, { color: speakerOn ? colors.accent : colors.inkSecondary }]}>
+            {speakerOn ? 'Speaker' : 'Earpiece'}
+          </Text>
+        </View>
 
-        <Pressable
-          onPress={() => {
-            Haptics.selectionAsync().catch(() => {});
-            setSectionsOpen(true);
-          }}
-          style={[styles.callBtn, { backgroundColor: colors.surface, borderColor: colors.borderStrong }]}
-        >
-          <Layers size={22} color={colors.ink} strokeWidth={2} />
-        </Pressable>
+        <View style={styles.dockItem}>
+          <Pressable onPress={handleEndCall} style={[styles.endBtn, { backgroundColor: colors.danger }]}>
+            <PhoneOff size={24} color="#FFFFFF" strokeWidth={2.2} />
+          </Pressable>
+          <Text style={[styles.dockLabel, { color: colors.danger }]}>End</Text>
+        </View>
+
+        <View style={styles.dockItem}>
+          <Pressable
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setSectionsOpen(true);
+            }}
+            style={[styles.callBtn, { backgroundColor: colors.surface, borderColor: colors.borderStrong }]}
+          >
+            <Layers size={21} color={colors.ink} strokeWidth={2} />
+          </Pressable>
+          <Text style={[styles.dockLabel, { color: colors.inkSecondary }]}>Sections</Text>
+        </View>
       </View>
 
       {/* Sections Jump Sheet */}
@@ -538,7 +984,7 @@ export default function VoiceSessionScreen() {
             </View>
             <ScrollView style={{ maxHeight: 340 }}>
               {(progress?.sections || []).map((sec) => {
-                const active = progress?.current_section === sec.index;
+                const isCurrent = sec.index === activeSectionIdx;
                 const done = sec.status === 'covered' || sec.status === 'mastered';
                 return (
                   <Pressable
@@ -547,24 +993,24 @@ export default function VoiceSessionScreen() {
                     style={[
                       styles.secRow,
                       {
-                        backgroundColor: active ? colors.accentSoft : colors.surface,
-                        borderColor: active ? colors.accent : colors.border,
+                        backgroundColor: isCurrent ? colors.accentSoft : colors.surface,
+                        borderColor: isCurrent ? colors.accent : colors.border,
                       },
                     ]}
                   >
                     <View
                       style={[
-                        styles.secNumBadge,
+                        styles.secDot,
                         { backgroundColor: done ? colors.accent : colors.surfaceSubtle },
                       ]}
                     >
                       {done ? (
                         <Check size={12} color={colors.accentInk} strokeWidth={2.8} />
                       ) : (
-                        <Text style={[styles.secNumText, { color: colors.ink }]}>{sec.index}</Text>
+                        <Text style={[styles.secDotText, { color: colors.ink }]}>{sec.index}</Text>
                       )}
                     </View>
-                    <Text style={[styles.secRowTitle, { color: colors.ink }]} numberOfLines={1}>
+                    <Text style={[styles.secRowTitle, { color: colors.ink }]} numberOfLines={2}>
                       {sec.title}
                     </Text>
                   </Pressable>
@@ -579,14 +1025,18 @@ export default function VoiceSessionScreen() {
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1 },
-  flex: { flex: 1 },
+  safe: {
+    flex: 1,
+  },
+  flex: {
+    flex: 1,
+  },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 18,
-    paddingTop: 8,
+    paddingHorizontal: 16,
+    paddingTop: 6,
     gap: 10,
   },
   topPill: {
@@ -597,11 +1047,12 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: RADII.pill,
     borderWidth: StyleSheet.hairlineWidth,
-    maxWidth: '64%',
+    maxWidth: '72%',
   },
   topPillText: {
     fontSize: 13,
     fontWeight: '600',
+    letterSpacing: -0.15,
   },
   scorePill: {
     paddingHorizontal: 11,
@@ -609,77 +1060,186 @@ const styles = StyleSheet.create({
     borderRadius: RADII.pill,
   },
   scorePillText: {
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: '700',
   },
-  stage: {
-    flex: 1,
+  presenceHeader: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 26,
+    gap: 14,
+    paddingHorizontal: 18,
+    paddingTop: 12,
+    paddingBottom: 10,
   },
   orbAnchor: {
+    width: 82,
+    height: 82,
     alignItems: 'center',
     justifyContent: 'center',
   },
   micRing: {
     position: 'absolute',
-    width: 150,
-    height: 150,
-    borderRadius: 75,
+    width: 76,
+    height: 76,
+    borderRadius: 38,
+  },
+  presenceMeta: {
+    flex: 1,
+    gap: 4,
+  },
+  presenceStateRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   liveState: {
     fontSize: 11.5,
     fontWeight: '700',
-    letterSpacing: 1.1,
-    marginTop: 8,
-    marginBottom: 14,
+    letterSpacing: 1,
   },
-  captionWrap: {
-    alignItems: 'center',
-    gap: 10,
-    minHeight: 88,
-  },
-  vekoCaption: {
+  presenceSectionTitle: {
     fontSize: 19,
-    fontWeight: '600',
-    letterSpacing: -0.35,
-    lineHeight: 26,
-    textAlign: 'center',
-  },
-  vekoPlaceholder: {
-    fontSize: 15,
-    textAlign: 'center',
-  },
-  userCaption: {
-    fontSize: 13.5,
-    fontStyle: 'italic',
-    textAlign: 'center',
+    fontWeight: '700',
+    letterSpacing: -0.4,
   },
   errorBox: {
+    flex: 1,
     alignItems: 'center',
-    paddingHorizontal: 12,
+    justifyContent: 'center',
+    paddingHorizontal: 28,
   },
   errorText: {
-    fontSize: 14.5,
+    fontSize: 15,
     textAlign: 'center',
+    lineHeight: 22,
+  },
+  boardWrap: {
+    flex: 1,
+    paddingHorizontal: 16,
+  },
+  boardTabs: {
+    flexDirection: 'row',
+    padding: 3,
+    borderRadius: RADII.md,
+    marginBottom: 10,
+  },
+  boardTabItem: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 7,
+    borderRadius: RADII.md - 2,
+  },
+  boardTabText: {
+    fontSize: 13,
+    letterSpacing: -0.1,
+  },
+  boardScroll: {
+    flex: 1,
+  },
+  boardScrollContent: {
+    paddingBottom: 12,
+    gap: 10,
+  },
+  liveCaptionCard: {
+    borderRadius: RADII.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 4,
+  },
+  liveCaptionLabel: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+  },
+  liveCaptionText: {
+    fontSize: 15,
+    fontWeight: '600',
     lineHeight: 21,
+    letterSpacing: -0.2,
+  },
+  userEcho: {
+    fontSize: 13,
+    fontStyle: 'italic',
+    marginTop: 2,
+  },
+  notesCard: {
+    gap: 10,
+  },
+  notesEyebrow: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+  },
+  notesExplain: {
+    fontSize: 13.5,
+    lineHeight: 19,
+  },
+  keyPointList: {
+    gap: 8,
+  },
+  keyPointRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 9,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: RADII.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  keyPointDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginTop: 6,
+  },
+  keyPointText: {
+    flex: 1,
+    fontSize: 13.5,
+    lineHeight: 19,
+  },
+  transcriptCard: {
+    minHeight: 120,
+  },
+  emptyTranscript: {
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: 'center',
+    paddingVertical: 20,
+  },
+  transcriptList: {
+    gap: 12,
+  },
+  transcriptTurn: {
+    gap: 2,
+  },
+  transcriptRole: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+  },
+  transcriptText: {
+    fontSize: 14,
+    lineHeight: 20,
   },
   quickScroll: {
-    maxHeight: 48,
-    marginBottom: 14,
+    maxHeight: 44,
+    marginTop: 6,
   },
   quickRow: {
-    paddingHorizontal: 20,
-    gap: 9,
+    paddingHorizontal: 16,
+    gap: 8,
     alignItems: 'center',
   },
   quickPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
     borderRadius: RADII.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },
@@ -690,101 +1250,70 @@ const styles = StyleSheet.create({
   callDock: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: 24,
-    paddingBottom: 22,
-    paddingTop: 6,
+    justifyContent: 'space-evenly',
+    paddingTop: 12,
+    paddingBottom: 14,
+    paddingHorizontal: 12,
+  },
+  dockItem: {
+    alignItems: 'center',
+    gap: 5,
+  },
+  dockLabel: {
+    fontSize: 11,
+    fontWeight: '600',
   },
   callBtn: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
+    width: 54,
+    height: 54,
+    borderRadius: 27,
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
   endBtn: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
     alignItems: 'center',
     justifyContent: 'center',
+    shadowColor: '#FF3B30',
+    shadowOpacity: 0.35,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 6,
   },
-
-  // Verdict
-  verdictWrap: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 24,
-  },
-  verdictEyebrow: {
-    fontSize: 11.5,
-    fontWeight: '700',
-    letterSpacing: 1,
-    marginTop: 10,
-  },
-  verdictTitle: {
-    fontSize: 30,
-    fontWeight: '700',
-    letterSpacing: -0.8,
-    marginTop: 4,
-    marginBottom: 22,
-  },
-  verdictCard: {
-    width: '100%',
-    padding: 18,
-  },
-  verdictRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 16,
-  },
-  verdictScoreHeadline: {
-    fontSize: 19,
-    fontWeight: '700',
-    letterSpacing: -0.35,
-  },
-  verdictScoreSub: {
-    fontSize: 13.5,
-    marginTop: 3,
-  },
-  verdictBtn: {
-    width: '100%',
-    marginTop: 24,
-  },
-
-  // Sections sheet
   sheetBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.52)',
     justifyContent: 'flex-end',
+    backgroundColor: 'rgba(0, 0, 0, 0.38)',
   },
   sheet: {
-    borderTopLeftRadius: 30,
-    borderTopRightRadius: 30,
+    borderTopLeftRadius: RADII.xl,
+    borderTopRightRadius: RADII.xl,
     borderTopWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 18,
     paddingTop: 10,
-    paddingBottom: 32,
+    paddingBottom: 28,
     overflow: 'hidden',
   },
   handle: {
-    width: 36,
+    width: 38,
     height: 4.5,
     borderRadius: 3,
     alignSelf: 'center',
-    marginBottom: 14,
+    marginBottom: 12,
   },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 14,
+    marginBottom: 12,
   },
   sheetTitle: {
-    fontSize: 17,
+    fontSize: 19,
     fontWeight: '700',
+    letterSpacing: -0.4,
   },
   closeBtn: {
     width: 30,
@@ -796,26 +1325,77 @@ const styles = StyleSheet.create({
   secRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    padding: 13,
-    borderRadius: 14,
-    borderWidth: 1,
+    gap: 11,
+    paddingHorizontal: 13,
+    paddingVertical: 12,
+    borderRadius: RADII.lg,
+    borderWidth: StyleSheet.hairlineWidth,
     marginBottom: 8,
   },
-  secNumBadge: {
-    width: 26,
-    height: 26,
-    borderRadius: 8,
+  secDot: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  secNumText: {
-    fontSize: 12.5,
+  secDotText: {
+    fontSize: 12,
     fontWeight: '700',
   },
   secRowTitle: {
     flex: 1,
-    fontSize: 15,
+    fontSize: 14.5,
     fontWeight: '600',
+  },
+  summaryScroll: {
+    paddingHorizontal: 18,
+    paddingTop: 14,
+    paddingBottom: 28,
+    gap: 14,
+  },
+  summaryTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginBottom: 4,
+  },
+  verdictEyebrow: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    letterSpacing: 1,
+  },
+  summaryHeadline: {
+    fontSize: 22,
+    fontWeight: '700',
+    letterSpacing: -0.5,
+    marginTop: 2,
+  },
+  summarizingCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 18,
+  },
+  summarizingText: {
+    flex: 1,
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  verdictCard: {
+    gap: 4,
+  },
+  verdictScoreHeadline: {
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  verdictScoreSub: {
+    fontSize: 13.5,
+  },
+  summaryFooter: {
+    paddingHorizontal: 18,
+    paddingTop: 12,
+    paddingBottom: 18,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
 });

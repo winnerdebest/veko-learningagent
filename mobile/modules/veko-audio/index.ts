@@ -9,6 +9,7 @@ interface VekoAudioNativeModule {
   start(inputRate: number, outputRate: number): Promise<void>;
   stop(): Promise<void>;
   setMuted(muted: boolean): void;
+  setSpeakerphone?(enabled: boolean): void;
   playPcmBase64(base64: string): void;
   flushPlayback(): void;
   addListener(
@@ -33,6 +34,13 @@ export const VekoAudio = {
   },
   setMuted: (muted: boolean): void => {
     NativeModule?.setMuted(muted);
+  },
+  setSpeakerphone: (enabled: boolean): void => {
+    try {
+      NativeModule?.setSpeakerphone?.(enabled);
+    } catch {
+      // Safe no-op on older dev APK prior to native rebuild
+    }
   },
   playPcmBase64: (base64: string): void => {
     NativeModule?.playPcmBase64(base64);

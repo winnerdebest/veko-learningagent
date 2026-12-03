@@ -3,6 +3,7 @@ package expo.modules.vekoaudio
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -10,6 +11,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.util.Base64
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -20,6 +22,7 @@ import kotlin.math.sqrt
 class VekoAudioModule : Module() {
   private val running = AtomicBoolean(false)
   private val muted = AtomicBoolean(false)
+  private val speakerEnabled = AtomicBoolean(true)
 
   private var audioRecord: AudioRecord? = null
   private var audioTrack: AudioTrack? = null
@@ -46,6 +49,11 @@ class VekoAudioModule : Module() {
 
     Function("setMuted") { isMuted: Boolean ->
       muted.set(isMuted)
+    }
+
+    Function("setSpeakerphone") { enabled: Boolean ->
+      speakerEnabled.set(enabled)
+      applySpeakerRouting(enabled)
     }
 
     Function("playPcmBase64") { base64: String ->
@@ -78,13 +86,35 @@ class VekoAudioModule : Module() {
     }
   }
 
+  private fun applySpeakerRouting(enabled: Boolean) {
+    val ctx = appContext.reactContext ?: return
+    val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val targetType = if (enabled) {
+          AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        } else {
+          AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        }
+        val device = audioManager.availableCommunicationDevices.firstOrNull { it.type == targetType }
+        if (device != null) {
+          audioManager.setCommunicationDevice(device)
+        } else if (!enabled) {
+          audioManager.clearCommunicationDevice()
+        }
+      }
+      @Suppress("DEPRECATION")
+      audioManager.isSpeakerphoneOn = enabled
+    } catch (_: Exception) {
+    }
+  }
+
   @SuppressLint("MissingPermission")
   private fun startInternal(inputRate: Int, outputRate: Int) {
     val ctx = appContext.reactContext
     val audioManager = ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-    @Suppress("DEPRECATION")
-    audioManager?.isSpeakerphoneOn = true
+    applySpeakerRouting(speakerEnabled.get())
 
     val minRecBuf = AudioRecord.getMinBufferSize(
       inputRate,
@@ -231,6 +261,16 @@ class VekoAudioModule : Module() {
 
     val ctx = appContext.reactContext
     val audioManager = ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    audioManager?.mode = AudioManager.MODE_NORMAL
+    if (audioManager != null) {
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          audioManager.clearCommunicationDevice()
+        }
+        @Suppress("DEPRECATION")
+        audioManager.isSpeakerphoneOn = false
+        audioManager.mode = AudioManager.MODE_NORMAL
+      } catch (_: Exception) {
+      }
+    }
   }
 }
