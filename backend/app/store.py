@@ -155,6 +155,27 @@ class UserStore:
             db.refresh(row)
             return _row_to_user_out(row)
 
+    def upsert_oauth_user(self, email: str, name: str = "") -> UserOut:
+        clean = email.strip().lower()
+        with self._session_factory() as db:
+            row = db.scalar(select(UserRow).where(UserRow.email == clean))
+            if row is None:
+                row = UserRow(
+                    id=uuid.uuid4().hex,
+                    email=clean,
+                    is_guest=False,
+                    name=name.strip(),
+                )
+                db.add(row)
+            else:
+                row.is_guest = False
+                if name.strip() and not (row.name or "").strip():
+                    row.name = name.strip()
+            row.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(row)
+            return _row_to_user_out(row)
+
     def update_fields(self, user_id: str, **kwargs) -> UserOut:
         allowed = {
             "name",
@@ -254,6 +275,9 @@ class DeckStore:
             db.add(UserRow(id=user_id, is_guest=True))
             db.flush()
 
+    def upload_stored_file(self, file_key: str, raw_bytes: bytes, content_type: str) -> None:
+        self._storage.upload_bytes(file_key, raw_bytes, content_type=content_type)
+
     def save(
         self,
         deck: StudyDeck,
@@ -261,6 +285,7 @@ class DeckStore:
         user_id: str = DEFAULT_DEV_USER_ID,
         file_bytes: bytes | None = None,
         file_mime: str | None = None,
+        defer_storage_upload: bool = False,
     ) -> StudyDeck:
         owner_id = user_id or deck.user_id or DEFAULT_DEV_USER_ID
         raw_bytes = file_bytes if file_bytes is not None else pdf_bytes
@@ -274,7 +299,8 @@ class DeckStore:
             if not ext:
                 ext = ".pdf" if mime == "application/pdf" else ".bin"
             file_key = f"uploads/{owner_id}/{deck.deck_id}{ext}"
-            self._storage.upload_bytes(file_key, raw_bytes, content_type=mime or "application/octet-stream")
+            if not defer_storage_upload:
+                self._storage.upload_bytes(file_key, raw_bytes, content_type=mime or "application/octet-stream")
 
         with self._session_factory() as db:
             self._ensure_owner(db, owner_id)

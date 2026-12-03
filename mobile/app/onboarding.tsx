@@ -139,7 +139,7 @@ const VIBES: {
 export default function OnboardingScreen() {
   const router = useRouter();
   const { colors, mode, setMode } = useTheme();
-  const { user, saveOnboarding } = useAuth();
+  const { token, user, saveOnboarding, savePendingOnboarding } = useAuth();
 
   const [step, setStep] = useState(0);
   const [heroIdx, setHeroIdx] = useState(0);
@@ -184,7 +184,7 @@ export default function OnboardingScreen() {
     setSubmitting(true);
     try {
       const sysMeta = EXAM_SYSTEMS.find((item) => item.label === selectedSystem) || EXAM_SYSTEMS[0];
-      await saveOnboarding({
+      const payload = {
         name: name.trim() || 'Student',
         country: sysMeta.country,
         exam_system: sysMeta.system,
@@ -194,9 +194,16 @@ export default function OnboardingScreen() {
         default_vibe: vibe,
         theme_preference: mode,
         onboarding_completed: true,
-      });
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      router.replace('/(tabs)');
+      };
+      if (token && user) {
+        await saveOnboarding(payload);
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        router.replace('/(tabs)');
+      } else {
+        await savePendingOnboarding(payload);
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+        router.replace('/auth?mode=signup');
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not save your profile. Try again.');
     } finally {
@@ -263,7 +270,7 @@ export default function OnboardingScreen() {
             <Pressable
               onPress={() => {
                 Haptics.selectionAsync().catch(() => {});
-                router.push('/login');
+                router.push('/auth?mode=login');
               }}
               style={styles.signInBtn}
             >

@@ -1,8 +1,19 @@
+import asyncio
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from html import escape
 from pathlib import Path
+from urllib.parse import urlencode
+
+import httpx
+import jwt
 import pymupdf
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, WebSocket
+from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Query, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response, StreamingResponse
+
+logger = logging.getLogger("veko")
 
 from app.auth import (
     DEFAULT_DEV_USER_ID,
@@ -69,6 +80,7 @@ async def health() -> dict:
         "api_key_configured": has_key,
         "database": db_backend,
         "r2_configured": settings.r2_configured,
+        "google_oauth_configured": settings.google_oauth_configured,
         "extraction_model": settings.extraction_model,
         "live_model": settings.live_model,
         "saved_decks": deck_store.count_all(),
@@ -115,6 +127,190 @@ async def login_account(payload: LoginRequest) -> AuthResponse:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     token = create_access_token(user.id)
     return AuthResponse(token=token, user=user)
+
+
+def _create_oauth_state(redirect_uri: str) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "purpose": "google_oauth",
+        "redirect": redirect_uri,
+        "exp": int((now + timedelta(minutes=10)).timestamp()),
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+
+
+def _verify_oauth_state(state: str) -> str:
+    try:
+        payload = jwt.decode(state, settings.jwt_secret, algorithms=["HS256"])
+        if payload.get("purpose") != "google_oauth":
+            raise ValueError("Invalid state purpose")
+        redirect_uri = str(payload.get("redirect") or settings.mobile_auth_redirect_uri)
+        if not (redirect_uri.startswith("veko://") or redirect_uri.startswith("exp://")):
+            return settings.mobile_auth_redirect_uri
+        return redirect_uri
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid or expired Google sign-in session.") from exc
+
+
+def _oauth_bounce_html(deep_link: str, title: str, subtitle: str) -> HTMLResponse:
+    safe_link = escape(deep_link, quote=True)
+    js_link = json.dumps(deep_link)
+    html = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>{escape(title)} · Veko</title>
+  <style>
+    body {{
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      background: #0B0D0E; color: #FFFFFF; padding: 24px; text-align: center;
+    }}
+    .card {{
+      max-width: 360px; width: 100%; background: #1C1C1E; border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 24px; padding: 28px 22px;
+    }}
+    h1 {{ margin: 0 0 8px; font-size: 22px; font-weight: 700; letter-spacing: -0.4px; }}
+    p {{ margin: 0 0 22px; font-size: 14px; color: #A1A1AA; line-height: 1.45; }}
+    a.btn {{
+      display: inline-block; width: 100%; box-sizing: border-box; padding: 14px 18px;
+      border-radius: 14px; background: #0FA974; color: #FFFFFF; font-weight: 600;
+      font-size: 15px; text-decoration: none;
+    }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>{escape(title)}</h1>
+    <p>{escape(subtitle)}</p>
+    <a class="btn" href="{safe_link}">Return to Veko</a>
+  </div>
+  <script>
+    window.location.replace({js_link});
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
+@app.get("/api/auth/google/start")
+async def google_oauth_start(
+    redirect_to: str | None = Query(default=None),
+) -> RedirectResponse:
+    if not settings.google_oauth_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Google sign-in is not configured on the server yet.",
+        )
+    target_redirect = (redirect_to or settings.mobile_auth_redirect_uri).strip()
+    state = _create_oauth_state(target_redirect)
+    callback_url = f"{settings.backend_public_url.rstrip('/')}/api/auth/google/callback"
+    params = urlencode(
+        {
+            "client_id": settings.google_client_id,
+            "redirect_uri": callback_url,
+            "response_type": "code",
+            "scope": "openid email profile",
+            "access_type": "online",
+            "prompt": "select_account",
+            "state": state,
+        }
+    )
+    return RedirectResponse(url=f"https://accounts.google.com/o/oauth2/v2/auth?{params}")
+
+
+@app.get("/api/auth/google/callback")
+async def google_oauth_callback(
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+) -> HTMLResponse:
+    target_redirect = settings.mobile_auth_redirect_uri
+    if state:
+        try:
+            target_redirect = _verify_oauth_state(state)
+        except HTTPException:
+            return _oauth_bounce_html(
+                f"{target_redirect}?error=session_expired",
+                "Session expired",
+                "Please go back to Veko and try Google sign-in again.",
+            )
+
+    if error or not code:
+        return _oauth_bounce_html(
+            f"{target_redirect}?error={urlencode({'e': error or 'cancelled'})[2:]}",
+            "Sign-in cancelled",
+            "Tap below to return to Veko.",
+        )
+
+    if not settings.google_oauth_configured:
+        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
+
+    callback_url = f"{settings.backend_public_url.rstrip('/')}/api/auth/google/callback"
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token_res = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": settings.google_client_id,
+                    "client_secret": settings.google_client_secret,
+                    "redirect_uri": callback_url,
+                    "grant_type": "authorization_code",
+                },
+            )
+            if token_res.status_code != 200:
+                logger.warning("Google token exchange failed: %s", token_res.text)
+                return _oauth_bounce_html(
+                    f"{target_redirect}?error=token_exchange_failed",
+                    "Couldn't finish sign-in",
+                    "Google rejected the sign-in token. Tap below to try again.",
+                )
+            access_token = token_res.json().get("access_token")
+            if not access_token:
+                return _oauth_bounce_html(
+                    f"{target_redirect}?error=missing_access_token",
+                    "Couldn't finish sign-in",
+                    "Missing Google access token. Tap below to try again.",
+                )
+
+            userinfo_res = await client.get(
+                "https://openidconnect.googleapis.com/v1/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if userinfo_res.status_code != 200:
+                return _oauth_bounce_html(
+                    f"{target_redirect}?error=userinfo_failed",
+                    "Couldn't load profile",
+                    "Google didn't return your email. Tap below to try again.",
+                )
+            info = userinfo_res.json()
+            email = (info.get("email") or "").strip().lower()
+            name = (info.get("name") or info.get("given_name") or "").strip()
+            if not email:
+                return _oauth_bounce_html(
+                    f"{target_redirect}?error=no_email",
+                    "No email found",
+                    "Your Google account didn't share an email address.",
+                )
+    except Exception as exc:
+        logger.exception("Google OAuth callback error: %s", exc)
+        return _oauth_bounce_html(
+            f"{target_redirect}?error=network_error",
+            "Connection hiccup",
+            "Couldn't reach Google right now. Tap below to try again.",
+        )
+
+    user = user_store.upsert_oauth_user(email=email, name=name)
+    veko_token = create_access_token(user.id)
+    sep = "&" if "?" in target_redirect else "?"
+    deep_link = f"{target_redirect}{sep}{urlencode({'token': veko_token})}"
+    return _oauth_bounce_html(
+        deep_link,
+        "You're signed in",
+        "Taking you back to Veko now...",
+    )
 
 
 @app.get("/api/me", response_model=UserOut)
@@ -183,12 +379,85 @@ IMAGE_EXT_MIME = {
 }
 
 
+def _schedule_file_upload(
+    background_tasks: BackgroundTasks,
+    saved_deck: StudyDeck,
+    file_bytes: bytes,
+    file_mime: str,
+) -> None:
+    if saved_deck.file_key and file_bytes:
+        background_tasks.add_task(
+            deck_store.upload_stored_file,
+            saved_deck.file_key,
+            file_bytes,
+            file_mime,
+        )
+
+
+def _stream_deck_extraction(
+    extract_coro,
+    *,
+    user_id: str,
+    file_bytes_fn,
+    file_mime: str,
+) -> StreamingResponse:
+    """Stream NDJSON heartbeats every 2s so Android OkHttp's 10s readTimeout never trips."""
+
+    async def generator():
+        yield json.dumps({"type": "progress", "stage": "extracting", "pct": 30}) + "\n"
+        task = asyncio.create_task(extract_coro)
+        tick = 0
+        try:
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=2.0)
+                if done:
+                    break
+                tick += 1
+                pct = min(88, 30 + tick * 6)
+                yield json.dumps({"type": "heartbeat", "stage": "extracting", "pct": pct}) + "\n"
+
+            deck = task.result()
+            yield json.dumps({"type": "progress", "stage": "saving", "pct": 92}) + "\n"
+            raw_to_store = await asyncio.to_thread(file_bytes_fn) if callable(file_bytes_fn) else file_bytes_fn
+            saved = deck_store.save(
+                deck,
+                user_id=user_id,
+                file_bytes=raw_to_store,
+                file_mime=file_mime,
+                defer_storage_upload=True,
+            )
+            if saved.file_key and raw_to_store:
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        deck_store.upload_stored_file,
+                        saved.file_key,
+                        raw_to_store,
+                        file_mime,
+                    )
+                )
+            yield json.dumps({"type": "done", "deck": saved.model_dump(mode="json")}) + "\n"
+        except Exception as exc:
+            logger.exception("Streaming deck extraction failed: %s", exc)
+            yield json.dumps({"type": "error", "detail": str(exc)}) + "\n"
+
+    return StreamingResponse(
+        generator(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.post("/api/upload-pdf", response_model=StudyDeck)
 @app.post("/api/upload-material", response_model=StudyDeck)
 async def upload_pdf(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    stream: bool = Query(default=False),
     user_id: str = Depends(get_current_user_id),
-) -> StudyDeck:
+):
     filename = file.filename or "lecture.pdf"
     lower = filename.lower()
     is_pdf = lower.endswith(".pdf") or file.content_type == "application/pdf"
@@ -213,23 +482,35 @@ async def upload_pdf(
             detail=f"File exceeds the {settings.max_pdf_mb} MB limit.",
         )
 
+    mime = "application/pdf" if is_pdf else (img_mime or "image/jpeg")
+
+    if stream:
+        coro = (
+            build_study_deck_from_pdf(raw_bytes, filename)
+            if is_pdf
+            else build_study_deck_from_image(raw_bytes, filename, mime)
+        )
+        return _stream_deck_extraction(
+            coro,
+            user_id=user_id,
+            file_bytes_fn=raw_bytes,
+            file_mime=mime,
+        )
+
     try:
         if is_pdf:
             deck = await build_study_deck_from_pdf(raw_bytes, filename)
-            return deck_store.save(
-                deck,
-                user_id=user_id,
-                file_bytes=raw_bytes,
-                file_mime="application/pdf",
-            )
-        mime = img_mime or "image/jpeg"
-        deck = await build_study_deck_from_image(raw_bytes, filename, mime)
-        return deck_store.save(
+        else:
+            deck = await build_study_deck_from_image(raw_bytes, filename, mime)
+        saved = deck_store.save(
             deck,
             user_id=user_id,
             file_bytes=raw_bytes,
             file_mime=mime,
+            defer_storage_upload=True,
         )
+        _schedule_file_upload(background_tasks, saved, raw_bytes, mime)
+        return saved
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -242,9 +523,11 @@ async def upload_pdf(
 
 @app.post("/api/upload-images", response_model=StudyDeck)
 async def upload_images(
+    background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
+    stream: bool = Query(default=False),
     user_id: str = Depends(get_current_user_id),
-) -> StudyDeck:
+):
     if not files:
         raise HTTPException(status_code=400, detail="Please upload at least one photo.")
     if len(files) > 15:
@@ -274,23 +557,29 @@ async def upload_images(
     if not images:
         raise HTTPException(status_code=400, detail="Uploaded photos were empty.")
 
+    label = f"{len(images)}_note_pages.pdf" if len(images) > 1 else (files[0].filename or "note.jpg")
+    out_mime = "application/pdf" if len(images) > 1 else images[0][1]
+
+    if stream:
+        return _stream_deck_extraction(
+            build_study_deck_from_images(images, label=label),
+            user_id=user_id,
+            file_bytes_fn=(lambda: combine_images_to_pdf(images)) if len(images) > 1 else images[0][0],
+            file_mime=out_mime,
+        )
+
     try:
-        label = f"{len(images)}_note_pages.pdf" if len(images) > 1 else (files[0].filename or "note.jpg")
         deck = await build_study_deck_from_images(images, label=label)
-        if len(images) > 1:
-            combined_pdf = combine_images_to_pdf(images)
-            return deck_store.save(
-                deck,
-                user_id=user_id,
-                file_bytes=combined_pdf,
-                file_mime="application/pdf",
-            )
-        return deck_store.save(
+        raw_to_store = combine_images_to_pdf(images) if len(images) > 1 else images[0][0]
+        saved = deck_store.save(
             deck,
             user_id=user_id,
-            file_bytes=images[0][0],
-            file_mime=images[0][1],
+            file_bytes=raw_to_store,
+            file_mime=out_mime,
+            defer_storage_upload=True,
         )
+        _schedule_file_upload(background_tasks, saved, raw_to_store, out_mime)
+        return saved
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:

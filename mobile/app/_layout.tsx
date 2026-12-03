@@ -4,6 +4,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 
+import { ConnectionBanner } from '@/components/ui/ConnectionBanner';
 import { AuthProvider } from '@/context/AuthContext';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 
@@ -22,10 +23,9 @@ function RootNavigator() {
         <Stack.Screen name="index" />
         <Stack.Screen name="onboarding" options={{ animation: 'fade' }} />
         <Stack.Screen
-          name="login"
+          name="auth"
           options={{
-            presentation: 'modal',
-            animation: 'slide_from_bottom',
+            animation: 'slide_from_right',
           }}
         />
         <Stack.Screen name="(tabs)" options={{ animation: 'fade' }} />
@@ -38,6 +38,7 @@ function RootNavigator() {
           }}
         />
       </Stack>
+      <ConnectionBanner />
     </>
   );
 }

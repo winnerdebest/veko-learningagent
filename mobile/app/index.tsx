@@ -9,7 +9,7 @@ import { useTheme } from '@/theme/ThemeProvider';
 
 export default function EntryGate() {
   const { colors } = useTheme();
-  const { user, initializing, error, refreshUser } = useAuth();
+  const { user, pendingOnboarding, initializing, error, refreshUser } = useAuth();
 
   if (initializing) {
     return (
@@ -32,8 +32,18 @@ export default function EntryGate() {
     );
   }
 
-  if (user?.onboarding_completed) {
-    return <Redirect href="/(tabs)" />;
+  if (user) {
+    if (user.onboarding_completed) {
+      return <Redirect href="/(tabs)" />;
+    }
+    return <Redirect href="/onboarding" />;
+  }
+
+  // Unauthenticated user:
+  // If they already finished onboarding locally, take them straight to the Auth Gate.
+  // Otherwise, let them experience onboarding first before signing up.
+  if (pendingOnboarding) {
+    return <Redirect href="/auth" />;
   }
 
   return <Redirect href="/onboarding" />;

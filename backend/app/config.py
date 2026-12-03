@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     jwt_secret: str = "veko-dev-secret-change-in-production"
     jwt_expire_days: int = 90
 
+    # Google OAuth (backend-driven mobile flow via veko:// deep link)
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    backend_public_url: str = "https://veko-backend.onrender.com"
+    mobile_auth_redirect_uri: str = "veko://auth"
+
     # Cloudflare R2 Object Storage (S3-compatible)
     r2_endpoint_url: str = ""
     r2_bucket_name: str = "veko-uploads"
@@ -64,6 +70,10 @@ class Settings(BaseSettings):
             and self.r2_access_key_id.strip()
             and self.r2_secret_access_key.strip()
         )
+
+    @property
+    def google_oauth_configured(self) -> bool:
+        return bool(self.google_client_id.strip() and self.google_client_secret.strip())
 
 
 settings = Settings()

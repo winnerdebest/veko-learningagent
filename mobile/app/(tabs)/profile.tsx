@@ -1,19 +1,14 @@
 import React, { useCallback, useState } from 'react';
 import {
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Switch,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { BlurView } from 'expo-blur';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import {
@@ -26,14 +21,12 @@ import {
   RotateCcw,
   ShieldCheck,
   Target,
-  X,
   Zap,
 } from 'lucide-react-native';
 
 import { api, TutorVibe } from '@/api/client';
 import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
 import { GroupedCard } from '@/components/ui/GroupedCard';
-import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/theme/ThemeProvider';
@@ -68,14 +61,9 @@ const VIBES: {
 export default function ProfileScreen() {
   const router = useRouter();
   const { colors, mode, toggleMode } = useTheme();
-  const { token, user, register, saveOnboarding, signOut } = useAuth();
+  const { token, user, saveOnboarding, signOut } = useAuth();
 
   const [deckCount, setDeckCount] = useState(0);
-  const [syncModalOpen, setSyncModalOpen] = useState(false);
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [errMsg, setErrMsg] = useState<string | null>(null);
 
   useFocusEffect(
     useCallback(() => {
@@ -102,20 +90,10 @@ export default function ProfileScreen() {
     saveOnboarding({ default_vibe: next }).catch(() => {});
   };
 
-  const handleUpgrade = async () => {
-    setErrMsg(null);
-    setSaving(true);
-    try {
-      await register(email.trim(), password, user?.name || '');
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      setEmail('');
-      setPassword('');
-      setSyncModalOpen(false);
-    } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : 'Could not save account.');
-    } finally {
-      setSaving(false);
-    }
+  const handleSignOut = async () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    await signOut();
+    router.replace('/auth?mode=login');
   };
 
   return (
@@ -133,31 +111,14 @@ export default function ProfileScreen() {
             {[user?.department, user?.education_level].filter(Boolean).join(' · ') || 'Veko Learner'}
           </Text>
 
-          {user?.is_guest ? (
-            <Pressable
-              onPress={() => {
-                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                setSyncModalOpen(true);
-              }}
-              style={[
-                styles.backupPill,
-                { backgroundColor: colors.accentSoft, borderColor: colors.accent },
-              ]}
-            >
-              <ShieldCheck size={14} color={colors.accent} strokeWidth={2.2} />
-              <Text style={[styles.backupPillText, { color: colors.accent }]}>
-                Back Up Account
-              </Text>
-              <ChevronRight size={14} color={colors.accent} strokeWidth={2.2} />
-            </Pressable>
-          ) : (
+          {user?.email ? (
             <View style={[styles.syncedPill, { backgroundColor: colors.surface }]}>
               <ShieldCheck size={13} color={colors.accent} strokeWidth={2.2} />
               <Text style={[styles.syncedPillText, { color: colors.inkSecondary }]}>
-                {user?.email}
+                {user.email}
               </Text>
             </View>
-          )}
+          ) : null}
         </Animated.View>
 
         {/* Live Tutor Vibe Card — morphs the top Veko character live */}
@@ -262,99 +223,16 @@ export default function ProfileScreen() {
               <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
             </Pressable>
 
-            {!user?.is_guest ? (
-              <>
-                <View style={[styles.divider, { backgroundColor: colors.border }]} />
-                <Pressable
-                  onPress={() => {
-                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                    signOut();
-                  }}
-                  style={styles.settingRow}
-                >
-                  <View style={[styles.iosIcon, { backgroundColor: colors.danger }]}>
-                    <LogOut size={15} color="#FFFFFF" strokeWidth={2.2} />
-                  </View>
-                  <Text style={[styles.settingTitle, { color: colors.danger }]}>Sign Out</Text>
-                </Pressable>
-              </>
-            ) : null}
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+            <Pressable onPress={handleSignOut} style={styles.settingRow}>
+              <View style={[styles.iosIcon, { backgroundColor: colors.danger }]}>
+                <LogOut size={15} color="#FFFFFF" strokeWidth={2.2} />
+              </View>
+              <Text style={[styles.settingTitle, { color: colors.danger }]}>Sign Out</Text>
+            </Pressable>
           </GroupedCard>
         </Animated.View>
       </ScrollView>
-
-      {/* Frosted Liquid Glass Modal Sheet for Account Backup */}
-      <Modal
-        visible={syncModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setSyncModalOpen(false)}
-      >
-        <KeyboardAvoidingView
-          style={styles.modalBackdrop}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        >
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setSyncModalOpen(false)} />
-          <View
-            style={[
-              styles.modalSheet,
-              {
-                backgroundColor:
-                  colors.mode === 'dark' ? 'rgba(28, 28, 30, 0.92)' : 'rgba(242, 242, 247, 0.94)',
-                borderColor: colors.borderStrong,
-              },
-            ]}
-          >
-            <BlurView intensity={90} tint={colors.blurTint} style={StyleSheet.absoluteFill} />
-            <View style={[styles.handle, { backgroundColor: colors.borderStrong }]} />
-
-            <View style={styles.modalHeader}>
-              <Text style={[styles.modalTitle, { color: colors.ink }]}>Back Up Account</Text>
-              <Pressable
-                onPress={() => setSyncModalOpen(false)}
-                hitSlop={10}
-                style={[styles.closeBtn, { backgroundColor: colors.surfaceSubtle }]}
-              >
-                <X size={16} color={colors.inkSecondary} strokeWidth={2.2} />
-              </Pressable>
-            </View>
-            <Text style={[styles.modalSub, { color: colors.inkSecondary }]}>
-              Save your lectures and progress so they follow you to any device.
-            </Text>
-
-            <GroupedCard padded={false} style={{ backgroundColor: colors.surface }}>
-              <TextInput
-                value={email}
-                onChangeText={setEmail}
-                placeholder="Email address"
-                placeholderTextColor={colors.inkTertiary}
-                keyboardType="email-address"
-                autoCapitalize="none"
-                style={[styles.modalInput, { color: colors.ink }]}
-              />
-              <View style={[styles.modalDivider, { backgroundColor: colors.border }]} />
-              <TextInput
-                value={password}
-                onChangeText={setPassword}
-                placeholder="Create a password (6+ chars)"
-                placeholderTextColor={colors.inkTertiary}
-                secureTextEntry
-                style={[styles.modalInput, { color: colors.ink }]}
-              />
-            </GroupedCard>
-
-            {errMsg ? <Text style={[styles.errMsg, { color: colors.danger }]}>{errMsg}</Text> : null}
-
-            <SpringButton
-              label="Save Account"
-              onPress={handleUpgrade}
-              loading={saving}
-              disabled={!email.trim() || password.length < 6}
-              style={styles.modalBtn}
-            />
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
     </SafeAreaView>
   );
 }

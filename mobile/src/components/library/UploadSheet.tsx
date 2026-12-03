@@ -248,7 +248,7 @@ export function UploadSheet({
     }
     const result = await ImagePicker.launchCameraAsync({
       mediaTypes: ['images'],
-      quality: 0.82,
+      quality: 0.65,
     });
     if (result.canceled || !result.assets?.[0]) return;
     const asset = result.assets[0];
@@ -274,7 +274,7 @@ export function UploadSheet({
       mediaTypes: ['images'],
       allowsMultipleSelection: true,
       selectionLimit: 15,
-      quality: 0.82,
+      quality: 0.65,
     });
     if (result.canceled || !result.assets?.length) return;
     const added = result.assets.map((asset, idx) => ({

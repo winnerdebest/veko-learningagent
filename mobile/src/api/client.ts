@@ -2,6 +2,63 @@ export const API_BASE_URL = (
   process.env.EXPO_PUBLIC_API_URL || 'https://veko-backend.onrender.com'
 ).replace(/\/$/, '');
 
+type ConnectionListener = (online: boolean) => void;
+const connectionListeners = new Set<ConnectionListener>();
+let lastKnownOnline = true;
+let probeInFlight: Promise<boolean> | null = null;
+
+export function reportConnectionStatus(online: boolean): void {
+  if (lastKnownOnline === online) return;
+  lastKnownOnline = online;
+  connectionListeners.forEach((fn) => fn(online));
+}
+
+export function subscribeConnectionStatus(listener: ConnectionListener): () => void {
+  connectionListeners.add(listener);
+  listener(lastKnownOnline);
+  return () => {
+    connectionListeners.delete(listener);
+  };
+}
+
+/**
+ * Verify true connectivity against /health before flipping the offline banner.
+ * Prevents a single slow DNS lookup or large-file upload timeout from falsely
+ * telling the user they have no network.
+ */
+async function probeHealthOnce(timeoutMs = 15_000): Promise<boolean> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${API_BASE_URL}/health`, { signal: controller.signal });
+      return res.ok;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function verifyReachability(): Promise<boolean> {
+  if (probeInFlight) return probeInFlight;
+  probeInFlight = (async () => {
+    const first = await probeHealthOnce(15_000);
+    if (first) {
+      reportConnectionStatus(true);
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+    const second = await probeHealthOnce(15_000);
+    reportConnectionStatus(second);
+    return second;
+  })().finally(() => {
+    probeInFlight = null;
+  });
+  return probeInFlight;
+}
+
 export type TutorVibe = 'chill' | 'savage' | 'brainrot';
 
 export interface UserProfile {
@@ -131,11 +188,37 @@ async function request<T>(
     headers.Authorization = `Bearer ${options.token}`;
   }
 
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  const attempt = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+      return await fetch(`${API_BASE_URL}${path}`, {
+        method: options.method || 'GET',
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let res: Response;
+  try {
+    res = await attempt();
+  } catch {
+    // One automatic retry on transient Wi-Fi / DNS blip
+    await new Promise((r) => setTimeout(r, 900));
+    try {
+      res = await attempt();
+    } catch (err) {
+      // Quietly verify /health before showing the offline pill
+      verifyReachability().catch(() => {});
+      throw err;
+    }
+  }
+
+  reportConnectionStatus(true);
 
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
@@ -153,34 +236,75 @@ async function request<T>(
   return (await res.json()) as T;
 }
 
-async function uploadFormData(
+function parseNdjsonDeckResponse(text: string): StudyDeck {
+  const lines = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Check NDJSON lines from last to first
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const msg = JSON.parse(lines[i]);
+      if (msg?.type === 'done' && msg.deck) {
+        return msg.deck as StudyDeck;
+      }
+      if (msg?.type === 'error') {
+        throw new Error(typeof msg.detail === 'string' ? msg.detail : 'Failed to build study deck.');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'JSON Parse error' && !err.message.includes('Unexpected')) {
+        throw err;
+      }
+    }
+  }
+
+  // Fallback for non-streaming JSON responses
+  return JSON.parse(text) as StudyDeck;
+}
+
+async function uploadFormDataOnce(
   token: string,
   path: string,
-  form: FormData,
+  buildForm: () => FormData,
   onProgress?: (pct: number) => void
 ): Promise<StudyDeck> {
   return new Promise<StudyDeck>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${API_BASE_URL}${path}`);
-    xhr.setRequestHeader('Accept', 'application/json');
+    xhr.setRequestHeader('Accept', 'application/x-ndjson, application/json');
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
 
-    if (xhr.upload && onProgress) {
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && ev.total > 0) {
-          onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+    let lastScannedLen = 0;
+    xhr.onprogress = () => {
+      if (!onProgress) return;
+      const text = xhr.responseText || '';
+      if (text.length <= lastScannedLen) return;
+      const chunk = text.slice(lastScannedLen);
+      lastScannedLen = text.length;
+      for (const line of chunk.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const msg = JSON.parse(trimmed);
+          if (typeof msg?.pct === 'number') {
+            onProgress(msg.pct);
+          }
+        } catch {
+          // partial line; wait for next progress chunk
         }
-      };
-    }
+      }
+    };
 
     xhr.onload = () => {
+      reportConnectionStatus(true);
       const status = xhr.status;
       const text = xhr.responseText || '';
       if (status >= 200 && status < 300) {
         try {
-          resolve(JSON.parse(text) as StudyDeck);
-        } catch {
-          reject(new Error('Invalid JSON response from server.'));
+          resolve(parseNdjsonDeckResponse(text));
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Invalid response from server.'));
         }
         return;
       }
@@ -197,16 +321,49 @@ async function uploadFormData(
     };
 
     xhr.onerror = () => {
-      reject(new Error('Network error while uploading file. Check your connection and try again.'));
+      verifyReachability().catch(() => {});
+      const nativeReason = (xhr.responseText || '').trim();
+      console.warn('[Veko Upload XHR Error]', path, nativeReason);
+      reject(
+        new Error(
+          nativeReason && nativeReason.toLowerCase() !== 'timeout'
+            ? `Upload network error: ${nativeReason}`
+            : 'Connection dropped while building your deck. Please try again.'
+        )
+      );
     };
 
     xhr.ontimeout = () => {
       reject(new Error('Upload timed out. Please try a smaller file or check your connection.'));
     };
 
-    xhr.timeout = 120_000;
-    xhr.send(form);
+    xhr.timeout = 180_000;
+    xhr.send(buildForm());
   });
+}
+
+async function uploadFormData(
+  token: string,
+  path: string,
+  buildForm: () => FormData,
+  onProgress?: (pct: number) => void
+): Promise<StudyDeck> {
+  onProgress?.(20);
+  try {
+    const res = await uploadFormDataOnce(token, path, buildForm, onProgress);
+    onProgress?.(100);
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    // Retry once on fresh socket if Android/MIUI aborted idle socket during picker/camera
+    if (msg.includes('network error') || msg.includes('connection dropped')) {
+      await new Promise((r) => setTimeout(r, 700));
+      const res = await uploadFormDataOnce(token, path, buildForm, onProgress);
+      onProgress?.(100);
+      return res;
+    }
+    throw err;
+  }
 }
 
 async function uploadFile(
@@ -214,13 +371,20 @@ async function uploadFile(
   file: { uri: string; name: string; mimeType: string },
   onProgress?: (pct: number) => void
 ): Promise<StudyDeck> {
-  const form = new FormData();
-  form.append('file', {
-    uri: file.uri,
-    name: file.name,
-    type: file.mimeType || 'application/octet-stream',
-  } as unknown as Blob);
-  return uploadFormData(token, '/api/upload-material', form, onProgress);
+  return uploadFormData(
+    token,
+    '/api/upload-material?stream=1',
+    () => {
+      const form = new FormData();
+      form.append('file', {
+        uri: file.uri,
+        name: file.name,
+        type: file.mimeType || 'application/octet-stream',
+      } as unknown as Blob);
+      return form;
+    },
+    onProgress
+  );
 }
 
 async function uploadImages(
@@ -231,19 +395,30 @@ async function uploadImages(
   if (files.length === 1) {
     return uploadFile(token, files[0], onProgress);
   }
-  const form = new FormData();
-  for (const f of files) {
-    form.append('files', {
-      uri: f.uri,
-      name: f.name,
-      type: f.mimeType || 'image/jpeg',
-    } as unknown as Blob);
-  }
-  return uploadFormData(token, '/api/upload-images', form, onProgress);
+  return uploadFormData(
+    token,
+    '/api/upload-images?stream=1',
+    () => {
+      const form = new FormData();
+      for (const f of files) {
+        form.append('files', {
+          uri: f.uri,
+          name: f.name,
+          type: f.mimeType || 'image/jpeg',
+        } as unknown as Blob);
+      }
+      return form;
+    },
+    onProgress
+  );
 }
 
 export const api = {
-  createGuest: () => request<AuthResponse>('/api/auth/guest', { method: 'POST' }),
+  pingHealth: async (): Promise<boolean> => {
+    const ok = await probeHealthOnce(15_000);
+    reportConnectionStatus(ok);
+    return ok;
+  },
   login: (email: string, password: string) =>
     request<AuthResponse>('/api/auth/login', {
       method: 'POST',
