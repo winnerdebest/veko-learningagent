@@ -54,7 +54,7 @@ import { LiveVisual, VisualCard } from '@/components/session/VisualCard';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { ProgressRing } from '@/components/ui/ProgressRing';
 import { SpringButton } from '@/components/ui/SpringButton';
-import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
+import { VekoCompanion, VekoMood, VekoReaction } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII } from '@/theme/tokens';
@@ -111,6 +111,20 @@ function boostPcm16(bytes: Uint8Array, gain: number): Uint8Array {
     out[i + 1] = (boosted >> 8) & 0xff;
   }
   return out;
+}
+
+function computePcm16Rms(bytes: Uint8Array): number {
+  let sum = 0;
+  let count = 0;
+  // Sample every 8th 16-bit PCM sample for fast, zero-jank real-time lip-sync
+  for (let i = 0; i + 1 < bytes.length; i += 16) {
+    let sample = bytes[i] | (bytes[i + 1] << 8);
+    if (sample >= 0x8000) sample -= 0x10000;
+    const norm = sample / 32768;
+    sum += norm * norm;
+    count++;
+  }
+  return count > 0 ? Math.sqrt(sum / count) : 0;
 }
 
 function findActivePointIndex(points: string[], caption: string): number {
@@ -177,6 +191,7 @@ export default function VoiceSessionScreen() {
   });
   const [visual, setVisual] = useState<LiveVisual | null>(null);
   const [sectionsOpen, setSectionsOpen] = useState(false);
+  const [vekoReaction, setVekoReaction] = useState<VekoReaction | null>(null);
   const lastSpeechMsRef = useRef<number>(0);
 
   // Post-session AI Coach Report state
@@ -192,6 +207,7 @@ export default function VoiceSessionScreen() {
   const sectionStartedAtRef = useRef<number>(Date.now());
   const pendingVekoTurnRef = useRef<string>('');
   const micLevel = useSharedValue(0);
+  const vekoVoiceLevel = useSharedValue(0);
 
   const micRingStyle = useAnimatedStyle(() => ({
     transform: [{ scale: 1 + micLevel.value * 0.4 }],
@@ -351,11 +367,17 @@ export default function VoiceSessionScreen() {
       ws.onmessage = (event) => {
         if (!mounted) return;
         if (event.data instanceof ArrayBuffer) {
-          const b64 = uint8ToBase64(new Uint8Array(event.data));
+          const bytes = new Uint8Array(event.data);
+          const b64 = uint8ToBase64(bytes);
           VekoAudio.playPcmBase64(b64);
+          const rms = computePcm16Rms(bytes);
+          vekoVoiceLevel.value = withTiming(Math.min(1, rms * 5.2), { duration: 75 });
           setVekoSpeaking(true);
           if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
-          speakTimerRef.current = setTimeout(() => setVekoSpeaking(false), 650);
+          speakTimerRef.current = setTimeout(() => {
+            setVekoSpeaking(false);
+            vekoVoiceLevel.value = withTiming(0, { duration: 140 });
+          }, 520);
           return;
         }
 
@@ -417,6 +439,7 @@ export default function VoiceSessionScreen() {
             }
           } else if (msg.type === 'interrupted') {
             VekoAudio.flushPlayback();
+            vekoVoiceLevel.value = withTiming(0, { duration: 80 });
             setVekoSpeaking(false);
           } else if (msg.type === 'deck_progress' && msg.progress) {
             setProgress(msg.progress);
@@ -428,7 +451,11 @@ export default function VoiceSessionScreen() {
             }
           } else if (msg.type === 'score_update' && msg.score) {
             setScore(msg.score);
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+            const wasCorrect = Boolean(msg.latest?.correct);
+            setVekoReaction({ kind: wasCorrect ? 'correct' : 'wrong', nonce: Date.now() });
+            Haptics.impactAsync(
+              wasCorrect ? Haptics.ImpactFeedbackStyle.Light : Haptics.ImpactFeedbackStyle.Heavy
+            ).catch(() => {});
           } else if (msg.type === 'visual') {
             setVisual({
               kind: msg.kind || 'card',
@@ -711,8 +738,10 @@ export default function VoiceSessionScreen() {
             />
             <VekoCompanion
               mood={vibe as VekoMood}
-              size={visual ? 90 : 134}
+              size={visual ? 90 : 138}
               speaking={vekoSpeaking}
+              voiceLevel={vekoVoiceLevel}
+              reaction={vekoReaction}
             />
           </View>
 
