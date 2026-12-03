@@ -15,6 +15,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { BlurView } from 'expo-blur';
 import Animated, {
   FadeIn,
+  useAnimatedStyle,
   useSharedValue,
   withTiming,
 } from 'react-native-reanimated';
@@ -50,7 +51,6 @@ import {
 import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
 import { SectionRecapContent } from '@/components/session/SectionRecapSheet';
 import { LiveVisual, VisualCard } from '@/components/session/VisualCard';
-import { VoiceOrb } from '@/components/session/VoiceOrb';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { ProgressRing } from '@/components/ui/ProgressRing';
 import { SpringButton } from '@/components/ui/SpringButton';
@@ -96,35 +96,6 @@ function base64ToUint8(b64: string): Uint8Array {
     if (p < outLen) out[p++] = triplet & 255;
   }
   return out;
-}
-
-function boostPcm16(bytes: Uint8Array, gain: number): Uint8Array {
-  if (gain <= 1.01) return bytes;
-  const out = new Uint8Array(bytes.length);
-  for (let i = 0; i + 1 < bytes.length; i += 2) {
-    let sample = bytes[i] | (bytes[i + 1] << 8);
-    if (sample >= 0x8000) sample -= 0x10000;
-    let boosted = Math.round(sample * gain);
-    if (boosted > 32767) boosted = 32767;
-    else if (boosted < -32768) boosted = -32768;
-    out[i] = boosted & 0xff;
-    out[i + 1] = (boosted >> 8) & 0xff;
-  }
-  return out;
-}
-
-function computePcm16Rms(bytes: Uint8Array): number {
-  let sum = 0;
-  let count = 0;
-  // Sample every 8th 16-bit PCM sample for fast, zero-jank real-time lip-sync
-  for (let i = 0; i + 1 < bytes.length; i += 16) {
-    let sample = bytes[i] | (bytes[i + 1] << 8);
-    if (sample >= 0x8000) sample -= 0x10000;
-    const norm = sample / 32768;
-    sum += norm * norm;
-    count++;
-  }
-  return count > 0 ? Math.sqrt(sum / count) : 0;
 }
 
 function findActivePointIndex(points: string[], caption: string): number {
@@ -205,7 +176,11 @@ export default function VoiceSessionScreen() {
   const sectionStartedAtRef = useRef<number>(Date.now());
   const pendingVekoTurnRef = useRef<string>('');
   const micLevel = useSharedValue(0);
-  const vekoVoiceLevel = useSharedValue(0);
+
+  const micRingStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 + micLevel.value * 0.4 }],
+    opacity: 0.14 + micLevel.value * 0.34,
+  }));
 
   // Load full deck for Interactive Live Study Board
   useEffect(() => {
@@ -350,17 +325,11 @@ export default function VoiceSessionScreen() {
       ws.onmessage = (event) => {
         if (!mounted) return;
         if (event.data instanceof ArrayBuffer) {
-          const bytes = new Uint8Array(event.data);
-          const b64 = uint8ToBase64(bytes);
+          const b64 = uint8ToBase64(new Uint8Array(event.data));
           VekoAudio.playPcmBase64(b64);
-          const rms = computePcm16Rms(bytes);
-          vekoVoiceLevel.value = withTiming(Math.min(1, rms * 5.2), { duration: 75 });
           setVekoSpeaking(true);
           if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
-          speakTimerRef.current = setTimeout(() => {
-            setVekoSpeaking(false);
-            vekoVoiceLevel.value = withTiming(0, { duration: 140 });
-          }, 520);
+          speakTimerRef.current = setTimeout(() => setVekoSpeaking(false), 600);
           return;
         }
 
@@ -422,7 +391,6 @@ export default function VoiceSessionScreen() {
             }
           } else if (msg.type === 'interrupted') {
             VekoAudio.flushPlayback();
-            vekoVoiceLevel.value = withTiming(0, { duration: 80 });
             setVekoSpeaking(false);
           } else if (msg.type === 'deck_progress' && msg.progress) {
             setProgress(msg.progress);
@@ -710,14 +678,20 @@ export default function VoiceSessionScreen() {
         </View>
       ) : (
         <View style={styles.voiceCenterStage}>
-          <VoiceOrb
-            vibe={vibe}
-            size={visual ? 88 : 138}
-            speaking={vekoSpeaking}
-            muted={muted}
-            micLevel={micLevel}
-            voiceLevel={vekoVoiceLevel}
-          />
+          <View style={styles.bigOrbAnchor}>
+            <Animated.View
+              style={[
+                styles.bigMicRing,
+                { backgroundColor: colors.accent },
+                micRingStyle,
+              ]}
+            />
+            <VekoCompanion
+              mood={vibe as VekoMood}
+              size={visual ? 90 : 134}
+              speaking={vekoSpeaking}
+            />
+          </View>
 
           <View style={[styles.statePill, { backgroundColor: colors.surface, borderColor: colors.border }]}>
             <MiniWaveform active={status === 'live' && !muted} color={colors.accent} />
