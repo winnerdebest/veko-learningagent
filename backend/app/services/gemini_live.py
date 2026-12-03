@@ -333,17 +333,8 @@ async def run_voice_quiz_session(
                         event_type = event.get("type", "")
 
                         if event_type == "start":
-                            if not greeting_sent:
-                                greeting_sent = True
-                                await send_text_turn(
-                                    opening_prompt(
-                                        mode,
-                                        student_profile,
-                                        deck_progress,
-                                        vibe=vibe,
-                                        past_sessions=past_sessions,
-                                    )
-                                )
+                            # Opening greeting is already sent immediately on connect
+                            continue
                         elif event_type == "jump_section":
                             idx = int(event.get("section_index", 1))
                             updated = deck_store.update_progress(deck, current_section_index=idx)
