@@ -244,17 +244,18 @@ async def run_voice_quiz_session(
         context_window_compression=types.ContextWindowCompressionConfig(
             sliding_window=types.SlidingWindow(),
         ),
-        # High VAD sensitivity so loudspeaker AEC ducking never swallows normal room speech
+        # High VAD sensitivity + tight silence threshold for snappy real-time back-and-forth
         realtime_input_config=types.RealtimeInputConfig(
             automatic_activity_detection=types.AutomaticActivityDetection(
                 start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                 end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                silence_duration_ms=700,
+                silence_duration_ms=350,
             )
         ),
     )
     if is_native_audio:
         live_config_kwargs["enable_affective_dialog"] = True
+        live_config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
     live_config = types.LiveConnectConfig(**live_config_kwargs)
 
     async def send_text_turn(text: str) -> None:
@@ -271,20 +272,33 @@ async def run_voice_quiz_session(
             config=live_config,
         ) as live_session:
             session = live_session
-            await _safe_send_json(
-                websocket,
-                {
-                    "type": "ready",
-                    "deck_id": deck.deck_id,
-                    "title": deck.title,
-                    "vibe": vibe.value,
-                    "mode": mode.value,
-                    "voice": voice,
-                    "model": model_name,
-                    "profile": student_profile.model_dump(),
-                    "progress": deck_progress.model_dump(mode="json"),
-                    "score": score_state.model_dump(),
-                },
+            greeting_sent = True
+            # Fire the opening greeting immediately on connect (no extra client->server round-trip!)
+            await asyncio.gather(
+                _safe_send_json(
+                    websocket,
+                    {
+                        "type": "ready",
+                        "deck_id": deck.deck_id,
+                        "title": deck.title,
+                        "vibe": vibe.value,
+                        "mode": mode.value,
+                        "voice": voice,
+                        "model": model_name,
+                        "profile": student_profile.model_dump(),
+                        "progress": deck_progress.model_dump(mode="json"),
+                        "score": score_state.model_dump(),
+                    },
+                ),
+                send_text_turn(
+                    opening_prompt(
+                        mode,
+                        student_profile,
+                        deck_progress,
+                        vibe=vibe,
+                        past_sessions=past_sessions,
+                    )
+                ),
             )
 
             async def client_to_gemini() -> None:
@@ -319,15 +333,17 @@ async def run_voice_quiz_session(
                         event_type = event.get("type", "")
 
                         if event_type == "start":
-                            await send_text_turn(
-                                opening_prompt(
-                                    mode,
-                                    student_profile,
-                                    deck_progress,
-                                    vibe=vibe,
-                                    past_sessions=past_sessions,
+                            if not greeting_sent:
+                                greeting_sent = True
+                                await send_text_turn(
+                                    opening_prompt(
+                                        mode,
+                                        student_profile,
+                                        deck_progress,
+                                        vibe=vibe,
+                                        past_sessions=past_sessions,
+                                    )
                                 )
-                            )
                         elif event_type == "jump_section":
                             idx = int(event.get("section_index", 1))
                             updated = deck_store.update_progress(deck, current_section_index=idx)

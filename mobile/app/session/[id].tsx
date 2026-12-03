@@ -16,6 +16,7 @@ import { BlurView } from 'expo-blur';
 import Animated, {
   FadeIn,
   FadeInDown,
+  FadeOutUp,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
@@ -165,7 +166,7 @@ export default function VoiceSessionScreen() {
   const [notesOpen, setNotesOpen] = useState(false);
   const [vekoSpeaking, setVekoSpeaking] = useState(false);
   const [vekoCaption, setVekoCaption] = useState('');
-  const [vekoHistory, setVekoHistory] = useState<string[]>([]);
+  const [activePhrase, setActivePhrase] = useState<{ key: number; text: string } | null>(null);
   const [progress, setProgress] = useState<DeckProgress | null>(null);
   const [activeSectionIdx, setActiveSectionIdx] = useState(1);
   const [score, setScore] = useState<ScoreState>({
@@ -177,7 +178,13 @@ export default function VoiceSessionScreen() {
   });
   const [visual, setVisual] = useState<LiveVisual | null>(null);
   const [sectionsOpen, setSectionsOpen] = useState(false);
-  const captionScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+
+  // Kinetic 5-6 word Apple Music-style caption pacer refs
+  const captionRawBufferRef = useRef<string>('');
+  const captionQueueRef = useRef<string[]>([]);
+  const captionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const captionBusyRef = useRef<boolean>(false);
+  const phraseKeyRef = useRef<number>(0);
 
   // Post-session AI Coach Report state
   const [showSummary, setShowSummary] = useState(false);
@@ -233,8 +240,84 @@ export default function VoiceSessionScreen() {
     }
   }, []);
 
+  const clearCaptionQueue = useCallback(() => {
+    if (captionTimerRef.current) {
+      clearTimeout(captionTimerRef.current);
+      captionTimerRef.current = null;
+    }
+    captionRawBufferRef.current = '';
+    captionQueueRef.current = [];
+    captionBusyRef.current = false;
+    setActivePhrase(null);
+  }, []);
+
+  const drainCaptionQueue = useCallback(() => {
+    if (captionBusyRef.current) return;
+    const next = captionQueueRef.current.shift();
+    if (!next) return;
+    captionBusyRef.current = true;
+    phraseKeyRef.current += 1;
+    setActivePhrase({ key: phraseKeyRef.current, text: next });
+
+    const words = next.trim().split(/\s+/).filter(Boolean).length;
+    // Pace to natural human voice speed (~2.9 words/sec)
+    const durationMs = Math.max(950, Math.min(2400, Math.round(words * 345)));
+    captionTimerRef.current = setTimeout(() => {
+      captionBusyRef.current = false;
+      captionTimerRef.current = null;
+      if (captionQueueRef.current.length > 0) {
+        drainCaptionQueue();
+      }
+    }, durationMs);
+  }, []);
+
+  const enqueueCaptionText = useCallback(
+    (fragment: string, flush = false) => {
+      if (fragment) {
+        captionRawBufferRef.current = `${captionRawBufferRef.current}${fragment}`;
+      }
+      // Split buffered text into crisp 5-6 word phrases (preferring natural punctuation)
+      while (true) {
+        const buf = captionRawBufferRef.current.trimStart();
+        if (!buf) {
+          captionRawBufferRef.current = '';
+          break;
+        }
+        const words = buf.split(/\s+/);
+        // Check for sentence punctuation within first 7 words
+        let cutWords = -1;
+        for (let i = 0; i < Math.min(words.length, 7); i++) {
+          if (/[.!?—;]$/.test(words[i]) && i >= 1) {
+            cutWords = i + 1;
+            break;
+          }
+        }
+        if (cutWords > 0) {
+          const phrase = words.slice(0, cutWords).join(' ');
+          captionQueueRef.current.push(phrase);
+          captionRawBufferRef.current = words.slice(cutWords).join(' ');
+          continue;
+        }
+        if (words.length >= 6) {
+          const phrase = words.slice(0, 5).join(' ');
+          captionQueueRef.current.push(phrase);
+          captionRawBufferRef.current = words.slice(5).join(' ');
+          continue;
+        }
+        if (flush && words.length > 0) {
+          captionQueueRef.current.push(words.join(' '));
+          captionRawBufferRef.current = '';
+        }
+        break;
+      }
+      drainCaptionQueue();
+    },
+    [drainCaptionQueue]
+  );
+
   const cleanup = useCallback(async () => {
     if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
+    clearCaptionQueue();
     try {
       wsRef.current?.close();
     } catch {
@@ -242,7 +325,7 @@ export default function VoiceSessionScreen() {
     }
     wsRef.current = null;
     await VekoAudio.stop().catch(() => {});
-  }, []);
+  }, [clearCaptionQueue]);
 
   const saveSectionReportInBackground = useCallback(
     (secIdx: number) => {
@@ -296,16 +379,7 @@ export default function VoiceSessionScreen() {
         }
       }
 
-      try {
-        VekoAudio.setSpeakerphone(true);
-        await VekoAudio.start(16000, 24000);
-      } catch (err) {
-        if (!mounted) return;
-        setStatus('error');
-        setStatusNote(err instanceof Error ? err.message : 'Could not start microphone.');
-        return;
-      }
-
+      // Open WebSocket immediately in parallel with audio init so Veko greets right away!
       const wsBase = API_BASE_URL.replace(/^http/i, 'ws');
       const params = new URLSearchParams({
         deck_id: String(id || ''),
@@ -317,6 +391,21 @@ export default function VoiceSessionScreen() {
       const ws = new WebSocket(`${wsBase}/ws/study-session?${params.toString()}`);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
+
+      try {
+        VekoAudio.setSpeakerphone(true);
+        await VekoAudio.start(16000, 24000);
+      } catch (err) {
+        if (!mounted) return;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        setStatus('error');
+        setStatusNote(err instanceof Error ? err.message : 'Could not start microphone.');
+        return;
+      }
 
       sub = VekoAudio.addAudioChunkListener((ev) => {
         micLevel.value = withTiming(Math.min(1, ev.rms * 7.5), { duration: 90 });
@@ -363,23 +452,19 @@ export default function VoiceSessionScreen() {
             const nextText = `${pendingVekoTurnRef.current}${msg.text}`;
             pendingVekoTurnRef.current = nextText;
             setVekoCaption(nextText.trim());
+            enqueueCaptionText(msg.text, false);
           } else if (msg.type === 'user_transcript' && msg.text) {
             if (pendingVekoTurnRef.current.trim()) {
               const prevVeko = pendingVekoTurnRef.current.trim();
               appendTurn(activeSectionRef.current, 'veko', prevVeko);
-              setVekoHistory((prev) =>
-                prev[prev.length - 1] === prevVeko ? prev : [...prev.slice(-6), prevVeko]
-              );
               pendingVekoTurnRef.current = '';
             }
             appendTurn(activeSectionRef.current, 'user', msg.text);
           } else if (msg.type === 'turn_complete') {
+            enqueueCaptionText('', true);
             if (pendingVekoTurnRef.current.trim()) {
               const full = pendingVekoTurnRef.current.trim();
               appendTurn(activeSectionRef.current, 'veko', full);
-              setVekoHistory((prev) =>
-                prev[prev.length - 1] === full ? prev : [...prev.slice(-6), full]
-              );
               setVekoCaption(full);
               pendingVekoTurnRef.current = '';
             }
@@ -389,10 +474,7 @@ export default function VoiceSessionScreen() {
                 const full = msg.text.trim();
                 pendingVekoTurnRef.current = '';
                 setVekoCaption(full);
-                setVekoHistory((prev) => {
-                  if (prev[prev.length - 1] === full) return prev;
-                  return [...prev.slice(-6), full];
-                });
+                enqueueCaptionText(full, true);
                 appendTurn(activeSectionRef.current, 'veko', full);
               } else {
                 const nextText =
@@ -401,20 +483,19 @@ export default function VoiceSessionScreen() {
                     : `${pendingVekoTurnRef.current}${msg.text}`;
                 pendingVekoTurnRef.current = nextText;
                 setVekoCaption(nextText);
+                enqueueCaptionText(msg.text, false);
               }
             } else if (msg.role === 'user' && msg.text) {
               if (pendingVekoTurnRef.current.trim()) {
                 const prevVeko = pendingVekoTurnRef.current.trim();
                 appendTurn(activeSectionRef.current, 'veko', prevVeko);
-                setVekoHistory((prev) =>
-                  prev[prev.length - 1] === prevVeko ? prev : [...prev.slice(-6), prevVeko]
-                );
                 pendingVekoTurnRef.current = '';
               }
               appendTurn(activeSectionRef.current, 'user', msg.text);
             }
           } else if (msg.type === 'interrupted') {
             VekoAudio.flushPlayback();
+            clearCaptionQueue();
             setVekoSpeaking(false);
           } else if (msg.type === 'deck_progress' && msg.progress) {
             setProgress(msg.progress);
@@ -465,7 +546,7 @@ export default function VoiceSessionScreen() {
       sub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, id, micLevel, token, vibe]);
+  }, [appendTurn, cleanup, clearCaptionQueue, enqueueCaptionText, id, micLevel, token, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -705,43 +786,25 @@ export default function VoiceSessionScreen() {
             </View>
           </View>
 
-          {/* Big Interactive Live AI Captions (Apple Podcasts / Spotify Lyrics style) */}
-          <ScrollView
-            ref={captionScrollRef}
-            style={styles.captionScroll}
-            contentContainerStyle={styles.captionScrollContent}
-            showsVerticalScrollIndicator={false}
-            onContentSizeChange={() => {
-              captionScrollRef.current?.scrollToEnd({ animated: true });
-            }}
-          >
-            {vekoHistory
-              .filter((line) => line !== vekoCaption)
-              .slice(-3)
-              .map((line, idx) => (
-                <Text
-                  key={`hist-${idx}`}
-                  style={[styles.pastCaption, { color: colors.inkTertiary }]}
-                >
-                  {line}
-                </Text>
-              ))}
-
-            {vekoCaption ? (
+          {/* Apple Music-Style Kinetic 5-6 Word Live Captions */}
+          <View style={styles.kineticStage}>
+            {activePhrase ? (
               <Animated.Text
-                entering={FadeIn.duration(180)}
-                style={[styles.activeCaption, { color: colors.ink }]}
+                key={`phrase-${activePhrase.key}`}
+                entering={FadeInDown.duration(200)}
+                exiting={FadeOutUp.duration(160)}
+                style={[styles.kineticCaption, { color: colors.ink }]}
               >
-                {vekoCaption}
+                {activePhrase.text}
               </Animated.Text>
             ) : (
               <Text style={[styles.captionPlaceholder, { color: colors.inkTertiary }]}>
                 {status === 'live'
-                  ? 'Veko’s words will appear here live as it speaks — interrupt anytime.'
-                  : 'Getting Veko ready...'}
+                  ? 'Listening — talk anytime.'
+                  : 'Waking Veko up...'}
               </Text>
             )}
-          </ScrollView>
+          </View>
         </View>
       )}
 
@@ -1096,26 +1159,17 @@ const styles = StyleSheet.create({
     gap: 8,
     marginTop: 6,
   },
-  captionScroll: {
+  kineticStage: {
     flex: 1,
-  },
-  captionScrollContent: {
-    flexGrow: 1,
+    alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 14,
-    gap: 14,
+    paddingHorizontal: 14,
   },
-  pastCaption: {
-    fontSize: 16,
-    lineHeight: 23,
-    textAlign: 'center',
-    opacity: 0.55,
-  },
-  activeCaption: {
-    fontSize: 22,
+  kineticCaption: {
+    fontSize: 28,
     fontWeight: '700',
-    lineHeight: 31,
-    letterSpacing: -0.45,
+    lineHeight: 37,
+    letterSpacing: -0.65,
     textAlign: 'center',
   },
   captionPlaceholder: {
