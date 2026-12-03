@@ -13,11 +13,14 @@ import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { BlurView } from 'expo-blur';
 import * as Haptics from 'expo-haptics';
 import {
+  AlertTriangle,
   BookOpen,
+  Brain,
   Check,
+  CheckCircle2,
   ChevronLeft,
+  ChevronRight,
   Coffee,
-  FileText,
   Flame,
   Mic,
   RotateCcw,
@@ -103,6 +106,10 @@ export default function DeckDetailScreen() {
     (progress?.sections || []).map((s) => [s.index, s.status])
   );
   const reportBySection = new Map(reports.map((r) => [r.section_index, r]));
+  const latestReport = reports.length > 0 ? reports[reports.length - 1] : null;
+  const topStrength = reports.flatMap((r) => r.what_went_right)[0] || null;
+  const topWeakSpot = reports.flatMap((r) => r.what_went_wrong)[0] || null;
+  const topPattern = reports.flatMap((r) => r.patterns_noticed)[0] || null;
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
@@ -221,6 +228,87 @@ export default function DeckDetailScreen() {
               </View>
             </GroupedCard>
 
+            {/* Glanceable Top-Level Veko Coach Review Card */}
+            {latestReport ? (
+              <>
+                <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>
+                  VEKO COACH REVIEW
+                </Text>
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setSelectedReport(latestReport);
+                  }}
+                >
+                  <GroupedCard style={styles.coachOverviewCard}>
+                    <View style={styles.coachTopHeader}>
+                      <View style={styles.flex}>
+                        <Text style={[styles.coachCardEyebrow, { color: colors.accent }]}>
+                          LAST REVIEWED · SECTION {latestReport.section_index}
+                        </Text>
+                        <Text style={[styles.coachCardTitle, { color: colors.ink }]} numberOfLines={1}>
+                          {latestReport.section_title}
+                        </Text>
+                      </View>
+                      <ChevronRight size={18} color={colors.inkTertiary} strokeWidth={2.2} />
+                    </View>
+
+                    <View style={styles.glanceGrid}>
+                      <View
+                        style={[
+                          styles.glanceCol,
+                          { backgroundColor: colors.accentSoft },
+                        ]}
+                      >
+                        <View style={styles.glanceColHead}>
+                          <CheckCircle2 size={13} color={colors.accent} strokeWidth={2.3} />
+                          <Text style={[styles.glanceColLabel, { color: colors.accent }]}>
+                            STRONG ON
+                          </Text>
+                        </View>
+                        <Text
+                          style={[styles.glanceColText, { color: colors.ink }]}
+                          numberOfLines={3}
+                        >
+                          {topStrength || 'Showing up and talking through the material.'}
+                        </Text>
+                      </View>
+
+                      <View
+                        style={[
+                          styles.glanceCol,
+                          { backgroundColor: colors.surfaceSubtle },
+                        ]}
+                      >
+                        <View style={styles.glanceColHead}>
+                          <AlertTriangle size={13} color={colors.warning} strokeWidth={2.3} />
+                          <Text style={[styles.glanceColLabel, { color: colors.warning }]}>
+                            NEEDS WORK
+                          </Text>
+                        </View>
+                        <Text
+                          style={[styles.glanceColText, { color: colors.ink }]}
+                          numberOfLines={3}
+                        >
+                          {topWeakSpot || 'No major gaps flagged yet.'}
+                        </Text>
+                      </View>
+                    </View>
+
+                    {topPattern ? (
+                      <View style={[styles.habitBanner, { backgroundColor: colors.surfaceSubtle }]}>
+                        <Brain size={14} color={colors.accent} strokeWidth={2.2} />
+                        <Text style={[styles.habitText, { color: colors.inkSecondary }]} numberOfLines={2}>
+                          <Text style={{ color: colors.ink, fontWeight: '600' }}>Veko noticed: </Text>
+                          {topPattern}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </GroupedCard>
+                </Pressable>
+              </>
+            ) : null}
+
             {/* Key Takeaways */}
             {deck.summary.length > 0 ? (
               <>
@@ -280,44 +368,44 @@ export default function DeckDetailScreen() {
                               </Text>
                             ) : null}
                           </View>
-                          {secReport ? (
-                            <Pressable
-                              onPress={() => {
-                                Haptics.selectionAsync().catch(() => {});
-                                setSelectedReport(secReport);
-                              }}
-                              style={[
-                                styles.recapPill,
-                                { backgroundColor: colors.accentSoft, borderColor: colors.accent },
-                              ]}
-                            >
-                              <FileText size={12} color={colors.accent} strokeWidth={2.2} />
-                              <Text style={[styles.recapPillText, { color: colors.accent }]}>
-                                Recap
-                              </Text>
-                            </Pressable>
-                          ) : null}
                         </View>
                         <Text style={[styles.secExplain, { color: colors.inkSecondary }]}>
                           {sec.explanation}
                         </Text>
-                        {secReport?.overview ? (
+                        {secReport ? (
                           <Pressable
                             onPress={() => {
                               Haptics.selectionAsync().catch(() => {});
                               setSelectedReport(secReport);
                             }}
                             style={[
-                              styles.recapPreview,
-                              { backgroundColor: colors.surfaceSubtle },
+                              styles.sectionCoachBar,
+                              {
+                                backgroundColor: colors.surfaceSubtle,
+                                borderColor: colors.border,
+                              },
                             ]}
                           >
-                            <Text
-                              style={[styles.recapPreviewText, { color: colors.ink }]}
-                              numberOfLines={2}
-                            >
-                              {secReport.overview}
-                            </Text>
+                            <View style={styles.sectionCoachLeft}>
+                              <Text style={[styles.sectionCoachTitle, { color: colors.ink }]}>
+                                Coach Review
+                              </Text>
+                              <View style={styles.sectionCoachStats}>
+                                <View style={[styles.miniDot, { backgroundColor: colors.accent }]} />
+                                <Text style={[styles.sectionCoachStatText, { color: colors.inkSecondary }]}>
+                                  {secReport.what_went_right.length} nailed
+                                </Text>
+                                {secReport.what_went_wrong.length > 0 ? (
+                                  <>
+                                    <View style={[styles.miniDot, { backgroundColor: colors.warning }]} />
+                                    <Text style={[styles.sectionCoachStatText, { color: colors.warning }]}>
+                                      {secReport.what_went_wrong.length} needs work
+                                    </Text>
+                                  </>
+                                ) : null}
+                              </View>
+                            </View>
+                            <ChevronRight size={16} color={colors.inkTertiary} strokeWidth={2.2} />
                           </Pressable>
                         ) : null}
                       </GroupedCard>
@@ -604,28 +692,95 @@ const styles = StyleSheet.create({
     paddingBottom: 16,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
-  recapPill: {
+  coachOverviewCard: {
+    gap: 12,
+  },
+  coachTopHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  coachCardEyebrow: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+  },
+  coachCardTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.25,
+    marginTop: 2,
+  },
+  glanceGrid: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  glanceCol: {
+    flex: 1,
+    borderRadius: RADII.md,
+    padding: 11,
+    gap: 6,
+  },
+  glanceColHead: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: RADII.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
-  recapPillText: {
-    fontSize: 12,
+  glanceColLabel: {
+    fontSize: 10.5,
     fontWeight: '700',
+    letterSpacing: 0.6,
   },
-  recapPreview: {
-    marginTop: 10,
-    paddingHorizontal: 12,
+  glanceColText: {
+    fontSize: 12.5,
+    lineHeight: 17.5,
+  },
+  habitBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    paddingHorizontal: 11,
     paddingVertical: 9,
     borderRadius: RADII.md,
   },
-  recapPreviewText: {
-    fontSize: 13,
+  habitText: {
+    flex: 1,
+    fontSize: 12.5,
     lineHeight: 18,
+  },
+  sectionCoachBar: {
+    marginTop: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: RADII.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  sectionCoachLeft: {
+    flex: 1,
+    gap: 3,
+  },
+  sectionCoachTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: -0.15,
+  },
+  sectionCoachStats: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  miniDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  sectionCoachStatText: {
+    fontSize: 12,
+    fontWeight: '600',
+    marginRight: 4,
   },
   sheetBackdrop: {
     flex: 1,

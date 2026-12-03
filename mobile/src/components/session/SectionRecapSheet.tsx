@@ -1,14 +1,10 @@
-import React, { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
-import * as Haptics from 'expo-haptics';
 import {
   AlertTriangle,
   Brain,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  FileText,
   Target,
 } from 'lucide-react-native';
 
@@ -23,16 +19,14 @@ interface SectionRecapContentProps {
 
 export function SectionRecapContent({ report }: SectionRecapContentProps) {
   const { colors } = useTheme();
-  const [showManuscript, setShowManuscript] = useState(false);
-
   const mins = Math.max(1, Math.round((report.duration_seconds || 0) / 60));
 
   return (
     <View style={styles.container}>
-      {/* Section Header Pill */}
+      {/* Section Header + Verdict */}
       <Animated.View entering={FadeIn.duration(220)} style={styles.headerBlock}>
         <Text style={[styles.eyebrow, { color: colors.accent }]}>
-          SECTION {report.section_index} OVERVIEW · {mins} MIN
+          SECTION {report.section_index} COACH REVIEW · {mins} MIN
         </Text>
         <Text style={[styles.sectionTitle, { color: colors.ink }]}>
           {report.section_title}
@@ -44,9 +38,72 @@ export function SectionRecapContent({ report }: SectionRecapContentProps) {
         ) : null}
       </Animated.View>
 
+      {/* At-a-Glance Scorecard Pill Row */}
+      <Animated.View entering={FadeInDown.delay(30).duration(220)} style={styles.scoreGrid}>
+        <View
+          style={[
+            styles.scoreTile,
+            { backgroundColor: colors.accentSoft, borderColor: colors.accent },
+          ]}
+        >
+          <CheckCircle2 size={16} color={colors.accent} strokeWidth={2.3} />
+          <Text style={[styles.scoreNum, { color: colors.accent }]}>
+            {report.what_went_right.length}
+          </Text>
+          <Text style={[styles.scoreLabel, { color: colors.ink }]}>Nailed</Text>
+        </View>
+
+        <View
+          style={[
+            styles.scoreTile,
+            {
+              backgroundColor: colors.surface,
+              borderColor: report.what_went_wrong.length > 0 ? colors.warning : colors.border,
+            },
+          ]}
+        >
+          <AlertTriangle
+            size={16}
+            color={report.what_went_wrong.length > 0 ? colors.warning : colors.inkTertiary}
+            strokeWidth={2.3}
+          />
+          <Text
+            style={[
+              styles.scoreNum,
+              {
+                color: report.what_went_wrong.length > 0 ? colors.warning : colors.inkSecondary,
+              },
+            ]}
+          >
+            {report.what_went_wrong.length}
+          </Text>
+          <Text style={[styles.scoreLabel, { color: colors.ink }]}>Needs Work</Text>
+        </View>
+      </Animated.View>
+
+      {/* Where You're Slipping (Put Right Up Front So You Know Immediately What To Fix) */}
+      {report.what_went_wrong.length > 0 ? (
+        <Animated.View entering={FadeInDown.delay(60).duration(240)}>
+          <GroupedCard style={styles.card}>
+            <View style={styles.cardHeader}>
+              <AlertTriangle size={16} color={colors.warning} strokeWidth={2.2} />
+              <Text style={[styles.cardTitle, { color: colors.ink }]}>Where You’re Slipping</Text>
+            </View>
+            <View style={styles.bulletList}>
+              {report.what_went_wrong.map((item, i) => (
+                <View key={i} style={styles.bulletRow}>
+                  <View style={[styles.dot, { backgroundColor: colors.warning }]} />
+                  <Text style={[styles.bulletText, { color: colors.ink }]}>{item}</Text>
+                </View>
+              ))}
+            </View>
+          </GroupedCard>
+        </Animated.View>
+      ) : null}
+
       {/* What You Nailed */}
       {report.what_went_right.length > 0 ? (
-        <Animated.View entering={FadeInDown.delay(40).duration(240)}>
+        <Animated.View entering={FadeInDown.delay(100).duration(240)}>
           <GroupedCard style={styles.card}>
             <View style={styles.cardHeader}>
               <CheckCircle2 size={16} color={colors.accent} strokeWidth={2.2} />
@@ -64,29 +121,9 @@ export function SectionRecapContent({ report }: SectionRecapContentProps) {
         </Animated.View>
       ) : null}
 
-      {/* Where You Slipped */}
-      {report.what_went_wrong.length > 0 ? (
-        <Animated.View entering={FadeInDown.delay(80).duration(240)}>
-          <GroupedCard style={styles.card}>
-            <View style={styles.cardHeader}>
-              <AlertTriangle size={16} color={colors.warning} strokeWidth={2.2} />
-              <Text style={[styles.cardTitle, { color: colors.ink }]}>What Needs Work</Text>
-            </View>
-            <View style={styles.bulletList}>
-              {report.what_went_wrong.map((item, i) => (
-                <View key={i} style={styles.bulletRow}>
-                  <View style={[styles.dot, { backgroundColor: colors.warning }]} />
-                  <Text style={[styles.bulletText, { color: colors.inkSecondary }]}>{item}</Text>
-                </View>
-              ))}
-            </View>
-          </GroupedCard>
-        </Animated.View>
-      ) : null}
-
-      {/* Patterns Veko Noticed */}
+      {/* Habits & Patterns Veko Noticed */}
       {report.patterns_noticed.length > 0 ? (
-        <Animated.View entering={FadeInDown.delay(120).duration(240)}>
+        <Animated.View entering={FadeInDown.delay(140).duration(240)}>
           <GroupedCard style={styles.card}>
             <View style={styles.cardHeader}>
               <Brain size={16} color={colors.accent} strokeWidth={2.2} />
@@ -106,9 +143,9 @@ export function SectionRecapContent({ report }: SectionRecapContentProps) {
         </Animated.View>
       ) : null}
 
-      {/* Focus Next */}
+      {/* Focus On Next */}
       {report.focus_next.length > 0 ? (
-        <Animated.View entering={FadeInDown.delay(160).duration(240)}>
+        <Animated.View entering={FadeInDown.delay(180).duration(240)}>
           <GroupedCard style={styles.card}>
             <View style={styles.cardHeader}>
               <Target size={16} color={colors.accent} strokeWidth={2.2} />
@@ -123,59 +160,6 @@ export function SectionRecapContent({ report }: SectionRecapContentProps) {
               ))}
             </View>
           </GroupedCard>
-        </Animated.View>
-      ) : null}
-
-      {/* Expandable Full Session Manuscript */}
-      {report.transcript.length > 0 ? (
-        <Animated.View entering={FadeInDown.delay(200).duration(240)}>
-          <Pressable
-            onPress={() => {
-              Haptics.selectionAsync().catch(() => {});
-              setShowManuscript((v) => !v);
-            }}
-            style={[
-              styles.manuscriptToggle,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <View style={styles.manuscriptLeft}>
-              <FileText size={15} color={colors.accent} strokeWidth={2} />
-              <Text style={[styles.manuscriptToggleText, { color: colors.ink }]}>
-                Session Manuscript ({report.transcript.length} turns)
-              </Text>
-            </View>
-            {showManuscript ? (
-              <ChevronUp size={17} color={colors.inkTertiary} strokeWidth={2} />
-            ) : (
-              <ChevronDown size={17} color={colors.inkTertiary} strokeWidth={2} />
-            )}
-          </Pressable>
-
-          {showManuscript ? (
-            <GroupedCard style={styles.manuscriptCard}>
-              <ScrollView nestedScrollEnabled style={{ maxHeight: 280 }}>
-                <View style={styles.turnList}>
-                  {report.transcript.map((turn, idx) => {
-                    const isUser = turn.role === 'user';
-                    return (
-                      <View key={idx} style={styles.turnItem}>
-                        <Text
-                          style={[
-                            styles.turnRole,
-                            { color: isUser ? colors.inkTertiary : colors.accent },
-                          ]}
-                        >
-                          {isUser ? 'YOU' : 'VEKO'}
-                        </Text>
-                        <Text style={[styles.turnText, { color: colors.ink }]}>{turn.text}</Text>
-                      </View>
-                    );
-                  })}
-                </View>
-              </ScrollView>
-            </GroupedCard>
-          ) : null}
         </Animated.View>
       ) : null}
     </View>
@@ -204,6 +188,29 @@ const styles = StyleSheet.create({
     fontSize: 14.5,
     lineHeight: 21,
     marginTop: 6,
+  },
+  scoreGrid: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  scoreTile: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingVertical: 11,
+    paddingHorizontal: 12,
+    borderRadius: RADII.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  scoreNum: {
+    fontSize: 17,
+    fontWeight: '800',
+  },
+  scoreLabel: {
+    fontSize: 13,
+    fontWeight: '600',
   },
   card: {
     gap: 10,
@@ -236,42 +243,5 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 14,
     lineHeight: 20,
-  },
-  manuscriptToggle: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 13,
-    borderRadius: RADII.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  manuscriptLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  manuscriptToggleText: {
-    fontSize: 14,
-    fontWeight: '600',
-    letterSpacing: -0.15,
-  },
-  manuscriptCard: {
-    marginTop: 8,
-  },
-  turnList: {
-    gap: 12,
-  },
-  turnItem: {
-    gap: 2,
-  },
-  turnRole: {
-    fontSize: 10.5,
-    fontWeight: '700',
-    letterSpacing: 0.7,
-  },
-  turnText: {
-    fontSize: 13.5,
-    lineHeight: 19,
   },
 });

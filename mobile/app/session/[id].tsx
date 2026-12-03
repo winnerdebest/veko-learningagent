@@ -15,8 +15,6 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { BlurView } from 'expo-blur';
 import Animated, {
   FadeIn,
-  FadeInDown,
-  FadeOutUp,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
@@ -24,6 +22,7 @@ import Animated, {
 import * as Haptics from 'expo-haptics';
 import {
   BookOpen,
+  Captions,
   Check,
   ChevronDown,
   GitBranch,
@@ -164,9 +163,9 @@ export default function VoiceSessionScreen() {
   const [muted, setMuted] = useState(false);
   const [speakerOn, setSpeakerOn] = useState(true);
   const [notesOpen, setNotesOpen] = useState(false);
+  const [captionsOn, setCaptionsOn] = useState(false);
   const [vekoSpeaking, setVekoSpeaking] = useState(false);
   const [vekoCaption, setVekoCaption] = useState('');
-  const [activePhrase, setActivePhrase] = useState<{ key: number; text: string } | null>(null);
   const [progress, setProgress] = useState<DeckProgress | null>(null);
   const [activeSectionIdx, setActiveSectionIdx] = useState(1);
   const [score, setScore] = useState<ScoreState>({
@@ -178,13 +177,7 @@ export default function VoiceSessionScreen() {
   });
   const [visual, setVisual] = useState<LiveVisual | null>(null);
   const [sectionsOpen, setSectionsOpen] = useState(false);
-
-  // Kinetic 5-6 word Apple Music-style caption pacer refs
-  const captionRawBufferRef = useRef<string>('');
-  const captionQueueRef = useRef<string[]>([]);
-  const captionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const captionBusyRef = useRef<boolean>(false);
-  const phraseKeyRef = useRef<number>(0);
+  const lastSpeechMsRef = useRef<number>(0);
 
   // Post-session AI Coach Report state
   const [showSummary, setShowSummary] = useState(false);
@@ -240,84 +233,8 @@ export default function VoiceSessionScreen() {
     }
   }, []);
 
-  const clearCaptionQueue = useCallback(() => {
-    if (captionTimerRef.current) {
-      clearTimeout(captionTimerRef.current);
-      captionTimerRef.current = null;
-    }
-    captionRawBufferRef.current = '';
-    captionQueueRef.current = [];
-    captionBusyRef.current = false;
-    setActivePhrase(null);
-  }, []);
-
-  const drainCaptionQueue = useCallback(() => {
-    if (captionBusyRef.current) return;
-    const next = captionQueueRef.current.shift();
-    if (!next) return;
-    captionBusyRef.current = true;
-    phraseKeyRef.current += 1;
-    setActivePhrase({ key: phraseKeyRef.current, text: next });
-
-    const words = next.trim().split(/\s+/).filter(Boolean).length;
-    // Pace to natural human voice speed (~2.9 words/sec)
-    const durationMs = Math.max(950, Math.min(2400, Math.round(words * 345)));
-    captionTimerRef.current = setTimeout(() => {
-      captionBusyRef.current = false;
-      captionTimerRef.current = null;
-      if (captionQueueRef.current.length > 0) {
-        drainCaptionQueue();
-      }
-    }, durationMs);
-  }, []);
-
-  const enqueueCaptionText = useCallback(
-    (fragment: string, flush = false) => {
-      if (fragment) {
-        captionRawBufferRef.current = `${captionRawBufferRef.current}${fragment}`;
-      }
-      // Split buffered text into crisp 5-6 word phrases (preferring natural punctuation)
-      while (true) {
-        const buf = captionRawBufferRef.current.trimStart();
-        if (!buf) {
-          captionRawBufferRef.current = '';
-          break;
-        }
-        const words = buf.split(/\s+/);
-        // Check for sentence punctuation within first 7 words
-        let cutWords = -1;
-        for (let i = 0; i < Math.min(words.length, 7); i++) {
-          if (/[.!?—;]$/.test(words[i]) && i >= 1) {
-            cutWords = i + 1;
-            break;
-          }
-        }
-        if (cutWords > 0) {
-          const phrase = words.slice(0, cutWords).join(' ');
-          captionQueueRef.current.push(phrase);
-          captionRawBufferRef.current = words.slice(cutWords).join(' ');
-          continue;
-        }
-        if (words.length >= 6) {
-          const phrase = words.slice(0, 5).join(' ');
-          captionQueueRef.current.push(phrase);
-          captionRawBufferRef.current = words.slice(5).join(' ');
-          continue;
-        }
-        if (flush && words.length > 0) {
-          captionQueueRef.current.push(words.join(' '));
-          captionRawBufferRef.current = '';
-        }
-        break;
-      }
-      drainCaptionQueue();
-    },
-    [drainCaptionQueue]
-  );
-
   const cleanup = useCallback(async () => {
     if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
-    clearCaptionQueue();
     try {
       wsRef.current?.close();
     } catch {
@@ -325,7 +242,7 @@ export default function VoiceSessionScreen() {
     }
     wsRef.current = null;
     await VekoAudio.stop().catch(() => {});
-  }, [clearCaptionQueue]);
+  }, []);
 
   const saveSectionReportInBackground = useCallback(
     (secIdx: number) => {
@@ -411,14 +328,17 @@ export default function VoiceSessionScreen() {
         micLevel.value = withTiming(Math.min(1, ev.rms * 7.5), { duration: 90 });
         if (ws.readyState === WebSocket.OPEN && ev.base64) {
           const raw = base64ToUint8(ev.base64);
-          // Clean RMS noise gate: send true digital silence for room hiss so VAD closes turns fast,
-          // and gentle 1.5x clarity on actual speech
-          const pcm =
-            ev.rms < 0.012
-              ? new Uint8Array(raw.length)
-              : speakerOnRef.current
-              ? boostPcm16(raw, 1.5)
-              : raw;
+          const now = Date.now();
+          if (ev.rms >= 0.012) {
+            lastSpeechMsRef.current = now;
+          }
+          // 350ms hangover keeps brief gaps between words natural so Veko never cuts you off mid-sentence
+          const speechActive = now - lastSpeechMsRef.current <= 350;
+          const pcm = !speechActive
+            ? new Uint8Array(raw.length)
+            : speakerOnRef.current
+            ? boostPcm16(raw, 1.5)
+            : raw;
           ws.send(pcm.buffer as ArrayBuffer);
         }
       });
@@ -458,7 +378,6 @@ export default function VoiceSessionScreen() {
             const nextText = `${pendingVekoTurnRef.current}${msg.text}`;
             pendingVekoTurnRef.current = nextText;
             setVekoCaption(nextText.trim());
-            enqueueCaptionText(msg.text, false);
           } else if (msg.type === 'user_transcript' && msg.text) {
             if (pendingVekoTurnRef.current.trim()) {
               const prevVeko = pendingVekoTurnRef.current.trim();
@@ -467,7 +386,6 @@ export default function VoiceSessionScreen() {
             }
             appendTurn(activeSectionRef.current, 'user', msg.text);
           } else if (msg.type === 'turn_complete') {
-            enqueueCaptionText('', true);
             if (pendingVekoTurnRef.current.trim()) {
               const full = pendingVekoTurnRef.current.trim();
               appendTurn(activeSectionRef.current, 'veko', full);
@@ -480,7 +398,6 @@ export default function VoiceSessionScreen() {
                 const full = msg.text.trim();
                 pendingVekoTurnRef.current = '';
                 setVekoCaption(full);
-                enqueueCaptionText(full, true);
                 appendTurn(activeSectionRef.current, 'veko', full);
               } else {
                 const nextText =
@@ -489,7 +406,6 @@ export default function VoiceSessionScreen() {
                     : `${pendingVekoTurnRef.current}${msg.text}`;
                 pendingVekoTurnRef.current = nextText;
                 setVekoCaption(nextText);
-                enqueueCaptionText(msg.text, false);
               }
             } else if (msg.role === 'user' && msg.text) {
               if (pendingVekoTurnRef.current.trim()) {
@@ -501,7 +417,6 @@ export default function VoiceSessionScreen() {
             }
           } else if (msg.type === 'interrupted') {
             VekoAudio.flushPlayback();
-            clearCaptionQueue();
             setVekoSpeaking(false);
           } else if (msg.type === 'deck_progress' && msg.progress) {
             setProgress(msg.progress);
@@ -552,7 +467,7 @@ export default function VoiceSessionScreen() {
       sub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, clearCaptionQueue, enqueueCaptionText, id, micLevel, token, vibe]);
+  }, [appendTurn, cleanup, id, micLevel, token, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -732,6 +647,26 @@ export default function VoiceSessionScreen() {
         </Pressable>
 
         <View style={styles.topRightRow}>
+          <Pressable
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setCaptionsOn((v) => !v);
+            }}
+            style={[
+              styles.ccBtn,
+              {
+                backgroundColor: captionsOn ? colors.accentSoft : colors.surface,
+                borderColor: captionsOn ? colors.accent : colors.border,
+              },
+            ]}
+          >
+            <Captions
+              size={15}
+              color={captionsOn ? colors.accent : colors.inkSecondary}
+              strokeWidth={2.1}
+            />
+          </Pressable>
+
           {activeSection ? (
             <Pressable
               onPress={() => {
@@ -758,59 +693,67 @@ export default function VoiceSessionScreen() {
         </View>
       </View>
 
-      {/* Main Stage: Alive Veko Presence + Big Live AI Captions */}
+      {/* Main Stage: Clean Alive Voice Presence (FaceTime / ChatGPT Voice style) */}
       {status === 'error' ? (
         <View style={styles.errorBox}>
           <Text style={[styles.errorText, { color: colors.inkSecondary }]}>{statusNote}</Text>
           <SpringButton label="Go Back" onPress={() => router.back()} style={{ marginTop: 18 }} />
         </View>
       ) : (
-        <View style={styles.captionStage}>
-          {/* Compact Alive Companion Anchor */}
-          <View style={styles.heroOrbWrap}>
-            <View style={styles.orbAnchor}>
-              <Animated.View
-                style={[
-                  styles.micRing,
-                  { backgroundColor: colors.accent },
-                  micRingStyle,
-                ]}
-              />
-              <VekoCompanion mood={vibe as VekoMood} size={86} speaking={vekoSpeaking} />
-            </View>
-            <View style={styles.stateBadgeRow}>
-              <MiniWaveform active={status === 'live' && !muted} color={colors.accent} />
-              <Text style={[styles.liveState, { color: colors.accent }]}>
-                {status === 'live'
-                  ? muted
-                    ? 'MUTED'
-                    : vekoSpeaking
-                    ? 'VEKO IS SPEAKING'
-                    : 'LISTENING'
-                  : statusNote.toUpperCase()}
-              </Text>
-            </View>
+        <View style={styles.voiceCenterStage}>
+          <View style={styles.bigOrbAnchor}>
+            <Animated.View
+              style={[
+                styles.bigMicRing,
+                { backgroundColor: colors.accent },
+                micRingStyle,
+              ]}
+            />
+            <VekoCompanion
+              mood={vibe as VekoMood}
+              size={visual ? 90 : 134}
+              speaking={vekoSpeaking}
+            />
           </View>
 
-          {/* Apple Music-Style Kinetic 5-6 Word Live Captions */}
-          <View style={styles.kineticStage}>
-            {activePhrase ? (
-              <Animated.Text
-                key={`phrase-${activePhrase.key}`}
-                entering={FadeInDown.duration(200)}
-                exiting={FadeOutUp.duration(160)}
-                style={[styles.kineticCaption, { color: colors.ink }]}
-              >
-                {activePhrase.text}
-              </Animated.Text>
-            ) : (
-              <Text style={[styles.captionPlaceholder, { color: colors.inkTertiary }]}>
-                {status === 'live'
-                  ? 'Listening — talk anytime.'
-                  : 'Waking Veko up...'}
-              </Text>
-            )}
+          <View style={[styles.statePill, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+            <MiniWaveform active={status === 'live' && !muted} color={colors.accent} />
+            <Text style={[styles.liveState, { color: colors.accent }]}>
+              {status === 'live'
+                ? muted
+                  ? 'MUTED'
+                  : vekoSpeaking
+                  ? 'VEKO IS SPEAKING'
+                  : 'LISTENING'
+                : statusNote.toUpperCase()}
+            </Text>
           </View>
+
+          {!visual ? (
+            <View style={styles.topicBlock}>
+              <Text style={[styles.topicTitle, { color: colors.ink }]} numberOfLines={2}>
+                {activeSection?.title || rawTitle || 'Live Study Session'}
+              </Text>
+              <Text style={[styles.topicHint, { color: colors.inkTertiary }]}>
+                Talk naturally — interrupt anytime or ask Veko to show a page.
+              </Text>
+            </View>
+          ) : null}
+
+          {/* Optional CC box — OFF by default, shown only if user taps CC */}
+          {captionsOn && vekoCaption ? (
+            <Animated.View
+              entering={FadeIn.duration(180)}
+              style={[
+                styles.optionalCcBox,
+                { backgroundColor: colors.surface, borderColor: colors.border },
+              ]}
+            >
+              <Text style={[styles.optionalCcText, { color: colors.ink }]} numberOfLines={4}>
+                {vekoCaption}
+              </Text>
+            </Animated.View>
+          ) : null}
         </View>
       )}
 
@@ -1137,6 +1080,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
+  ccBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   notesBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1150,39 +1101,62 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
   },
-  captionStage: {
-    flex: 1,
-    paddingHorizontal: 22,
-    paddingTop: 12,
-  },
-  heroOrbWrap: {
-    alignItems: 'center',
-    marginBottom: 14,
-  },
-  stateBadgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginTop: 6,
-  },
-  kineticStage: {
+  voiceCenterStage: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 26,
+    gap: 16,
+  },
+  bigOrbAnchor: {
+    width: 150,
+    height: 150,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bigMicRing: {
+    position: 'absolute',
+    width: 132,
+    height: 132,
+    borderRadius: 66,
+  },
+  statePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: RADII.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
-  kineticCaption: {
-    fontSize: 28,
+  topicBlock: {
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: 310,
+  },
+  topicTitle: {
+    fontSize: 22,
     fontWeight: '700',
-    lineHeight: 37,
-    letterSpacing: -0.65,
+    letterSpacing: -0.5,
     textAlign: 'center',
   },
-  captionPlaceholder: {
-    fontSize: 16,
-    lineHeight: 23,
+  topicHint: {
+    fontSize: 13.5,
+    lineHeight: 19,
     textAlign: 'center',
-    paddingHorizontal: 12,
+  },
+  optionalCcBox: {
+    width: '100%',
+    borderRadius: RADII.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    marginTop: 4,
+  },
+  optionalCcText: {
+    fontSize: 15,
+    lineHeight: 22,
+    textAlign: 'center',
   },
   presenceHeader: {
     flexDirection: 'row',

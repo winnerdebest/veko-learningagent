@@ -244,12 +244,12 @@ async def run_voice_quiz_session(
                 sliding_window=types.SlidingWindow(),
             ),
             session_resumption=types.SessionResumptionConfig(handle=handle),
-            # Noise-resilient VAD: prevents room noise from holding turns open for 5s
+            # Natural turn-taking VAD: wait ~1.05s of silence so Veko never interrupts mid-sentence
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
-                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                    silence_duration_ms=450,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    silence_duration_ms=1050,
                 )
             ),
         )
