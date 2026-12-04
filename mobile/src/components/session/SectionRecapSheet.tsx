@@ -5,7 +5,9 @@ import {
   AlertTriangle,
   Brain,
   CheckCircle2,
+  ClipboardCheck,
   Target,
+  XCircle,
 } from 'lucide-react-native';
 
 import { SectionSessionReport } from '@/api/client';
@@ -162,6 +164,68 @@ export function SectionRecapContent({ report }: SectionRecapContentProps) {
           </GroupedCard>
         </Animated.View>
       ) : null}
+
+      {/* Objective Quiz Question Log */}
+      {report.quiz_log && report.quiz_log.length > 0 ? (
+        <Animated.View entering={FadeInDown.delay(220).duration(240)}>
+          <GroupedCard style={styles.card}>
+            <View style={styles.cardHeader}>
+              <ClipboardCheck size={16} color={colors.accent} strokeWidth={2.2} />
+              <Text style={[styles.cardTitle, { color: colors.ink }]}>
+                Quiz Breakdown ({report.quiz_log.filter((q) => q.correct).length}/
+                {report.quiz_log.length})
+              </Text>
+            </View>
+            <View style={styles.quizLogList}>
+              {report.quiz_log.map((item, idx) => {
+                const secs = Math.max(1, Math.round((item.time_taken_ms || 0) / 1000));
+                return (
+                  <View
+                    key={`${item.question_id}_${idx}`}
+                    style={[
+                      styles.quizLogRow,
+                      {
+                        backgroundColor: colors.surfaceSubtle,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={styles.quizLogTop}>
+                      {item.correct ? (
+                        <CheckCircle2 size={15} color={colors.accent} strokeWidth={2.3} />
+                      ) : (
+                        <XCircle size={15} color={colors.danger} strokeWidth={2.3} />
+                      )}
+                      <Text style={[styles.quizLogQ, { color: colors.ink }]}>
+                        {item.question}
+                      </Text>
+                    </View>
+                    <Text style={[styles.quizLogMeta, { color: colors.inkSecondary }]}>
+                      Your answer ({item.via}, {secs}s):{' '}
+                      <Text
+                        style={{
+                          color: item.correct ? colors.accent : colors.danger,
+                          fontWeight: '600',
+                        }}
+                      >
+                        {item.student_answer}
+                      </Text>
+                    </Text>
+                    {!item.correct && item.correct_answer ? (
+                      <Text style={[styles.quizLogMeta, { color: colors.inkSecondary }]}>
+                        Correct:{' '}
+                        <Text style={{ color: colors.accent, fontWeight: '600' }}>
+                          {item.correct_answer}
+                        </Text>
+                      </Text>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          </GroupedCard>
+        </Animated.View>
+      ) : null}
     </View>
   );
 }
@@ -243,5 +307,30 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 14,
     lineHeight: 20,
+  },
+  quizLogList: {
+    gap: 8,
+  },
+  quizLogRow: {
+    padding: 10,
+    borderRadius: RADII.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 4,
+  },
+  quizLogTop: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 7,
+  },
+  quizLogQ: {
+    flex: 1,
+    fontSize: 13.5,
+    fontWeight: '600',
+    lineHeight: 18.5,
+  },
+  quizLogMeta: {
+    fontSize: 12.5,
+    lineHeight: 17,
+    paddingLeft: 22,
   },
 });

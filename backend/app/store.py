@@ -14,6 +14,7 @@ from app.models import (
     DeckProgress,
     DeckSummary,
     KeyConcept,
+    QuizAttemptLog,
     QuizQuestion,
     SectionProgress,
     SectionSessionReport,
@@ -449,16 +450,6 @@ class DeckStore:
             by_idx[mark_section_index].status = valid_statuses[mark_status]
 
         if current_section_index and current_section_index in by_idx:
-            prev = progress.current_section
-            if (
-                prev
-                and prev != current_section_index
-                and prev in by_idx
-                and by_idx[prev].status == SectionStatus.IN_PROGRESS
-                and mark_section_index != prev
-            ):
-                by_idx[prev].status = SectionStatus.COVERED
-
             progress.current_section = current_section_index
             if by_idx[current_section_index].status == SectionStatus.NOT_STARTED:
                 by_idx[current_section_index].status = SectionStatus.IN_PROGRESS
@@ -575,6 +566,10 @@ class SectionSessionStore:
                 TranscriptTurn.model_validate(t)
                 for t in json.loads(row.transcript_json or "[]")
             ],
+            quiz_log=[
+                QuizAttemptLog.model_validate(q)
+                for q in json.loads(getattr(row, "quiz_log_json", "[]") or "[]")
+            ],
             updated_at=row.updated_at,
         )
 
@@ -593,6 +588,7 @@ class SectionSessionStore:
         patterns_noticed: list[str],
         focus_next: list[str],
         transcript: list[TranscriptTurn],
+        quiz_log: list[QuizAttemptLog] | None = None,
     ) -> SectionSessionReport:
         with self._session_factory() as db:
             row = db.scalar(
@@ -619,6 +615,7 @@ class SectionSessionStore:
             row.patterns_noticed_json = json.dumps(patterns_noticed)
             row.focus_next_json = json.dumps(focus_next)
             row.transcript_json = json.dumps([t.model_dump() for t in transcript])
+            row.quiz_log_json = json.dumps([q.model_dump() for q in (quiz_log or [])])
             row.updated_at = datetime.now(timezone.utc)
             db.commit()
             db.refresh(row)

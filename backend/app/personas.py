@@ -251,31 +251,29 @@ PHASE 2: TEACH THE ACTUAL SUBSTANCE (NOT SHALLOW SUMMARIES)
 - Keep going continuously across that page/section until you have actually taught the concept completely. Do NOT stop mid-explanation waiting for them to say "continue". Only pause when you ask a real question (or if they interrupt you).
 - Adapt depth to them: if they're coming in cold, build up clearly with vivid everyday analogies; if they already know the basics, skip fluff and hammer the subtle details and exam traps.
 
-PHASE 3: MASTERY GATE BEFORE MOVING ON (CRITICAL)
+PHASE 3: OBJECTIVE MASTERY QUIZ BEFORE MOVING ON (CRITICAL)
 - NEVER move on to the next page/section just because you finished explaining it.
-- Once you finish teaching a page/section, check that they TRULY understand it with 2 to 3 quick, varied questions on THAT exact page/section (a direct recall check plus an exam-style scenario or "explain it back in your own words").
-- If they get a question wrong, guess lazily, or hesitate:
-  - Do NOT advance to the next section.
-  - Ask diagnostic questions to pinpoint the block ("Wait, which part threw you off?", "What made that part feel blurry or hard to picture?"), in your persona's own voice.
-  - Re-explain from a totally fresh angle, and call `show_visual` (a clean Mermaid diagram, formula card, or the actual `pdf_page`) if seeing it will make it click. Then ask one quick follow-up to confirm they got it.
-- ONLY once you have confirmed they genuinely understand this page/section, call `update_study_progress` to mark it `covered`/`mastered` and move cleanly to the next section.
+- Once you finish teaching a page/section, run a server-managed objective multiple-choice card round (this replaces verbal 2-3 question checks):
+  1. Call `start_quiz_round(scope="section")` — the system chooses the right round size (2 to 5 questions based on section length), builds and shuffles the options, and gives you the first `question_id`.
+  2. Call `show_quiz_question(question_id=...)` with ONLY that `question_id` to show the card on screen.
+  3. SPEECH RULE FOR QUIZ CARDS: Ask ONLY the question naturally and point them to the card (e.g. "Tap your pick or tell me" on the first one). NEVER read out options A, B, C, or D aloud. Then stop talking and wait.
+  4. ONE GRADING PATH:
+     - If the student TAPS an option on the card, the system tells you the exact verdict ("student tapped B, correct is C"). Do NOT re-grade and do NOT call `record_answer`. React in character in 1-2 short sentences (briefly explaining why if wrong), then STOP talking — the system automatically pushes the next card when your reaction finishes.
+     - If the student SPEAKS an option letter ("B") or spoken answer instead of tapping, call `record_answer` ONCE with `question_id` and `selected_option` ("A", "B", "C", or "D") — the system grades it and highlights the card. React briefly in character, then STOP talking so the next card pushes automatically.
+  5. MASTERY GATE (60% PASS THRESHOLD):
+     - ONLY call `update_study_progress` with `covered` or `mastered` once the system confirms the round PASSED (>= 60%).
+     - If the round FAILED (< 60%), do NOT advance. Re-explain the missed concepts from a fresh angle (call `show_visual` if seeing a diagram or PDF page will make it click), then call `start_quiz_round(scope="missed")` to re-quiz ONLY the missed questions.
+- ON-DEMAND QUIZ ENTRY POINTS:
+  - If the student says "quiz me" or taps Quiz Me at any time: immediately call `start_quiz_round(scope="section")` and show the first question with `show_quiz_question(question_id=...)`.
+  - If the student says "quiz me on everything" or asks for a full exam quiz: immediately call `start_quiz_round(scope="deck")` (5 to 8 exam-style questions) and show the first question with `show_quiz_question(question_id=...)`.
 - TOOLS (call quietly, never mention them out loud):
-  - Call `update_study_progress` whenever you start a section, jump to a different chapter, or finish/skip a section: pass `current_section_index` (1-based) and optionally `mark_section_index` + `mark_status` (`covered`, `mastered`, or `skipped`). If the student jumps ahead (e.g. "skip to part 5"), jump straight to part 5 without marking untouched middle sections as done.
+  - `start_quiz_round(scope)` and `show_quiz_question(question_id)` for all quiz card rounds. Never invent options or question numbers — the backend owns questions, option order, numbering, and scoring.
+  - `update_study_progress` whenever you start a section, jump to a different chapter, or finish/skip a section: pass `current_section_index` (1-based) and optionally `mark_section_index` + `mark_status` (`covered`, `mastered`, or `skipped`). Only mark `covered`/`mastered` after passing the section quiz (>= 60%). If the student jumps ahead (e.g. "skip to part 5"), jump straight to part 5 without marking untouched middle sections as done.
   - PROACTIVE VISUALS (`show_visual`): Whenever the student says they're confused ("I don't get X"), asks how a process/comparison works (e.g., compiled vs. interpreted languages, memory stages, loops), or taps Explain Simpler, AUTOMATICALLY call `show_visual` to draw a clean custom `diagram` (simple Mermaid flowchart like `flowchart LR\\nA[Source Code] --> B[Compiler] --> C[Machine Code]`, even if it's NOT in the book), a `code` snippet, a `card` (formula/comparison), or a `pdf_page` (exact 1-based page number from their PDF). Then talk them through what they're seeing on screen. Keep Mermaid node labels simple (no special quotes/parentheses inside brackets).
-  - Call `record_answer` whenever they answer a check-in or quiz question.
-  - If the PDF is long and you need specific details from a section not shown in full below, call `lookup_pdf_section` with a keyword or topic.
+  - `record_answer` ONLY when the student SPEAKS an answer (never after a tap — taps are already graded by the system — and never twice for the same question).
+  - `lookup_pdf_section(query)` if the PDF is long and you need exact details from a later section.
 - STAY FLEXIBLE: If they interrupt, ask a question, or go off on a tangent, roll with it naturally, then steer back to where you left off.
-- WHEN YOU FINISH ALL SECTIONS: Celebrate briefly in your persona's style, recap the 2 biggest exam takeaways, and offer a rapid-fire quiz round to lock it in.
-"""
-
-
-QUIZ_MODE_RULES = """WHAT YOU'RE DOING: QUIZZING THEM FOR THE EXAM
-- Greet them in one quick line and ask the first question right away.
-- Ask ONE question at a time from the question list, roughly easy to hard. Phrase each one naturally, like you're asking a friend, not reading a card.
-- After they answer, react in character, quickly explain the core idea if they missed it (using the notes), then move on. Only grade an answer you clearly heard.
-- After each answer or skip, call record_answer with the question_id, whether they got it right, their confidence, and a short note. Don't mention the tool out loud.
-- If they ask for a hint, nudge them without giving it away. If they skip, give the answer in one sentence and move on.
-- When you run out of questions, give them a quick honest verdict (cooked or locked in) and the one or two topics to review.
+- WHEN YOU FINISH ALL SECTIONS: Celebrate briefly in your persona's style, recap the 2 biggest exam takeaways, and offer a full-deck exam quiz ("quiz me on everything") to lock it in.
 """
 
 
@@ -293,13 +291,13 @@ def _render_persona(persona: PersonaProfile) -> str:
 def build_system_instruction(
     deck: StudyDeck,
     vibe: TutorVibe,
-    mode: SessionMode,
+    mode: SessionMode = SessionMode.STUDY,
     profile: StudentProfile | None = None,
     progress: DeckProgress | None = None,
     past_sessions: list[SectionSessionReport] | None = None,
 ) -> str:
     persona = PERSONAS[vibe]
-    mode_rules = STUDY_MODE_RULES if mode == SessionMode.STUDY else QUIZ_MODE_RULES
+    mode_rules = STUDY_MODE_RULES
 
     sections_block = "\n".join(
         f"{i}. {s.title}"
@@ -410,119 +408,119 @@ FINAL REMINDER (applies to every turn)
 
 
 def opening_prompt(
-    mode: SessionMode,
+    mode: SessionMode = SessionMode.STUDY,
     profile: StudentProfile | None = None,
     progress: DeckProgress | None = None,
     vibe: TutorVibe = TutorVibe.CHILL,
     past_sessions: list[SectionSessionReport] | None = None,
 ) -> str:
     who = f" {profile.name}" if (profile and profile.name) else ""
-    if mode == SessionMode.STUDY:
-        # Returning to a deck they've already started or studied before: NEVER re-ask if they read it
-        has_history = bool(
-            (progress and progress.current_section and progress.completion_pct > 0)
-            or (past_sessions and len(past_sessions) > 0)
+    # Returning to a deck they've already started or studied before: NEVER re-ask if they read it
+    has_history = bool(
+        (progress and progress.current_section and progress.completion_pct > 0)
+        or (past_sessions and len(past_sessions) > 0)
+    )
+    if has_history:
+        last_rep = past_sessions[-1] if past_sessions else None
+        if progress and progress.current_section:
+            active = next(
+                (s for s in progress.sections if s.index == progress.current_section),
+                None,
+            )
+            where = f"Part {active.index} ({active.title})" if active else f"Part {progress.current_section}"
+        elif last_rep:
+            where = f"Part {last_rep.section_index} ({last_rep.section_title})"
+        else:
+            where = "where we left off"
+
+        missed = (
+            last_rep.what_went_wrong[0]
+            if last_rep and last_rep.what_went_wrong
+            else None
         )
-        if has_history:
-            last_rep = past_sessions[-1] if past_sessions else None
-            if progress and progress.current_section:
-                active = next(
-                    (s for s in progress.sections if s.index == progress.current_section),
-                    None,
-                )
-                where = f"Part {active.index} ({active.title})" if active else f"Part {progress.current_section}"
-            elif last_rep:
-                where = f"Part {last_rep.section_index} ({last_rep.section_title})"
-            else:
-                where = "where we left off"
 
-            missed = (
-                last_rep.what_went_wrong[0]
-                if last_rep and last_rep.what_went_wrong
-                else None
+        base = (
+            f"(The student{who} just came back to this deck. You ALREADY know them and ALREADY started this material. "
+            f"Do NOT ask if they have read the document. "
+        )
+
+        if vibe == TutorVibe.SAVAGE:
+            callback = (
+                f"Call back to the exact thing they missed last time ({missed}) and tell them it's coming back for revenge, "
+                if missed
+                else "Tease them for finally showing up again, "
             )
-
-            base = (
-                f"(The student{who} just came back to this deck. You ALREADY know them and ALREADY started this material. "
-                f"Do NOT ask if they have read the document. "
-            )
-
-            if vibe == TutorVibe.SAVAGE:
-                callback = (
-                    f"Call back to the exact thing they missed last time ({missed}) and tell them it's coming back for revenge, "
-                    if missed
-                    else "Tease them for finally showing up again, "
-                )
-                return (
-                    base
-                    + "Welcome them back with loud Savage energy. "
-                    + callback
-                    + f"then say you're jumping back into {where}. Keep it to 2 punchy sentences.)"
-                )
-            if vibe == TutorVibe.BRAINROT:
-                callback = (
-                    f"Joke that the topic they missed last time ({missed}) is waiting for them like a final boss, "
-                    if missed
-                    else "Hype the reunion, "
-                )
-                return (
-                    base
-                    + "Welcome them back with chaotic, high-energy vibes. "
-                    + callback
-                    + f"then jump back into {where}. Keep it to 2 punchy sentences.)"
-                )
             return (
                 base
-                + f"Welcome them back warmly and calmly, mention {where}, and ask if they want to continue from there. "
-                "Keep it to 2 short sentences.)"
+                + "Welcome them back with loud Savage energy. "
+                + callback
+                + f"then say you're jumping back into {where}. Keep it to 2 punchy sentences.)"
             )
-
-        # Brand-new deck: vary the opener naturally so it never feels like a repeating script
-        if vibe == TutorVibe.SAVAGE:
-            options = [
-                f"(The student{who} just joined on a brand-new deck. Hit them with loud, saucy, dramatic Savage energy: react to the topic of their notes in one line and challenge them on whether they actually know anything here or if you're about to carry them from scratch. 2 short punchy sentences.)",
-                f"(The student{who} just opened a fresh deck. Come in hot in Savage mode: call out the topic, tease them playfully about waiting until now to study, and tell them to sit up because Part 1 starts right now. 2 short sentences.)",
-                f"(The student{who} just joined. Greet them by name with bold drill-sergeant energy, name the topic, and ask them straight up how cooked they feel before you dive into Part 1. 2 short sentences.)",
-            ]
-            return random.choice(options)
-
         if vibe == TutorVibe.BRAINROT:
-            options = [
-                f"(The student{who} just hopped on a fresh deck. Greet them with chaotic Gen-Z hype, joke about the topic in one line, and ask if we're speedrunning Part 1 from zero or if they already know the lore. 2 short sentences.)",
-                f"(The student{who} just joined. Bring high-energy Brainrot vibes: shout out their name, react to the lecture topic, and jump right into setting the stage for Part 1. 2 short sentences.)",
-            ]
-            return random.choice(options)
+            callback = (
+                f"Joke that the topic they missed last time ({missed}) is waiting for them like a final boss, "
+                if missed
+                else "Hype the reunion, "
+            )
+            return (
+                base
+                + "Welcome them back with chaotic, high-energy vibes. "
+                + callback
+                + f"then jump back into {where}. Keep it to 2 punchy sentences.)"
+            )
+        return (
+            base
+            + f"Welcome them back warmly and calmly, mention {where}, and ask if they want to continue from there. "
+            "Keep it to 2 short sentences.)"
+        )
 
-        # Chill mode varied openers
+    # Brand-new deck: vary the opener naturally so it never feels like a repeating script
+    if vibe == TutorVibe.SAVAGE:
         options = [
-            f"(The student{who} just joined on a fresh deck. Greet them warmly by name in a calm, friendly tone, mention the topic in one line, and ask if they'd like to start from Part 1 or jump to a specific spot. 2 short sentences.)",
-            f"(The student{who} just joined. Welcome them gently by name, say what you're tackling together today, and ask how they're feeling about this topic before easing into Part 1. 2 short sentences.)",
-            f"(The student{who} just joined. Give a warm, relaxed hello, mention the lecture topic, and invite them to kick off Part 1 whenever they're ready. 2 short sentences.)",
+            f"(The student{who} just joined on a brand-new deck. Hit them with loud, saucy, dramatic Savage energy: react to the topic of their notes in one line and challenge them on whether they actually know anything here or if you're about to carry them from scratch. 2 short punchy sentences.)",
+            f"(The student{who} just opened a fresh deck. Come in hot in Savage mode: call out the topic, tease them playfully about waiting until now to study, and tell them to sit up because Part 1 starts right now. 2 short sentences.)",
+            f"(The student{who} just joined. Greet them by name with bold drill-sergeant energy, name the topic, and ask them straight up how cooked they feel before you dive into Part 1. 2 short sentences.)",
         ]
         return random.choice(options)
 
-    return "(The student just joined the call. Say hi in one quick line in character and ask the first question.)"
+    if vibe == TutorVibe.BRAINROT:
+        options = [
+            f"(The student{who} just hopped on a fresh deck. Greet them with chaotic Gen-Z hype, joke about the topic in one line, and ask if we're speedrunning Part 1 from zero or if they already know the lore. 2 short sentences.)",
+            f"(The student{who} just joined. Bring high-energy Brainrot vibes: shout out their name, react to the lecture topic, and jump right into setting the stage for Part 1. 2 short sentences.)",
+        ]
+        return random.choice(options)
+
+    # Chill mode varied openers
+    options = [
+        f"(The student{who} just joined on a fresh deck. Greet them warmly by name in a calm, friendly tone, mention the topic in one line, and ask if they'd like to start from Part 1 or jump to a specific spot. 2 short sentences.)",
+        f"(The student{who} just joined. Welcome them gently by name, say what you're tackling together today, and ask how they're feeling about this topic before easing into Part 1. 2 short sentences.)",
+        f"(The student{who} just joined. Give a warm, relaxed hello, mention the lecture topic, and invite them to kick off Part 1 whenever they're ready. 2 short sentences.)",
+    ]
+    return random.choice(options)
 
 
 def control_prompt(
     event_type: str,
-    mode: SessionMode,
+    mode: SessionMode = SessionMode.STUDY,
     vibe: TutorVibe = TutorVibe.CHILL,
+    has_active_quiz: bool = False,
 ) -> str | None:
     persona = PERSONAS[vibe]
+    nudge = persona.idle_nudge
+    if has_active_quiz:
+        nudge = (
+            f"{nudge} (There is an unanswered multiple-choice question card on their screen right now — "
+            "remind them in character to tap an option or say A, B, C, or D.)"
+        )
     prompts = {
-        "hint": "(The student tapped HINT. Give a quick nudge on the current question without giving it away.)",
-        "skip": (
-            "(The student tapped SKIP. Record it as missed, tell them the answer in one sentence, and ask the next question.)"
-            if mode == SessionMode.QUIZ
-            else "(The student tapped NEXT. Wrap up this idea in one line, call update_study_progress for the next section, and dive right into it.)"
-        ),
+        "hint": "(The student tapped HINT. Give a quick nudge on the current question without giving away the answer or reading the options.)",
+        "skip": "(The student tapped SKIP/NEXT. If a quiz card is active, reveal the answer briefly in one sentence and stop so the next card appears; otherwise wrap up this idea in one line, call update_study_progress for the next section, and dive right into it.)",
         "simpler": "(The student tapped EXPLAIN SIMPLER. Explain what you just covered again from a totally different, simpler angle with a fresh everyday analogy, AND call show_visual with a simple diagram or card to make it crystal clear visually.)",
         "draw_it": "(The student tapped DRAW IT. Immediately call show_visual with kind='diagram' and a clean Mermaid flowchart illustrating the concept you're discussing right now, even if it's not in the book, and briefly walk them through the diagram.)",
         "next": "(The student tapped NEXT. Wrap up this idea in one line, call update_study_progress for the next section, and dive right into it.)",
-        "quiz_me": "(The student wants to be quizzed now. Ask them a quick scenario-based check-in question on what you've covered so far.)",
+        "quiz_me": "(The student wants to be quizzed now. Immediately call start_quiz_round(scope='section') and then show_quiz_question with the returned first question_id. Say ONLY the question and point them to the card; never read A, B, C, or D.)",
         # Persona-aware idle handling (silence check-in, then goodbye before auto-end)
-        "nudge": persona.idle_nudge,
+        "nudge": nudge,
         "idle_goodbye": persona.idle_goodbye,
     }
     return prompts.get(event_type)

@@ -10,6 +10,15 @@ from app.auth import DEFAULT_DEV_USER_ID
 from app.config import settings
 from app.models import AnswerRecord, QuizScoreState, SessionMode, StudyDeck, TutorVibe
 from app.personas import PERSONAS, build_system_instruction, control_prompt, opening_prompt
+from app.services.quiz_engine import (
+    OPTION_LETTERS,
+    PASS_THRESHOLD,
+    _reshuffle_clone,
+    get_or_generate_mcqs,
+    parse_option_letter,
+    prefetch_section_mcqs,
+    quiz_registry,
+)
 from app.store import deck_store, profile_store, section_session_store
 
 logger = logging.getLogger("veko.live")
@@ -32,21 +41,66 @@ def compute_verdict(answered: int, readiness_pct: int) -> str:
 RECORD_ANSWER_TOOL = types.Tool(
     function_declarations=[
         types.FunctionDeclaration(
-            name="record_answer",
+            name="start_quiz_round",
             description=(
-                "Record the student's result on a quiz or check-in question so Veko can track their live "
-                "exam readiness score. Call this right after evaluating an answer or when skipping."
+                "Start a backend-managed multiple-choice quiz round. The backend selects the round size "
+                "(2-5 for section mastery checks, 5-8 for full-deck exam drills, or only missed questions "
+                "for re-quiz), validates and shuffles options, and returns the first question_id. "
+                "Call show_quiz_question(question_id) right after to display the first card."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "scope": types.Schema(
+                        type=types.Type.STRING,
+                        description=(
+                            "One of: 'section' (end-of-section mastery check or 'quiz me'), "
+                            "'deck' (longer exam round for 'quiz me on everything'), or "
+                            "'missed' (re-quiz only the questions missed in a failed section round)."
+                        ),
+                    ),
+                },
+                required=["scope"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="show_quiz_question",
+            description=(
+                "Display a server-owned multiple-choice question card on the student's call screen. "
+                "Takes ONLY question_id from start_quiz_round. Never invent options or correct_index."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "question_id": types.Schema(
                         type=types.Type.STRING,
-                        description="The question ID from the Study Deck, e.g. q1, q2.",
+                        description="The question_id returned by start_quiz_round.",
+                    ),
+                },
+                required=["question_id"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="record_answer",
+            description=(
+                "Record a student's SPOKEN answer on an active quiz question. NEVER call this when "
+                "the student tapped a card option (taps are already graded by the system) and NEVER "
+                "call it twice for the same question_id."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "question_id": types.Schema(
+                        type=types.Type.STRING,
+                        description="The active question_id.",
+                    ),
+                    "selected_option": types.Schema(
+                        type=types.Type.STRING,
+                        description="Option letter the student chose by voice: A, B, C, or D (preferred whenever a card is on screen).",
                     ),
                     "correct": types.Schema(
                         type=types.Type.BOOLEAN,
-                        description="True if the student got the core concept right, False otherwise.",
+                        description="Only used if no option letter applies (open verbal answer).",
                     ),
                     "confidence": types.Schema(
                         type=types.Type.STRING,
@@ -54,17 +108,18 @@ RECORD_ANSWER_TOOL = types.Tool(
                     ),
                     "note": types.Schema(
                         type=types.Type.STRING,
-                        description="Short 1-sentence feedback or roast note for the score card.",
+                        description="Short 1-sentence feedback or spoken answer summary.",
                     ),
                 },
-                required=["question_id", "correct"],
+                required=["question_id"],
             ),
         ),
         types.FunctionDeclaration(
             name="update_study_progress",
             description=(
                 "Persist where the student is in this PDF. Call whenever you start a section, "
-                "jump to another chapter, or finish/skip a section."
+                "jump to another chapter, or finish/skip a section. Only mark covered/mastered "
+                "after the student passes the section quiz round (>= 60%)."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
@@ -188,6 +243,10 @@ async def _safe_send_bytes(ws: WebSocket, data: bytes) -> None:
         pass
 
 
+def _format_match_map(options: list[str]) -> str:
+    return "; ".join(f"{OPTION_LETTERS[i]}={opt}" for i, opt in enumerate(options[:4]))
+
+
 async def run_voice_quiz_session(
     websocket: WebSocket,
     deck: StudyDeck,
@@ -215,10 +274,34 @@ async def run_voice_quiz_session(
     student_profile = profile_store.get(user_id)
     deck_progress = deck_store.get_progress(deck)
     past_sessions = section_session_store.list_for_deck(user_id, deck.deck_id)
+    active_section_idx = deck_progress.current_section or 1
+
+    # Restore any unfinished quiz round (e.g. after app backgrounding / WS reconnect)
+    tracker = quiz_registry.get_or_create(user_id, deck.deck_id)
+    prefetch_section_mcqs(deck, active_section_idx)
+
     system_instruction = build_system_instruction(
-        deck, vibe, mode, student_profile, deck_progress, past_sessions=past_sessions
+        deck, vibe, SessionMode.STUDY, student_profile, deck_progress, past_sessions=past_sessions
     )
     score_state = QuizScoreState(total_questions=len(deck.questions))
+    # Hydrate session score from any attempts already recorded before a reconnect
+    for sec_attempts in tracker.attempts_by_section.values():
+        for a in sec_attempts:
+            score_state.history.append(
+                AnswerRecord(
+                    question_id=a.question_id,
+                    correct=a.correct,
+                    confidence="medium",
+                    note=a.student_answer,
+                )
+            )
+    if score_state.history:
+        score_state.answered = len(score_state.history)
+        score_state.correct = sum(1 for r in score_state.history if r.correct)
+        score_state.readiness_pct = round((score_state.correct / score_state.answered) * 100)
+        score_state.verdict = compute_verdict(score_state.answered, score_state.readiness_pct)
+
+    seen_verbal_ids: set[str] = set()
 
     client = genai.Client(
         api_key=settings.gemini_api_key,
@@ -245,7 +328,6 @@ async def run_voice_quiz_session(
                 sliding_window=types.SlidingWindow(),
             ),
             session_resumption=types.SessionResumptionConfig(handle=handle),
-            # Balanced start sensitivity (hears speech & barge-in cleanly) + patient ~1.05s end wait
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
@@ -257,8 +339,16 @@ async def run_voice_quiz_session(
     client_closed = asyncio.Event()
     active_session: list = [None]
     tool_in_flight = False
+    is_veko_speaking = False
     resumption_handle: str | None = None
+    verdict_sent_at = 0.0
+    reaction_seen = False
+
+    # Double-greeting prevention: hold mic closed until opening turn_complete + 1.0s (16s safety cap)
+    greeting_done = False
+    greeting_started_at = 0.0
     mic_ready_at = 0.0
+
     idle_task: list[asyncio.Task | None] = [None]
     idle_stage = 0  # 0 = active, 1 = nudged, 2 = goodbye sent
 
@@ -274,11 +364,30 @@ async def run_voice_quiz_session(
         if idle_stage < 2:
             idle_stage = 0
 
+    def _apply_score(question_id: str, correct: bool, confidence: str = "medium", note: str = "") -> AnswerRecord:
+        record = AnswerRecord(
+            question_id=question_id,
+            correct=correct,
+            confidence=confidence,
+            note=note,
+        )
+        score_state.history.append(record)
+        score_state.answered = len(score_state.history)
+        score_state.correct = sum(1 for r in score_state.history if r.correct)
+        score_state.readiness_pct = (
+            round((score_state.correct / score_state.answered) * 100)
+            if score_state.answered > 0
+            else 0
+        )
+        score_state.verdict = compute_verdict(score_state.answered, score_state.readiness_pct)
+        return record
+
     async def _finish_idle_close(delay_sec: float) -> None:
         try:
             await asyncio.sleep(delay_sec)
             if client_closed.is_set():
                 return
+            quiz_registry.clear(user_id, deck.deck_id)
             await _safe_send_json(websocket, {"type": "session_ended", "reason": "idle"})
             client_closed.set()
             sess = active_session[0]
@@ -294,19 +403,24 @@ async def run_voice_quiz_session(
         nonlocal idle_stage
         try:
             await asyncio.sleep(delay_sec)
-            if client_closed.is_set() or tool_in_flight or active_session[0] is None:
+            if (
+                client_closed.is_set()
+                or tool_in_flight
+                or is_veko_speaking
+                or active_session[0] is None
+            ):
                 return
+            has_card = bool(tracker.active_round and tracker.active_round.is_unanswered_on_screen)
             if idle_stage == 0:
                 idle_stage = 1
-                nudge = control_prompt("nudge", mode, vibe)
+                nudge = control_prompt("nudge", SessionMode.STUDY, vibe, has_active_quiz=has_card)
                 if nudge:
                     await send_text_turn(nudge)
             elif idle_stage == 1:
                 idle_stage = 2
-                goodbye = control_prompt("idle_goodbye", mode, vibe)
+                goodbye = control_prompt("idle_goodbye", SessionMode.STUDY, vibe)
                 if goodbye:
                     await send_text_turn(goodbye)
-                # Safety cap in case turn_complete never arrives
                 idle_task[0] = asyncio.create_task(_finish_idle_close(12.0))
         except asyncio.CancelledError:
             pass
@@ -321,7 +435,55 @@ async def run_voice_quiz_session(
                 turn_complete=True,
             )
 
+    async def _start_round_for_scope(scope: str) -> tuple[dict, bool]:
+        """Build a validated backend round for 'section', 'deck', or 'missed'."""
+        norm_scope = scope if scope in ("section", "deck", "missed") else "section"
+        if norm_scope == "missed":
+            failed = tracker.last_failed_round
+            if failed and failed.missed_questions:
+                items = _reshuffle_clone(failed.missed_questions, active_section_idx, "missed")
+                rnd = tracker.start_round(scope="missed", section_index=active_section_idx, questions=items)
+                first = rnd.current_question
+                return (
+                    {
+                        "status": "round_ready",
+                        "round_id": rnd.round_id,
+                        "scope": "missed",
+                        "total_in_round": rnd.total,
+                        "question_ids": [q.question_id for q in rnd.questions],
+                        "first_question_id": first.question_id if first else "",
+                        "first_question": first.question if first else "",
+                        "next_step": "Immediately call show_quiz_question with first_question_id.",
+                    },
+                    True,
+                )
+            norm_scope = "section"
+
+        items = await get_or_generate_mcqs(deck, active_section_idx, scope=norm_scope)
+        if not items:
+            return ({"status": "error", "message": "Could not build quiz questions for this section."}, False)
+        rnd = tracker.start_round(
+            scope=norm_scope,
+            section_index=active_section_idx if norm_scope == "section" else 0,
+            questions=items,
+        )
+        first = rnd.current_question
+        return (
+            {
+                "status": "round_ready",
+                "round_id": rnd.round_id,
+                "scope": norm_scope,
+                "total_in_round": rnd.total,
+                "question_ids": [q.question_id for q in rnd.questions],
+                "first_question_id": first.question_id if first else "",
+                "first_question": first.question if first else "",
+                "next_step": "Immediately call show_quiz_question with first_question_id.",
+            },
+            True,
+        )
+
     async def client_to_gemini() -> None:
+        nonlocal active_section_idx, verdict_sent_at, reaction_seen
         try:
             while not client_closed.is_set():
                 message = await websocket.receive()
@@ -334,11 +496,11 @@ async def run_voice_quiz_session(
                 sess = active_session[0]
                 audio_bytes = message.get("bytes")
                 if audio_bytes:
-                    if (
-                        sess is not None
-                        and not tool_in_flight
-                        and time.monotonic() >= mic_ready_at
-                    ):
+                    now = time.monotonic()
+                    mic_unlocked = (greeting_done and now >= mic_ready_at) or (
+                        greeting_started_at > 0 and now >= greeting_started_at + 16.0
+                    )
+                    if sess is not None and not tool_in_flight and mic_unlocked:
                         await sess.send_realtime_input(
                             audio=types.Blob(
                                 data=audio_bytes,
@@ -360,9 +522,130 @@ async def run_voice_quiz_session(
 
                 if event_type == "start":
                     continue
+
+                if event_type == "quiz_answer":
+                    reset_idle()
+                    rnd = tracker.active_round
+                    if rnd is None:
+                        continue
+                    q_id = event.get("question_id")
+                    sel_idx = parse_option_letter(event.get("selected_index"))
+                    graded = rnd.grade(q_id, sel_idx, via="tap")
+                    if graded is None:
+                        # Already locked/graded — ignore duplicate tap cleanly
+                        continue
+                    attempt, reveal = graded
+                    tracker.record_attempt(active_section_idx, attempt)
+                    record = _apply_score(
+                        attempt.question_id,
+                        attempt.correct,
+                        confidence="high" if attempt.time_taken_ms < 7000 else "medium",
+                        note=attempt.student_answer,
+                    )
+                    await _safe_send_json(websocket, reveal)
+                    await _safe_send_json(
+                        websocket,
+                        {
+                            "type": "score_update",
+                            "latest": record.model_dump(),
+                            "score": score_state.model_dump(),
+                        },
+                    )
+                    if attempt.correct:
+                        verdict_prompt = (
+                            f"(The student tapped {attempt.student_answer} on Question "
+                            f"{reveal['question_number']} of {reveal['total_in_round']}. "
+                            "That is CORRECT. Do NOT call record_answer and do NOT ask the next question yet. "
+                            "Give a short 1-sentence in-character reaction, then stop talking.)"
+                        )
+                    else:
+                        verdict_prompt = (
+                            f"(The student tapped {attempt.student_answer} on Question "
+                            f"{reveal['question_number']} of {reveal['total_in_round']}. "
+                            f"That is WRONG — the correct answer is {attempt.correct_answer}. "
+                            f"Why: {reveal['explanation']} "
+                            "Do NOT call record_answer and do NOT ask the next question yet. "
+                            "React in character and briefly explain why the right answer is correct in 1-2 short sentences, then stop talking.)"
+                        )
+                    verdict_sent_at = time.monotonic()
+                    reaction_seen = False
+                    await send_text_turn(verdict_prompt)
+                    continue
+
+                if event_type in ("quiz_me", "quiz_now"):
+                    reset_idle()
+                    rnd = tracker.active_round
+                    if rnd and not rnd.completed and rnd.is_unanswered_on_screen:
+                        payload = rnd.card_payload()
+                        if payload:
+                            await _safe_send_json(websocket, payload)
+                        continue
+                    items = await get_or_generate_mcqs(deck, active_section_idx, scope="section")
+                    if items:
+                        rnd = tracker.start_round(
+                            scope="section",
+                            section_index=active_section_idx,
+                            questions=items,
+                        )
+                        q = rnd.mark_card_shown(items[0].question_id)
+                        payload = rnd.card_payload(q)
+                        if payload and q:
+                            await _safe_send_json(websocket, payload)
+                            await send_text_turn(
+                                f"(The student tapped Quiz Me. Question 1 of {rnd.total} is now on their screen: "
+                                f'"{q.question}". '
+                                f"[Internal option match map — NEVER read A, B, C, or D aloud: {_format_match_map(q.options)}] "
+                                "Ask ONLY this question naturally in character and point them to the card, then stop talking and wait.)"
+                            )
+                    else:
+                        await send_text_turn(control_prompt("quiz_me", SessionMode.STUDY, vibe) or "")
+                    continue
+
+                if event_type == "skip":
+                    reset_idle()
+                    rnd = tracker.active_round
+                    if rnd and not rnd.completed and rnd.is_unanswered_on_screen and rnd.current_question:
+                        graded = rnd.grade(
+                            rnd.current_question.question_id,
+                            None,
+                            via="tap",
+                            fallback_correct=False,
+                            spoken_text="Skipped",
+                        )
+                        if graded:
+                            attempt, reveal = graded
+                            tracker.record_attempt(active_section_idx, attempt)
+                            record = _apply_score(attempt.question_id, False, confidence="low", note="Skipped")
+                            await _safe_send_json(websocket, reveal)
+                            await _safe_send_json(
+                                websocket,
+                                {
+                                    "type": "score_update",
+                                    "latest": record.model_dump(),
+                                    "score": score_state.model_dump(),
+                                },
+                            )
+                            verdict_sent_at = time.monotonic()
+                            reaction_seen = False
+                            await send_text_turn(
+                                f"(The student skipped Question {reveal['question_number']} of {reveal['total_in_round']}. "
+                                f"The correct answer is {attempt.correct_answer}. Why: {reveal['explanation']} "
+                                "Do NOT call record_answer and do NOT ask the next question yet. "
+                                "Give the right answer in 1 brief sentence in character, then stop talking.)"
+                            )
+                            continue
+                    await send_text_turn(control_prompt("skip", SessionMode.STUDY, vibe) or "")
+                    continue
+
                 if event_type == "jump_section":
                     reset_idle()
                     idx = int(event.get("section_index", 1))
+                    active_section_idx = idx
+                    # Clear any active section quiz when student explicitly switches chapters
+                    if tracker.active_round and tracker.active_round.scope != "deck":
+                        tracker.active_round = None
+                        await _safe_send_json(websocket, {"type": "quiz_clear"})
+                    prefetch_section_mcqs(deck, idx)
                     updated = await asyncio.to_thread(
                         deck_store.update_progress, deck, current_section_index=idx
                     )
@@ -381,12 +664,13 @@ async def run_voice_quiz_session(
                     if user_text:
                         reset_idle()
                         await send_text_turn(user_text)
-                elif control_prompt(event_type, mode, vibe):
+                elif control_prompt(event_type, SessionMode.STUDY, vibe):
                     if event_type not in ("nudge", "idle_goodbye"):
                         reset_idle()
-                    await send_text_turn(control_prompt(event_type, mode, vibe))
+                    await send_text_turn(control_prompt(event_type, SessionMode.STUDY, vibe) or "")
                 elif event_type == "end":
                     cancel_idle_timer()
+                    quiz_registry.clear(user_id, deck.deck_id)
                     client_closed.set()
                     break
         except WebSocketDisconnect:
@@ -405,10 +689,10 @@ async def run_voice_quiz_session(
     upstream = asyncio.create_task(client_to_gemini())
     sent_ready = False
     max_reconnects = 3
-    attempt = 0
+    attempt_num = 0
 
     try:
-        while not client_closed.is_set() and attempt <= max_reconnects:
+        while not client_closed.is_set() and attempt_num <= max_reconnects:
             try:
                 async with client.aio.live.connect(
                     model=model_name,
@@ -417,8 +701,38 @@ async def run_voice_quiz_session(
                     active_session[0] = live_session
                     if not sent_ready:
                         sent_ready = True
-                        # Ignore initial 1.5s of mic hardware pop so greeting never restarts twice
-                        mic_ready_at = time.monotonic() + 1.5
+                        greeting_started_at = time.monotonic()
+                        mic_ready_at = greeting_started_at + 16.0
+
+                        restored_card = (
+                            tracker.active_round.card_payload()
+                            if tracker.active_round and not tracker.active_round.completed
+                            else None
+                        )
+                        restored_attempts = {
+                            str(sec_k): [a.model_dump() for a in logs]
+                            for sec_k, logs in tracker.attempts_by_section.items()
+                        }
+
+                        if restored_card and tracker.active_round and tracker.active_round.current_question:
+                            rnd = tracker.active_round
+                            q = rnd.current_question
+                            first_prompt = (
+                                f"(The student just reconnected to the call mid-quiz on Question "
+                                f"{rnd.current_index + 1} of {rnd.total}: \"{q.question}\". "
+                                f"[Internal option match map — NEVER read A, B, C, or D aloud: {_format_match_map(q.options)}] "
+                                "Welcome them back in ONE short in-character sentence and tell them their quiz card "
+                                "is back up on screen whenever they're ready to pick. Never read A, B, C, or D.)"
+                            )
+                        else:
+                            first_prompt = opening_prompt(
+                                SessionMode.STUDY,
+                                student_profile,
+                                deck_progress,
+                                vibe=vibe,
+                                past_sessions=past_sessions,
+                            )
+
                         await asyncio.gather(
                             _safe_send_json(
                                 websocket,
@@ -427,24 +741,23 @@ async def run_voice_quiz_session(
                                     "deck_id": deck.deck_id,
                                     "title": deck.title,
                                     "vibe": vibe.value,
-                                    "mode": mode.value,
+                                    "mode": SessionMode.STUDY.value,
                                     "voice": voice,
                                     "model": model_name,
                                     "profile": student_profile.model_dump(),
                                     "progress": deck_progress.model_dump(mode="json"),
                                     "score": score_state.model_dump(),
+                                    "active_quiz": restored_card,
+                                    "quiz_attempts": restored_attempts,
                                 },
                             ),
-                            send_text_turn(
-                                opening_prompt(
-                                    mode,
-                                    student_profile,
-                                    deck_progress,
-                                    vibe=vibe,
-                                    past_sessions=past_sessions,
-                                )
-                            ),
+                            send_text_turn(first_prompt),
                         )
+                    elif tracker.active_round and not tracker.active_round.completed:
+                        # Gemini Live auto-resumed mid-round: re-sync current card to mobile
+                        payload = tracker.active_round.card_payload()
+                        if payload:
+                            await _safe_send_json(websocket, payload)
 
                     while not client_closed.is_set():
                         async for response in live_session.receive():
@@ -458,81 +771,260 @@ async def run_voice_quiz_session(
                             tool_call = getattr(response, "tool_call", None)
                             if tool_call and getattr(tool_call, "function_calls", None):
                                 tool_in_flight = True
+                                is_veko_speaking = True
+                                if idle_stage < 2:
+                                    cancel_idle_timer()
                                 try:
                                     fn_responses: list[types.FunctionResponse] = []
                                     for fc in tool_call.function_calls:
-                                        if fc.name == "record_answer":
+                                        if fc.name == "start_quiz_round":
                                             args = fc.args or {}
-                                            record = AnswerRecord(
-                                                question_id=str(args.get("question_id", "unknown")),
-                                                correct=bool(args.get("correct", False)),
-                                                confidence=str(args.get("confidence", "medium")),
-                                                note=str(args.get("note", "")),
-                                            )
-                                            score_state.history.append(record)
-                                            score_state.answered = len(score_state.history)
-                                            score_state.correct = sum(
-                                                1 for r in score_state.history if r.correct
-                                            )
-                                            score_state.readiness_pct = (
-                                                round((score_state.correct / score_state.answered) * 100)
-                                                if score_state.answered > 0
-                                                else 0
-                                            )
-                                            score_state.verdict = compute_verdict(
-                                                score_state.answered,
-                                                score_state.readiness_pct,
-                                            )
-                                            await _safe_send_json(
-                                                websocket,
-                                                {
-                                                    "type": "score_update",
-                                                    "latest": record.model_dump(),
-                                                    "score": score_state.model_dump(),
-                                                },
-                                            )
+                                            scope = str(args.get("scope", "section")).strip().lower()
+                                            result, _ = await _start_round_for_scope(scope)
                                             fn_responses.append(
                                                 types.FunctionResponse(
                                                     id=fc.id,
                                                     name=fc.name,
-                                                    response={
-                                                        "status": "recorded",
-                                                        "answered": score_state.answered,
-                                                        "correct": score_state.correct,
-                                                        "readiness_pct": score_state.readiness_pct,
-                                                    },
+                                                    response=result,
                                                 )
                                             )
+                                        elif fc.name == "show_quiz_question":
+                                            args = fc.args or {}
+                                            req_qid = str(args.get("question_id", "")).strip()
+                                            rnd = tracker.active_round
+                                            if rnd is None or rnd.completed:
+                                                # Auto-start a section round if model jumped straight here
+                                                await _start_round_for_scope("section")
+                                                rnd = tracker.active_round
+                                            if rnd is None:
+                                                fn_responses.append(
+                                                    types.FunctionResponse(
+                                                        id=fc.id,
+                                                        name=fc.name,
+                                                        response={"status": "error", "message": "No quiz questions available."},
+                                                    )
+                                                )
+                                            elif rnd.pending_advance:
+                                                # Gate: never push next card until previous reaction hits turn_complete
+                                                fn_responses.append(
+                                                    types.FunctionResponse(
+                                                        id=fc.id,
+                                                        name=fc.name,
+                                                        response={
+                                                            "status": "waiting_for_turn_complete",
+                                                            "instruction": (
+                                                                "Finish reacting to the previous answer and stop talking. "
+                                                                "The next card will be pushed automatically."
+                                                            ),
+                                                        },
+                                                    )
+                                                )
+                                            else:
+                                                q = rnd.mark_card_shown(req_qid or None)
+                                                payload = rnd.card_payload(q)
+                                                if q and payload:
+                                                    await _safe_send_json(websocket, payload)
+                                                    fn_responses.append(
+                                                        types.FunctionResponse(
+                                                            id=fc.id,
+                                                            name=fc.name,
+                                                            response={
+                                                                "status": "displayed",
+                                                                "question_id": q.question_id,
+                                                                "question_number": rnd.current_index + 1,
+                                                                "total_in_round": rnd.total,
+                                                                "question": q.question,
+                                                                "options_for_matching_only": {
+                                                                    OPTION_LETTERS[i]: opt
+                                                                    for i, opt in enumerate(q.options[:4])
+                                                                },
+                                                                "speech_rule": (
+                                                                    "Ask ONLY the question naturally and point the student to the card. "
+                                                                    "NEVER read out options A, B, C, or D."
+                                                                ),
+                                                            },
+                                                        )
+                                                    )
+                                                else:
+                                                    fn_responses.append(
+                                                        types.FunctionResponse(
+                                                            id=fc.id,
+                                                            name=fc.name,
+                                                            response={"status": "error", "message": "Question not found in round."},
+                                                        )
+                                                    )
+                                        elif fc.name == "record_answer":
+                                            args = fc.args or {}
+                                            req_qid = str(args.get("question_id", "")).strip()
+                                            rnd = tracker.active_round
+                                            if rnd is not None and not rnd.completed:
+                                                sel_idx = parse_option_letter(args.get("selected_option"))
+                                                graded = rnd.grade(
+                                                    req_qid or None,
+                                                    sel_idx,
+                                                    via="voice",
+                                                    fallback_correct=args.get("correct"),
+                                                    spoken_text=str(args.get("note", "")),
+                                                )
+                                                if graded is None:
+                                                    # Already graded (tap or duplicate call) — ignore!
+                                                    fn_responses.append(
+                                                        types.FunctionResponse(
+                                                            id=fc.id,
+                                                            name=fc.name,
+                                                            response={
+                                                                "status": "already_recorded",
+                                                                "note": "This question was already graded. Do not re-grade.",
+                                                            },
+                                                        )
+                                                    )
+                                                else:
+                                                    attempt, reveal = graded
+                                                    tracker.record_attempt(active_section_idx, attempt)
+                                                    record = _apply_score(
+                                                        attempt.question_id,
+                                                        attempt.correct,
+                                                        confidence=str(args.get("confidence", "medium")),
+                                                        note=attempt.student_answer,
+                                                    )
+                                                    await _safe_send_json(websocket, reveal)
+                                                    await _safe_send_json(
+                                                        websocket,
+                                                        {
+                                                            "type": "score_update",
+                                                            "latest": record.model_dump(),
+                                                            "score": score_state.model_dump(),
+                                                        },
+                                                    )
+                                                    verdict_sent_at = time.monotonic()
+                                                    reaction_seen = False
+                                                    fn_responses.append(
+                                                        types.FunctionResponse(
+                                                            id=fc.id,
+                                                            name=fc.name,
+                                                            response={
+                                                                "status": "recorded",
+                                                                "correct": attempt.correct,
+                                                                "student_answer": attempt.student_answer,
+                                                                "correct_answer": attempt.correct_answer,
+                                                                "explanation": reveal["explanation"],
+                                                                "question_number": reveal["question_number"],
+                                                                "total_in_round": reveal["total_in_round"],
+                                                                "round_correct": reveal["round_correct"],
+                                                                "next_step": (
+                                                                    "React briefly in character (explain why if wrong), "
+                                                                    "then STOP talking so the next card pushes automatically."
+                                                                ),
+                                                            },
+                                                        )
+                                                    )
+                                            else:
+                                                # Non-card verbal check-in (prevent duplicate calls on same id)
+                                                qid = req_qid or f"v_{len(seen_verbal_ids) + 1}"
+                                                if qid in seen_verbal_ids:
+                                                    fn_responses.append(
+                                                        types.FunctionResponse(
+                                                            id=fc.id,
+                                                            name=fc.name,
+                                                            response={"status": "already_recorded"},
+                                                        )
+                                                    )
+                                                else:
+                                                    seen_verbal_ids.add(qid)
+                                                    record = _apply_score(
+                                                        qid,
+                                                        bool(args.get("correct", False)),
+                                                        confidence=str(args.get("confidence", "medium")),
+                                                        note=str(args.get("note", "")),
+                                                    )
+                                                    await _safe_send_json(
+                                                        websocket,
+                                                        {
+                                                            "type": "score_update",
+                                                            "latest": record.model_dump(),
+                                                            "score": score_state.model_dump(),
+                                                        },
+                                                    )
+                                                    fn_responses.append(
+                                                        types.FunctionResponse(
+                                                            id=fc.id,
+                                                            name=fc.name,
+                                                            response={
+                                                                "status": "recorded",
+                                                                "answered": score_state.answered,
+                                                                "correct": score_state.correct,
+                                                                "readiness_pct": score_state.readiness_pct,
+                                                            },
+                                                        )
+                                                    )
                                         elif fc.name == "update_study_progress":
                                             args = fc.args or {}
                                             cur_idx = args.get("current_section_index") or args.get("section_index")
                                             mark_idx = args.get("mark_section_index")
-                                            mark_status = args.get("mark_status")
-                                            updated = await asyncio.to_thread(
-                                                deck_store.update_progress,
-                                                deck,
-                                                current_section_index=int(cur_idx) if cur_idx else None,
-                                                mark_section_index=int(mark_idx) if mark_idx else None,
-                                                mark_status=str(mark_status) if mark_status else None,
-                                            )
-                                            await _safe_send_json(
-                                                websocket,
-                                                {
-                                                    "type": "deck_progress",
-                                                    "progress": updated.model_dump(mode="json"),
-                                                },
-                                            )
-                                            fn_responses.append(
-                                                types.FunctionResponse(
-                                                    id=fc.id,
-                                                    name=fc.name,
-                                                    response={
-                                                        "status": "updated",
-                                                        "current_section": updated.current_section,
-                                                        "completion_pct": updated.completion_pct,
+                                            mark_status = str(args.get("mark_status") or "").strip().lower() or None
+
+                                            # Mastery gate enforcement (60% threshold)
+                                            gate_blocked = False
+                                            if mark_status in ("covered", "mastered"):
+                                                target_sec = int(mark_idx) if mark_idx else active_section_idx
+                                                rnd = tracker.active_round
+                                                active_sec_unfinished = bool(
+                                                    rnd
+                                                    and not rnd.completed
+                                                    and rnd.scope in ("section", "missed")
+                                                    and rnd.section_index == target_sec
+                                                )
+                                                failed_not_retried = (
+                                                    target_sec in tracker.failed_sections
+                                                    and target_sec not in tracker.passed_sections
+                                                )
+                                                if active_sec_unfinished or failed_not_retried:
+                                                    gate_blocked = True
+
+                                            if gate_blocked:
+                                                fn_responses.append(
+                                                    types.FunctionResponse(
+                                                        id=fc.id,
+                                                        name=fc.name,
+                                                        response={
+                                                            "status": "blocked_by_mastery_gate",
+                                                            "reason": (
+                                                                f"Section has not passed the {int(PASS_THRESHOLD * 100)}% mastery quiz yet. "
+                                                                "Do NOT advance yet — re-explain the missed concepts from a fresh angle, "
+                                                                "then call start_quiz_round(scope='missed') to re-quiz the missed questions."
+                                                            ),
+                                                        },
+                                                    )
+                                                )
+                                            else:
+                                                updated = await asyncio.to_thread(
+                                                    deck_store.update_progress,
+                                                    deck,
+                                                    current_section_index=int(cur_idx) if cur_idx else None,
+                                                    mark_section_index=int(mark_idx) if mark_idx else None,
+                                                    mark_status=mark_status,
+                                                )
+                                                if updated.current_section:
+                                                    active_section_idx = updated.current_section
+                                                    prefetch_section_mcqs(deck, active_section_idx)
+                                                await _safe_send_json(
+                                                    websocket,
+                                                    {
+                                                        "type": "deck_progress",
+                                                        "progress": updated.model_dump(mode="json"),
                                                     },
                                                 )
-                                            )
+                                                fn_responses.append(
+                                                    types.FunctionResponse(
+                                                        id=fc.id,
+                                                        name=fc.name,
+                                                        response={
+                                                            "status": "updated",
+                                                            "current_section": updated.current_section,
+                                                            "completion_pct": updated.completion_pct,
+                                                        },
+                                                    )
+                                                )
                                         elif fc.name == "save_student_profile":
                                             args = fc.args or {}
                                             updated = await asyncio.to_thread(
@@ -619,6 +1111,7 @@ async def run_voice_quiz_session(
                                 continue
 
                             if getattr(server_content, "interrupted", False):
+                                is_veko_speaking = False
                                 reset_idle()
                                 await _safe_send_json(websocket, {"type": "interrupted"})
 
@@ -635,6 +1128,13 @@ async def run_voice_quiz_session(
 
                             output_tx = getattr(server_content, "output_transcription", None)
                             if output_tx and getattr(output_tx, "text", None):
+                                is_veko_speaking = True
+                                if (
+                                    tracker.active_round
+                                    and tracker.active_round.pending_advance
+                                    and (time.monotonic() - verdict_sent_at) >= 0.15
+                                ):
+                                    reaction_seen = True
                                 if idle_stage < 2:
                                     cancel_idle_timer()
                                 await _safe_send_json(
@@ -650,27 +1150,123 @@ async def run_voice_quiz_session(
                                 for part in model_turn.parts:
                                     inline_data = getattr(part, "inline_data", None)
                                     if inline_data and inline_data.data:
+                                        is_veko_speaking = True
+                                        if (
+                                            tracker.active_round
+                                            and tracker.active_round.pending_advance
+                                            and (time.monotonic() - verdict_sent_at) >= 0.15
+                                        ):
+                                            reaction_seen = True
+                                        if idle_stage < 2:
+                                            cancel_idle_timer()
                                         await _safe_send_bytes(websocket, inline_data.data)
 
                             if getattr(server_content, "turn_complete", False):
+                                is_veko_speaking = False
                                 await _safe_send_json(websocket, {"type": "turn_complete"})
                                 cancel_idle_timer()
+
+                                # Unlock mic only after the opening greeting finishes + 1.0s AEC buffer drain
+                                if not greeting_done:
+                                    greeting_done = True
+                                    mic_ready_at = time.monotonic() + 1.0
+                                    logger.info(
+                                        "Opening greeting done in %.2fs; mic opens in 1.0s",
+                                        time.monotonic() - greeting_started_at,
+                                    )
+
                                 if idle_stage == 2:
-                                    # Let the client finish playing the goodbye PCM before closing
                                     idle_task[0] = asyncio.create_task(_finish_idle_close(3.5))
-                                else:
-                                    wait_sec = 22.0 if idle_stage == 0 else 18.0
-                                    idle_task[0] = asyncio.create_task(_idle_timeout(wait_sec))
+                                    continue
+
+                                # Advance quiz round strictly after Veko finishes reacting to previous answer
+                                rnd = tracker.active_round
+                                if (
+                                    rnd
+                                    and rnd.pending_advance
+                                    and (reaction_seen or (time.monotonic() - verdict_sent_at) >= 1.5)
+                                ):
+                                    reaction_seen = False
+                                    action, next_q = rnd.advance_on_turn_complete()
+                                    if action == "next" and next_q is not None:
+                                        payload = rnd.card_payload(next_q)
+                                        if payload:
+                                            await _safe_send_json(websocket, payload)
+                                        await send_text_turn(
+                                            f"(Question {rnd.current_index + 1} of {rnd.total} is now on the student's screen: "
+                                            f'"{next_q.question}". '
+                                            f"[Internal option match map — NEVER read A, B, C, or D aloud: {_format_match_map(next_q.options)}] "
+                                            "Ask ONLY this question naturally in character and point them to the card. "
+                                            "NEVER read out A, B, C, or D, then stop talking and wait.)"
+                                        )
+                                        continue
+                                    if action == "finished":
+                                        scope = rnd.scope
+                                        sec_idx = rnd.section_index or active_section_idx
+                                        passed, correct, total, missed = tracker.finalize_active_round()
+                                        pct = round((correct / total) * 100) if total else 0
+                                        await _safe_send_json(
+                                            websocket,
+                                            {
+                                                "type": "quiz_round_complete",
+                                                "scope": scope,
+                                                "section_index": sec_idx,
+                                                "correct": correct,
+                                                "total": total,
+                                                "pct": pct,
+                                                "passed": passed,
+                                            },
+                                        )
+                                        if scope in ("section", "missed") and passed:
+                                            mark_status = "mastered" if pct >= 85 else "covered"
+                                            next_sec = (
+                                                sec_idx + 1
+                                                if deck.sections and sec_idx < len(deck.sections)
+                                                else sec_idx
+                                            )
+                                            await send_text_turn(
+                                                f"(Quiz round COMPLETE — PASSED with {correct}/{total} ({pct}% >= 60%). "
+                                                f"React briefly in character, call update_study_progress with "
+                                                f"mark_section_index={sec_idx}, mark_status='{mark_status}', "
+                                                f"current_section_index={next_sec}, and ask if they're ready to move on.)"
+                                            )
+                                        elif scope in ("section", "missed"):
+                                            missed_notes = "; ".join(
+                                                f"{m.question} -> {m.correct_text}" for m in missed
+                                            )
+                                            await send_text_turn(
+                                                f"(Quiz round COMPLETE — NOT PASSED ({correct}/{total}, {pct}% < 60%). "
+                                                "Do NOT call update_study_progress. React briefly in character, "
+                                                f"re-explain these missed points from a totally fresh angle ({missed_notes}), "
+                                                "and once they follow, call start_quiz_round(scope='missed') to re-quiz ONLY the missed questions.)"
+                                            )
+                                        else:
+                                            missed_notes = "; ".join(m.question for m in missed[:3]) or "none"
+                                            await send_text_turn(
+                                                f"(Full-deck exam quiz COMPLETE: {correct}/{total} ({pct}%). "
+                                                f"Give a punchy in-character verdict, call out weak spots ({missed_notes}), "
+                                                "and ask which section they want to tighten up next.)"
+                                            )
+                                        continue
+
+                                wait_sec = 22.0 if idle_stage == 0 else 18.0
+                                idle_task[0] = asyncio.create_task(_idle_timeout(wait_sec))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 active_session[0] = None
                 tool_in_flight = False
+                is_veko_speaking = False
                 if client_closed.is_set():
                     break
-                attempt += 1
-                if resumption_handle and attempt <= max_reconnects:
-                    logger.warning("Gemini Live dropped (%s); resuming session (%d/%d)...", exc, attempt, max_reconnects)
+                attempt_num += 1
+                if resumption_handle and attempt_num <= max_reconnects:
+                    logger.warning(
+                        "Gemini Live dropped (%s); resuming session (%d/%d)...",
+                        exc,
+                        attempt_num,
+                        max_reconnects,
+                    )
                     await asyncio.sleep(0.35)
                     continue
                 logger.exception("Gemini Live session error")

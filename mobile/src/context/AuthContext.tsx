@@ -4,6 +4,7 @@ import { api, OnboardingPayload, UserProfile } from '@/api/client';
 import { useTheme } from '@/theme/ThemeProvider';
 
 const TOKEN_STORAGE_KEY = 'veko_jwt_token';
+const USER_CACHE_KEY = 'veko_cached_user';
 const PENDING_ONBOARDING_KEY = 'veko_pending_onboarding';
 
 interface AuthContextValue {
@@ -29,19 +30,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [pendingOnboarding, setPendingOnboarding] = useState<OnboardingPayload | null>(null);
   const pendingRef = useRef<OnboardingPayload | null>(null);
+  const sessionGenRef = useRef(0);
   const [initializing, setInitializing] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const cacheUser = useCallback(async (nextUser: UserProfile) => {
+    await SecureStore.setItemAsync(USER_CACHE_KEY, JSON.stringify(nextUser)).catch(() => {});
+  }, []);
+
+  const clearStoredAuth = useCallback(async () => {
+    await SecureStore.deleteItemAsync(TOKEN_STORAGE_KEY).catch(() => {});
+    await SecureStore.deleteItemAsync(USER_CACHE_KEY).catch(() => {});
+  }, []);
 
   const persistSession = useCallback(
     async (nextToken: string, nextUser: UserProfile) => {
       setToken(nextToken);
       setUser(nextUser);
+      setError(null);
       if (nextUser.theme_preference === 'dark' || nextUser.theme_preference === 'paper') {
         setMode(nextUser.theme_preference);
       }
       await SecureStore.setItemAsync(TOKEN_STORAGE_KEY, nextToken).catch(() => {});
+      await cacheUser(nextUser);
     },
-    [setMode]
+    [cacheUser, setMode]
   );
 
   const clearPendingOnboarding = useCallback(async () => {
@@ -72,6 +85,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           onboarding_completed: true,
         });
         setUser(updated);
+        await cacheUser(updated);
         if (updated.theme_preference === 'dark' || updated.theme_preference === 'paper') {
           setMode(updated.theme_preference);
         }
@@ -82,10 +96,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return currentUser;
       }
     },
-    [clearPendingOnboarding, setMode]
+    [cacheUser, clearPendingOnboarding, setMode]
   );
 
   const bootstrap = useCallback(async () => {
+    const gen = ++sessionGenRef.current;
     setInitializing(true);
     setError(null);
     try {
@@ -110,33 +125,67 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      try {
-        const me = await api.getMe(savedToken);
-        // Guest mode is retired: clear any legacy guest token so the user creates a real account
-        if (me.is_guest || !me.email) {
-          await SecureStore.deleteItemAsync(TOKEN_STORAGE_KEY).catch(() => {});
-          setToken(null);
-          setUser(null);
-          return;
-        }
-        await persistSession(savedToken, me);
-        if (pendingRef.current && !me.onboarding_completed) {
-          await flushPendingOnboarding(savedToken, me);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message.toLowerCase() : '';
-        if (msg.includes('401') || msg.includes('invalid') || msg.includes('expired')) {
-          await SecureStore.deleteItemAsync(TOKEN_STORAGE_KEY).catch(() => {});
-          setToken(null);
-          setUser(null);
-        } else {
-          setError(err instanceof Error ? err.message : 'Unable to reach Veko server.');
+      // If we have a cached profile, let the user straight into the app and
+      // verify/refresh /api/me quietly in the background so a 1s DNS blip on
+      // startup never blocks them on an error screen.
+      let cachedUser: UserProfile | null = null;
+      const rawCachedUser = await SecureStore.getItemAsync(USER_CACHE_KEY).catch(() => null);
+      if (rawCachedUser) {
+        try {
+          const parsed = JSON.parse(rawCachedUser) as UserProfile;
+          if (parsed && !parsed.is_guest && parsed.email) {
+            cachedUser = parsed;
+          }
+        } catch {
+          cachedUser = null;
         }
       }
+
+      const syncProfile = async (blocking: boolean) => {
+        try {
+          const me = await api.getMe(savedToken);
+          if (sessionGenRef.current !== gen) return;
+          // Guest mode is retired: clear any legacy guest token so the user creates a real account
+          if (me.is_guest || !me.email) {
+            await clearStoredAuth();
+            setToken(null);
+            setUser(null);
+            return;
+          }
+          await persistSession(savedToken, me);
+          if (pendingRef.current && !me.onboarding_completed) {
+            await flushPendingOnboarding(savedToken, me);
+          }
+        } catch (err) {
+          if (sessionGenRef.current !== gen) return;
+          const msg = err instanceof Error ? err.message.toLowerCase() : '';
+          if (msg.includes('401') || msg.includes('invalid') || msg.includes('expired')) {
+            await clearStoredAuth();
+            setToken(null);
+            setUser(null);
+          } else if (blocking) {
+            setError(
+              err instanceof Error ? err.message : 'Check your internet connection and try again.'
+            );
+          }
+        }
+      };
+
+      if (cachedUser) {
+        setToken(savedToken);
+        setUser(cachedUser);
+        if (cachedUser.theme_preference === 'dark' || cachedUser.theme_preference === 'paper') {
+          setMode(cachedUser.theme_preference);
+        }
+        syncProfile(false);
+        return;
+      }
+
+      await syncProfile(true);
     } finally {
       setInitializing(false);
     }
-  }, [flushPendingOnboarding, persistSession, setMode]);
+  }, [clearStoredAuth, flushPendingOnboarding, persistSession, setMode]);
 
   useEffect(() => {
     bootstrap();
@@ -149,7 +198,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     const me = await api.getMe(token);
     setUser(me);
-  }, [token, bootstrap]);
+    await cacheUser(me);
+  }, [token, bootstrap, cacheUser]);
 
   const savePendingOnboarding = useCallback(
     async (payload: OnboardingPayload) => {
@@ -172,16 +222,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       const updated = await api.updateOnboarding(token, payload);
       setUser(updated);
+      await cacheUser(updated);
       if (updated.theme_preference === 'dark' || updated.theme_preference === 'paper') {
         setMode(updated.theme_preference);
       }
       return updated;
     },
-    [token, savePendingOnboarding, setMode]
+    [token, cacheUser, savePendingOnboarding, setMode]
   );
 
   const login = useCallback(
     async (email: string, password: string) => {
+      sessionGenRef.current += 1;
       const res = await api.login(email, password);
       await persistSession(res.token, res.user);
       return await flushPendingOnboarding(res.token, res.user);
@@ -191,6 +243,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const register = useCallback(
     async (email: string, password: string, name = '') => {
+      sessionGenRef.current += 1;
       const chosenName = name.trim() || pendingRef.current?.name || user?.name || '';
       const res = await api.register(email, password, chosenName);
       await persistSession(res.token, res.user);
@@ -201,6 +254,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loginWithToken = useCallback(
     async (jwtToken: string) => {
+      sessionGenRef.current += 1;
       const me = await api.getMe(jwtToken);
       await persistSession(jwtToken, me);
       return await flushPendingOnboarding(jwtToken, me);
@@ -209,11 +263,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const signOut = useCallback(async () => {
-    await SecureStore.deleteItemAsync(TOKEN_STORAGE_KEY).catch(() => {});
+    sessionGenRef.current += 1;
+    await clearStoredAuth();
     await clearPendingOnboarding();
     setToken(null);
     setUser(null);
-  }, [clearPendingOnboarding]);
+  }, [clearPendingOnboarding, clearStoredAuth]);
 
   const value = useMemo<AuthContextValue>(
     () => ({

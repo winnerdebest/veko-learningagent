@@ -10,8 +10,7 @@ class TutorVibe(str, Enum):
 
 
 class SessionMode(str, Enum):
-    STUDY = "study"  # walk through the material together like a study buddy
-    QUIZ = "quiz"    # rapid-fire exam drill
+    STUDY = "study"  # unified voice study session with built-in objective quiz rounds
 
 
 class KeyConcept(BaseModel):
@@ -51,6 +50,14 @@ class QuizQuestion(BaseModel):
     difficulty: str = Field(
         default="medium",
         description="One of: easy, medium, hard.",
+    )
+    options: list[str] = Field(
+        default_factory=list,
+        description="Optional 4 multiple-choice options when pre-generated.",
+    )
+    correct_index: int | None = Field(
+        default=None,
+        description="0-based index of the correct option when options are present.",
     )
 
 
@@ -205,12 +212,24 @@ class TranscriptTurn(BaseModel):
     text: str = Field(..., min_length=1)
 
 
+class QuizAttemptLog(BaseModel):
+    question_id: str = ""
+    question: str
+    options: list[str] = Field(default_factory=list)
+    student_answer: str = ""
+    correct_answer: str = ""
+    correct: bool = False
+    via: str = "tap"  # "tap" or "voice"
+    time_taken_ms: int = 0
+
+
 class SectionSessionSummarizeRequest(BaseModel):
     section_index: int = Field(..., ge=1)
     section_title: str = ""
     vibe: str = "chill"
     duration_seconds: int = Field(default=0, ge=0)
     transcript: list[TranscriptTurn] = Field(default_factory=list)
+    quiz_log: list[QuizAttemptLog] = Field(default_factory=list)
 
 
 class SectionSessionReport(BaseModel):
@@ -226,4 +245,5 @@ class SectionSessionReport(BaseModel):
     patterns_noticed: list[str] = Field(default_factory=list)
     focus_next: list[str] = Field(default_factory=list)
     transcript: list[TranscriptTurn] = Field(default_factory=list)
+    quiz_log: list[QuizAttemptLog] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

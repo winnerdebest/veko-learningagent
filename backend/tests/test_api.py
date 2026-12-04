@@ -46,14 +46,21 @@ def test_study_prompt_includes_notes_and_human_rules() -> None:
     assert "Glycolysis happens in the cytoplasm." in prompt
     assert "PERSONALIZED, INTERACTIVE STUDY PARTNER" in prompt
     assert "PHASE 1: QUICK OPENING" in prompt
-    assert "PHASE 3: MASTERY GATE BEFORE MOVING ON" in prompt
+    assert "PHASE 3: OBJECTIVE MASTERY QUIZ BEFORE MOVING ON" in prompt
     assert "FINAL REMINDER (applies to every turn)" in prompt
+    assert [m.value for m in SessionMode] == ["study"]
+
+    import app.personas as personas_mod
+
+    assert not hasattr(personas_mod, "QUIZ_MODE_RULES")
 
     from app.personas import control_prompt
 
     for v in (TutorVibe.CHILL, TutorVibe.SAVAGE, TutorVibe.BRAINROT):
         assert control_prompt("nudge", SessionMode.STUDY, v)
         assert control_prompt("idle_goodbye", SessionMode.STUDY, v)
+        card_nudge = control_prompt("nudge", SessionMode.STUDY, v, has_active_quiz=True)
+        assert card_nudge and "tap an option" in card_nudge
     assert control_prompt("nudge", SessionMode.STUDY, TutorVibe.SAVAGE) != control_prompt(
         "nudge", SessionMode.STUDY, TutorVibe.CHILL
     )
@@ -235,3 +242,99 @@ def test_multi_user_deck_isolation() -> None:
         assert client.delete(f"/api/decks/{deck_id}", headers=h2).status_code == 404
     finally:
         assert client.delete(f"/api/decks/{deck_id}", headers=h1).status_code == 200
+
+
+def test_quiz_engine_shuffling_single_grading_and_mastery_gate() -> None:
+    import random
+    from app.models import StudyDeck, StudySection
+    from app.services.quiz_engine import (
+        SessionQuizTracker,
+        build_shuffled_mcq,
+        compute_deck_round_size,
+        compute_section_round_size,
+        parse_option_letter,
+    )
+
+    # 1. Tool schema: show_quiz_question must accept ONLY question_id
+    decls = {d.name: d for d in RECORD_ANSWER_TOOL.function_declarations}
+    assert "show_quiz_question" in decls
+    assert list(decls["show_quiz_question"].parameters.properties.keys()) == ["question_id"]
+
+    # 2. Option letter parsing
+    assert parse_option_letter("B") == 1
+    assert parse_option_letter("option c") == 2
+    assert parse_option_letter(0) == 0
+    assert parse_option_letter("Z") is None
+
+    # 3. Round sizing strictly in backend bounds (2-5 section, 5-8 deck)
+    deck = StudyDeck(
+        deck_id="qdeck",
+        filename="notes.pdf",
+        source_pages=30,
+        title="Neuro",
+        summary=["sum"],
+        sections=[
+            StudySection(title="Tiny", explanation="short", key_points=["a"], page_start=1, page_end=1),
+            StudySection(
+                title="Deep Chapter",
+                explanation="x" * 320,
+                key_points=["a", "b", "c", "d", "e"],
+                page_start=2,
+                page_end=10,
+            ),
+        ],
+    )
+    assert 2 <= compute_section_round_size(deck, 1) <= 5
+    assert compute_section_round_size(deck, 2) == 5
+    assert 5 <= compute_deck_round_size(deck) <= 8
+
+    # 4. Shuffling + single grading lock + 60% mastery gate
+    q1 = build_shuffled_mcq(
+        question_id="s1_q1",
+        section_index=1,
+        question="Where does glycolysis occur?",
+        correct_answer="Cytoplasm",
+        distractors=["Nucleus", "Mitochondria", "Ribosome"],
+        explanation="Glycolysis occurs in the cytoplasm.",
+        rng=random.Random(7),
+    )
+    q2 = build_shuffled_mcq(
+        question_id="s1_q2",
+        section_index=1,
+        question="Primary energy currency?",
+        correct_answer="ATP",
+        distractors=["DNA", "RNA", "H2O"],
+        explanation="ATP stores usable cellular energy.",
+        rng=random.Random(11),
+    )
+    assert q1 is not None and q2 is not None
+    assert q1.options[q1.correct_index] == "Cytoplasm"
+    assert q2.options[q2.correct_index] == "ATP"
+
+    tracker = SessionQuizTracker()
+    rnd = tracker.start_round(scope="section", section_index=1, questions=[q1, q2])
+    rnd.mark_card_shown("s1_q1")
+    assert rnd.is_unanswered_on_screen is True
+
+    # First tap locks & grades; second tap is ignored
+    res1 = rnd.grade("s1_q1", q1.correct_index, via="tap")
+    assert res1 is not None
+    att1, rev1 = res1
+    assert att1.correct is True
+    assert rev1["question_number"] == 1 and rev1["total_in_round"] == 2
+    assert rnd.grade("s1_q1", (q1.correct_index + 1) % 4, via="voice") is None
+
+    # Next card advances only on turn_complete
+    action, next_q = rnd.advance_on_turn_complete()
+    assert action == "next" and next_q is not None and next_q.question_id == "s1_q2"
+
+    # Wrong spoken answer -> 1/2 = 50% < 60% fails mastery gate and records missed question
+    wrong_idx = (q2.correct_index + 1) % 4
+    res2 = rnd.grade("s1_q2", wrong_idx, via="voice")
+    assert res2 is not None and res2[0].correct is False
+    action2, _ = rnd.advance_on_turn_complete()
+    assert action2 == "finished"
+    passed, correct, total, missed = tracker.finalize_active_round()
+    assert passed is False and correct == 1 and total == 2
+    assert [m.question_id for m in missed] == ["s1_q2"]
+    assert 1 in tracker.failed_sections and 1 not in tracker.passed_sections

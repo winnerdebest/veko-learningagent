@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Modal,
   PermissionsAndroid,
   Platform,
@@ -43,12 +44,14 @@ import {
   api,
   API_BASE_URL,
   DeckProgress,
+  QuizAttemptLog,
   SectionSessionReport,
   StudyDeck,
   TranscriptTurn,
   TutorVibe,
 } from '@/api/client';
 import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
+import { ActiveQuizCard, QuizCard } from '@/components/session/QuizCard';
 import { SectionRecapContent } from '@/components/session/SectionRecapSheet';
 import { LiveVisual, VisualCard } from '@/components/session/VisualCard';
 import { GroupedCard } from '@/components/ui/GroupedCard';
@@ -161,6 +164,7 @@ export default function VoiceSessionScreen() {
     verdict: 'Warming Up',
   });
   const [visual, setVisual] = useState<LiveVisual | null>(null);
+  const [quizCard, setQuizCard] = useState<ActiveQuizCard | null>(null);
   const [sectionsOpen, setSectionsOpen] = useState(false);
 
   // Post-session AI Coach Report & Fallback state
@@ -171,13 +175,28 @@ export default function VoiceSessionScreen() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const speakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptsRef = useRef<number>(0);
+  const hasConnectedOnceRef = useRef<boolean>(false);
+  const intentionalCloseRef = useRef<boolean>(false);
+  const statusRef = useRef<'connecting' | 'live' | 'ended' | 'error'>('connecting');
+  const endReasonRef = useRef<'coach' | 'idle' | 'too_short' | 'unavailable' | null>(null);
   const speakerOnRef = useRef<boolean>(true);
   const activeSectionRef = useRef<number>(1);
   const transcriptBySectionRef = useRef<Record<number, TranscriptTurn[]>>({});
+  const quizLogBySectionRef = useRef<Record<number, QuizAttemptLog[]>>({});
   const sectionStartedAtRef = useRef<number>(Date.now());
   const sessionStartedAtRef = useRef<number>(Date.now());
   const pendingVekoTurnRef = useRef<string>('');
   const micLevel = useSharedValue(0);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    endReasonRef.current = endReason;
+  }, [endReason]);
 
   const micRingStyle = useAnimatedStyle(() => ({
     transform: [{ scale: 1 + micLevel.value * 0.4 }],
@@ -212,6 +231,13 @@ export default function VoiceSessionScreen() {
     transcriptBySectionRef.current[secIdx] = nextList;
   }, []);
 
+  const recordQuizAttempt = useCallback((secIdx: number, attempt: QuizAttemptLog) => {
+    if (!attempt?.question_id) return;
+    const prev = quizLogBySectionRef.current[secIdx] || [];
+    if (prev.some((item) => item.question_id === attempt.question_id)) return;
+    quizLogBySectionRef.current[secIdx] = [...prev, attempt];
+  }, []);
+
   const sendEvent = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -221,6 +247,7 @@ export default function VoiceSessionScreen() {
 
   const cleanup = useCallback(async () => {
     if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     try {
       wsRef.current?.close();
     } catch {
@@ -234,9 +261,10 @@ export default function VoiceSessionScreen() {
     (secIdx: number) => {
       if (!token || !id) return;
       const turns = transcriptBySectionRef.current[secIdx] || [];
+      const quizLog = quizLogBySectionRef.current[secIdx] || [];
       const durationSec = Math.round((Date.now() - sectionStartedAtRef.current) / 1000);
       // Preserve tokens: skip summarizing quick sections under 60 seconds
-      if (durationSec < 60 || turns.length < 2) return;
+      if (durationSec < 60 || (turns.length < 2 && quizLog.length === 0)) return;
       const secObj = deck?.sections?.[secIdx - 1];
       api
         .summarizeSectionSession(token, String(id), {
@@ -245,11 +273,28 @@ export default function VoiceSessionScreen() {
           vibe,
           duration_seconds: durationSec,
           transcript: turns,
+          quiz_log: quizLog,
         })
         .catch(() => {});
     },
     [deck?.sections, id, token, vibe]
   );
+
+  // Restore connection & active quiz card automatically when returning from background
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') return;
+      if (intentionalCloseRef.current || endReasonRef.current) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        reconnectAttemptsRef.current = 0;
+        setStatus('connecting');
+        setStatusNote('Reconnecting to Veko...');
+        setSessionKey((k) => k + 1);
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -273,6 +318,7 @@ export default function VoiceSessionScreen() {
             buttonPositive: 'Allow',
           }
         );
+        if (!mounted) return;
         if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
           setStatus('error');
           setStatusNote('Microphone permission was denied. Enable it in Settings to talk to Veko.');
@@ -280,12 +326,11 @@ export default function VoiceSessionScreen() {
         }
       }
 
-      // Open WebSocket immediately in parallel with audio init so Veko greets right away!
+      // Open WebSocket immediately in parallel with audio init (single Study mode)
       const wsBase = API_BASE_URL.replace(/^http/i, 'ws');
       const params = new URLSearchParams({
         deck_id: String(id || ''),
         vibe,
-        mode: 'study',
       });
       if (token) params.set('token', token);
 
@@ -294,17 +339,27 @@ export default function VoiceSessionScreen() {
       wsRef.current = ws;
 
       try {
-        VekoAudio.setSpeakerphone(true);
+        VekoAudio.setSpeakerphone(speakerOnRef.current);
         await VekoAudio.start(16000, 24000);
       } catch (err) {
-        if (!mounted) return;
         try {
           ws.close();
         } catch {
           // ignore
         }
+        if (!mounted) return;
         setStatus('error');
         setStatusNote(err instanceof Error ? err.message : 'Could not start microphone.');
+        return;
+      }
+
+      if (!mounted) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        await VekoAudio.stop().catch(() => {});
         return;
       }
 
@@ -337,19 +392,80 @@ export default function VoiceSessionScreen() {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'ready') {
+            reconnectAttemptsRef.current = 0;
             setStatus('live');
             setStatusNote('Listening');
-            sessionStartedAtRef.current = Date.now();
+            if (!hasConnectedOnceRef.current) {
+              hasConnectedOnceRef.current = true;
+              sessionStartedAtRef.current = Date.now();
+              sectionStartedAtRef.current = Date.now();
+            }
             if (msg.progress) {
               setProgress(msg.progress);
               const cur = msg.progress.current_section || 1;
               activeSectionRef.current = cur;
               setActiveSectionIdx(cur);
-              sectionStartedAtRef.current = Date.now();
             }
             if (msg.score) setScore(msg.score);
+            if (msg.quiz_attempts && typeof msg.quiz_attempts === 'object') {
+              Object.entries(msg.quiz_attempts).forEach(([secKey, list]) => {
+                const secNum = Number(secKey) || 1;
+                if (Array.isArray(list)) {
+                  (list as QuizAttemptLog[]).forEach((att) => recordQuizAttempt(secNum, att));
+                }
+              });
+            }
+            if (msg.active_quiz) {
+              setVisual(null);
+              setQuizCard(msg.active_quiz as ActiveQuizCard);
+            }
+          } else if (msg.type === 'quiz_question') {
+            setVisual(null);
+            setQuizCard(msg as ActiveQuizCard);
+            Haptics.selectionAsync().catch(() => {});
+          } else if (msg.type === 'quiz_reveal') {
+            setQuizCard((prev) => {
+              if (!prev || prev.question_id !== msg.question_id) return prev;
+              return {
+                ...prev,
+                locked: true,
+                round_correct:
+                  typeof msg.round_correct === 'number' ? msg.round_correct : prev.round_correct,
+                reveal: {
+                  selected_index:
+                    msg.selected_index !== undefined ? msg.selected_index : null,
+                  correct_index:
+                    typeof msg.correct_index === 'number'
+                      ? msg.correct_index
+                      : prev.correct_index,
+                  correct: Boolean(msg.correct),
+                  explanation: msg.explanation || prev.explanation,
+                  via: msg.via || 'tap',
+                },
+              };
+            });
+            if (msg.via === 'voice') {
+              Haptics.impactAsync(
+                msg.correct ? Haptics.ImpactFeedbackStyle.Light : Haptics.ImpactFeedbackStyle.Heavy
+              ).catch(() => {});
+            }
+            if (msg.attempt) {
+              const att = msg.attempt as QuizAttemptLog;
+              recordQuizAttempt(activeSectionRef.current, att);
+              if (att.via === 'tap') {
+                appendTurn(
+                  activeSectionRef.current,
+                  'user',
+                  `Quiz answer (${att.correct ? 'Right' : 'Wrong'}): ${att.student_answer}`
+                );
+              }
+            }
+          } else if (msg.type === 'quiz_round_complete' || msg.type === 'quiz_clear') {
+            setQuizCard(null);
           } else if (msg.type === 'session_ended') {
             // Backend cleanly ended the call (e.g. prolonged silence/inactivity)
+            intentionalCloseRef.current = true;
+            setQuizCard(null);
             cleanup().catch(() => {});
             setStatus('ended');
             setEndReason('idle');
@@ -431,14 +547,33 @@ export default function VoiceSessionScreen() {
       };
 
       ws.onerror = () => {
-        if (!mounted) return;
-        setStatus('error');
-        setStatusNote('Lost connection to Veko. Check your internet and try again.');
+        if (!mounted || intentionalCloseRef.current) return;
+        // Let onclose handle auto-reconnect if we were already live
+        if (!hasConnectedOnceRef.current) {
+          setStatus('error');
+          setStatusNote('Lost connection to Veko. Check your internet and try again.');
+        }
       };
 
       ws.onclose = () => {
         if (!mounted) return;
         setVekoSpeaking(false);
+        if (
+          !intentionalCloseRef.current &&
+          !endReasonRef.current &&
+          hasConnectedOnceRef.current &&
+          AppState.currentState === 'active' &&
+          reconnectAttemptsRef.current < 2
+        ) {
+          reconnectAttemptsRef.current += 1;
+          setStatus('connecting');
+          setStatusNote('Reconnecting to Veko...');
+          reconnectTimerRef.current = setTimeout(() => {
+            if (mounted && !intentionalCloseRef.current && !endReasonRef.current) {
+              setSessionKey((k) => k + 1);
+            }
+          }, 1200);
+        }
       };
     };
 
@@ -449,7 +584,7 @@ export default function VoiceSessionScreen() {
       sub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, id, micLevel, sessionKey, token, vibe]);
+  }, [appendTurn, cleanup, id, micLevel, recordQuizAttempt, sessionKey, token, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -472,15 +607,37 @@ export default function VoiceSessionScreen() {
 
   const handleResumeSession = () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    intentionalCloseRef.current = false;
+    hasConnectedOnceRef.current = false;
+    reconnectAttemptsRef.current = 0;
     setEndReason(null);
     setCoachReport(null);
+    setQuizCard(null);
     setStatus('connecting');
     setStatusNote('Connecting to Veko...');
     setSessionKey((k) => k + 1);
   };
 
+  const handleSelectQuizOption = useCallback(
+    (questionId: string, optionIndex: number) => {
+      VekoAudio.flushPlayback();
+      setQuizCard((prev) => {
+        if (!prev || prev.question_id !== questionId || prev.locked) return prev;
+        return { ...prev, locked: true };
+      });
+      sendEvent({
+        type: 'quiz_answer',
+        question_id: questionId,
+        selected_index: optionIndex,
+      });
+    },
+    [sendEvent]
+  );
+
   const handleEndCall = async () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    intentionalCloseRef.current = true;
+    setQuizCard(null);
     // Flush any streaming Veko text into the active section transcript
     if (pendingVekoTurnRef.current.trim()) {
       appendTurn(activeSectionRef.current, 'veko', pendingVekoTurnRef.current);
@@ -491,6 +648,7 @@ export default function VoiceSessionScreen() {
 
     const secIdx = activeSectionRef.current;
     const turns = transcriptBySectionRef.current[secIdx] || [];
+    const quizLog = quizLogBySectionRef.current[secIdx] || [];
     const totalSec = Math.round((Date.now() - sessionStartedAtRef.current) / 1000);
     const sectionSec = Math.round((Date.now() - sectionStartedAtRef.current) / 1000);
 
@@ -500,7 +658,7 @@ export default function VoiceSessionScreen() {
       return;
     }
 
-    if (!token || !id || turns.length === 0) {
+    if (!token || !id || (turns.length === 0 && quizLog.length === 0)) {
       setEndReason('unavailable');
       return;
     }
@@ -515,6 +673,7 @@ export default function VoiceSessionScreen() {
         vibe,
         duration_seconds: Math.max(60, sectionSec),
         transcript: turns,
+        quiz_log: quizLog,
       });
       setCoachReport(report);
     } catch {
@@ -528,10 +687,7 @@ export default function VoiceSessionScreen() {
     Haptics.selectionAsync().catch(() => {});
     VekoAudio.flushPlayback();
     if (type === 'quiz_now') {
-      sendEvent({
-        type: 'text',
-        text: '(The student tapped Quiz Me. Shift immediately into rapid-fire active recall questions on this section.)',
-      });
+      sendEvent({ type: 'quiz_me' });
     } else {
       sendEvent({ type });
     }
@@ -761,7 +917,7 @@ export default function VoiceSessionScreen() {
             />
             <VekoCompanion
               mood={vibe as VekoMood}
-              size={visual ? 90 : 134}
+              size={visual || quizCard ? 86 : 134}
               speaking={vekoSpeaking}
             />
           </View>
@@ -779,19 +935,19 @@ export default function VoiceSessionScreen() {
             </Text>
           </View>
 
-          {!visual ? (
+          {!visual && !quizCard ? (
             <View style={styles.topicBlock}>
               <Text style={[styles.topicTitle, { color: colors.ink }]} numberOfLines={2}>
                 {activeSection?.title || rawTitle || 'Live Study Session'}
               </Text>
               <Text style={[styles.topicHint, { color: colors.inkTertiary }]}>
-                Talk naturally — interrupt anytime or ask Veko to show a page.
+                Talk naturally — interrupt anytime or ask Veko to quiz you.
               </Text>
             </View>
           ) : null}
 
           {/* Optional CC box — OFF by default, shown only if user taps CC */}
-          {captionsOn && vekoCaption ? (
+          {captionsOn && vekoCaption && !quizCard ? (
             <Animated.View
               entering={FadeIn.duration(180)}
               style={[
@@ -807,8 +963,10 @@ export default function VoiceSessionScreen() {
         </View>
       )}
 
-      {/* Slide-Up Visual Card (Mermaid Diagram / Code / Formula / PDF Book Page) */}
-      {visual ? (
+      {/* Slide-Up Objective Quiz Card OR Visual Card (shares the clean center-bottom slot) */}
+      {quizCard ? (
+        <QuizCard card={quizCard} onSelectOption={handleSelectQuizOption} />
+      ) : visual ? (
         <VisualCard visual={visual} token={token} onDismiss={() => setVisual(null)} />
       ) : null}
 

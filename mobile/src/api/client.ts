@@ -175,6 +175,17 @@ export interface TranscriptTurn {
   text: string;
 }
 
+export interface QuizAttemptLog {
+  question_id: string;
+  question: string;
+  options: string[];
+  student_answer: string;
+  correct_answer: string;
+  correct: boolean;
+  via: 'tap' | 'voice' | string;
+  time_taken_ms: number;
+}
+
 export interface SectionSessionReport {
   id: string;
   deck_id: string;
@@ -188,6 +199,7 @@ export interface SectionSessionReport {
   patterns_noticed: string[];
   focus_next: string[];
   transcript: TranscriptTurn[];
+  quiz_log?: QuizAttemptLog[];
   updated_at: string;
 }
 
@@ -197,6 +209,16 @@ export interface SectionSessionSummarizePayload {
   vibe: TutorVibe;
   duration_seconds: number;
   transcript: TranscriptTurn[];
+  quiz_log?: QuizAttemptLog[];
+}
+
+function friendlyNetworkError(err: unknown): Error {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const lower = raw.toLowerCase();
+  if (lower.includes('abort') || lower.includes('timeout') || lower.includes('timed out')) {
+    return new Error('The connection timed out. Check your internet and tap Try Again.');
+  }
+  return new Error('Check your internet connection and try again.');
 }
 
 async function request<T>(
@@ -243,7 +265,7 @@ async function request<T>(
     } catch (err) {
       // Quietly verify /health before showing the offline pill
       verifyReachability().catch(() => {});
-      throw err;
+      throw friendlyNetworkError(err);
     }
   }
 
@@ -353,13 +375,7 @@ async function uploadFormDataOnce(
       verifyReachability().catch(() => {});
       const nativeReason = (xhr.responseText || '').trim();
       console.warn('[Veko Upload XHR Error]', path, nativeReason);
-      reject(
-        new Error(
-          nativeReason && nativeReason.toLowerCase() !== 'timeout'
-            ? `Upload network error: ${nativeReason}`
-            : 'Connection dropped while building your deck. Please try again.'
-        )
-      );
+      reject(new Error('Connection dropped while building your deck. Please try again.'));
     };
 
     xhr.ontimeout = () => {

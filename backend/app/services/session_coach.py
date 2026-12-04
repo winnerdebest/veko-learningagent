@@ -7,7 +7,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.models import StudyDeck, TranscriptTurn
+from app.models import QuizAttemptLog, StudyDeck, TranscriptTurn
 
 logger = logging.getLogger("veko")
 
@@ -63,6 +63,7 @@ async def generate_section_coach_report(
     section_title: str,
     transcript: list[TranscriptTurn],
     vibe: str = "chill",
+    quiz_log: list[QuizAttemptLog] | None = None,
 ) -> _CoachSummaryPayload:
     """Generate a concise, honest, strictly section-scoped AI Coach Overview."""
     sec = (
@@ -71,8 +72,13 @@ async def generate_section_coach_report(
         else None
     )
     resolved_title = section_title or (sec.title if sec else f"Section {section_index}")
+    attempts = quiz_log or []
 
-    if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_") or not transcript:
+    if (
+        not settings.gemini_api_key
+        or settings.gemini_api_key.startswith("your_")
+        or (not transcript and not attempts)
+    ):
         return _fallback_report(resolved_title, transcript)
 
     lines = []
@@ -82,6 +88,18 @@ async def generate_section_coach_report(
         if text:
             lines.append(f"{speaker}: {text}")
     transcript_block = "\n".join(lines)[:12000]
+
+    quiz_lines = []
+    for i, a in enumerate(attempts, start=1):
+        verdict = "RIGHT" if a.correct else "WRONG"
+        secs = round(a.time_taken_ms / 1000, 1) if a.time_taken_ms else 0
+        opts = " | ".join(f"{chr(65 + idx)}) {opt}" for idx, opt in enumerate(a.options[:4]))
+        quiz_lines.append(
+            f"Q{i} [{verdict}, via {a.via}, {secs}s]: {a.question}\n"
+            f"   Options: {opts}\n"
+            f"   Student answered: {a.student_answer} | Correct: {a.correct_answer}"
+        )
+    quiz_block = "\n".join(quiz_lines)[:6000] if quiz_lines else "(no objective quiz cards attempted)"
 
     sec_notes = ""
     if sec:
@@ -94,13 +112,16 @@ Analyze ONLY the student's performance on Section {section_index}: "{resolved_ti
 CRITICAL RULES:
 - Your entire report MUST be strictly about Section {section_index} ("{resolved_title}"). Do NOT summarize other sections.
 - Do NOT repeat everything Veko said. Give a sharp, honest, human coaching analysis.
-- Be specific about what the student actually got RIGHT and what they actually got WRONG or struggled with.
-- In `patterns_noticed`, call out real study habits/behaviors you observed in the transcript (for example: sounding distracted, rushing guesses before thinking, skipping explanations, hesitation, or learning much faster through analogies). Keep it honest, constructive, and human.
+- Be specific about what the student actually got RIGHT and what they actually got WRONG or struggled with (use both the quiz card log and spoken transcript).
+- In `patterns_noticed`, call out real study habits/behaviors you observed (for example: rushing guesses in <3s, hesitating long on definitions, tapping wrong distractors, sounding distracted, or clicking fast with analogies). Keep it honest, constructive, and human.
 - Keep each bullet short (1 sentence max).
 - Tutor vibe during this session was: {vibe}.
 
 SECTION REFERENCE NOTES:
 {sec_notes}
+
+OBJECTIVE QUIZ LOG FOR SECTION {section_index}:
+{quiz_block}
 
 SESSION TRANSCRIPT FOR SECTION {section_index}:
 {transcript_block}

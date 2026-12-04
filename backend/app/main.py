@@ -699,6 +699,7 @@ async def summarize_section_session(
         section_title=sec_title,
         transcript=payload.transcript,
         vibe=payload.vibe,
+        quiz_log=payload.quiz_log,
     )
 
     return section_session_store.save_report(
@@ -714,6 +715,7 @@ async def summarize_section_session(
         patterns_noticed=coach.patterns_noticed,
         focus_next=coach.focus_next,
         transcript=payload.transcript,
+        quiz_log=payload.quiz_log,
     )
 
 
@@ -728,7 +730,6 @@ async def voice_quiz_ws(
     websocket: WebSocket,
     deck_id: str = Query(...),
     vibe: TutorVibe = Query(TutorVibe.CHILL),
-    mode: SessionMode = Query(SessionMode.STUDY),
     model: str | None = Query(None),
     voice: str | None = Query(None),
     token: str | None = Query(None),
@@ -755,7 +756,7 @@ async def voice_quiz_ws(
     if voice and voice not in VOICE_OPTIONS:
         voice = None
 
-    await run_voice_quiz_session(websocket, deck, vibe, mode, model, voice, user_id=user_id)
+    await run_voice_quiz_session(websocket, deck, vibe, SessionMode.STUDY, model, voice, user_id=user_id)
 
 
 @app.get("/test-voice", include_in_schema=False)

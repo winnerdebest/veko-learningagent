@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from app.config import settings
@@ -110,6 +110,7 @@ class SectionSessionRow(Base):
     patterns_noticed_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     focus_next_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     transcript_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    quiz_log_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -128,7 +129,18 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 def init_db(target_engine=None) -> None:
-    Base.metadata.create_all(bind=target_engine or engine)
+    eng = target_engine or engine
+    Base.metadata.create_all(bind=eng)
+    # Safe idempotent migration for existing Postgres/SQLite tables
+    try:
+        cols = {c["name"] for c in inspect(eng).get_columns("section_sessions")}
+        if "quiz_log_json" not in cols:
+            with eng.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE section_sessions ADD COLUMN quiz_log_json TEXT NOT NULL DEFAULT '[]'")
+                )
+    except Exception:
+        pass
 
 
 def get_session() -> Session:
