@@ -338,3 +338,62 @@ def test_quiz_engine_shuffling_single_grading_and_mastery_gate() -> None:
     assert passed is False and correct == 1 and total == 2
     assert [m.question_id for m in missed] == ["s1_q2"]
     assert 1 in tracker.failed_sections and 1 not in tracker.passed_sections
+
+
+def test_section_review_deduplicates_background_and_end_call(monkeypatch, tmp_path) -> None:
+    import asyncio
+    from app.models import StudyDeck, StudySection, TranscriptTurn
+    from app.services import session_coach
+    from app.store import SectionSessionStore, DeckStore
+
+    call_count = 0
+
+    async def fake_generate(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0.05)
+        return session_coach._CoachSummaryPayload(
+            overview="Solid grasp of Chapter 1.",
+            what_went_right=["Explained core rule"],
+            what_went_wrong=[],
+            patterns_noticed=["Steady pace"],
+            focus_next=["Move to Chapter 2"],
+        )
+
+    deck_store_tmp = DeckStore(data_dir=tmp_path)
+    sec_store_tmp = SectionSessionStore(session_factory=deck_store_tmp._session_factory)
+    deck = StudyDeck(
+        deck_id="dedup1",
+        filename="ch.pdf",
+        source_pages=4,
+        title="Test Book",
+        summary=["s"],
+        sections=[StudySection(title="Chapter 1", explanation="e")],
+    )
+    deck_store_tmp.save(deck, user_id="u_dedup")
+
+    monkeypatch.setattr(session_coach, "generate_section_coach_report", fake_generate)
+    monkeypatch.setattr(session_coach, "section_session_store", sec_store_tmp)
+    session_coach._INFLIGHT_SUMMARIES.clear()
+    session_coach._RECENT_SUMMARIES.clear()
+
+    turns = [TranscriptTurn(role="user", text="Answer 1"), TranscriptTurn(role="veko", text="Nice")]
+
+    async def run():
+        r1, r2 = await asyncio.gather(
+            session_coach.summarize_and_save_section_once(
+                user_id="u_dedup", deck=deck, section_index=1, duration_seconds=90, transcript=turns
+            ),
+            session_coach.summarize_and_save_section_once(
+                user_id="u_dedup", deck=deck, section_index=1, duration_seconds=90, transcript=turns
+            ),
+        )
+        r3 = await session_coach.summarize_and_save_section_once(
+            user_id="u_dedup", deck=deck, section_index=1, duration_seconds=90, transcript=turns
+        )
+        return r1, r2, r3
+
+    r1, r2, r3 = asyncio.run(run())
+    assert call_count == 1
+    assert r1.id == r2.id == r3.id
+    assert r1.overview == "Solid grasp of Chapter 1."

@@ -1,13 +1,15 @@
 import asyncio
 import json
 import logging
+import time
 
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.models import QuizAttemptLog, StudyDeck, TranscriptTurn
+from app.models import QuizAttemptLog, SectionSessionReport, StudyDeck, TranscriptTurn
+from app.store import section_session_store
 
 logger = logging.getLogger("veko")
 
@@ -156,3 +158,84 @@ SESSION TRANSCRIPT FOR SECTION {section_index}:
             logger.warning("Section coach summary failed on %s: %s", model_name, exc)
 
     return _fallback_report(resolved_title, transcript)
+
+
+_INFLIGHT_SUMMARIES: dict[tuple[str, str, int], asyncio.Task[SectionSessionReport]] = {}
+_RECENT_SUMMARIES: dict[tuple[str, str, int], tuple[float, int, SectionSessionReport]] = {}
+_DEDUP_WINDOW_SEC = 35.0
+
+
+async def summarize_and_save_section_once(
+    *,
+    user_id: str,
+    deck: StudyDeck,
+    section_index: int,
+    section_title: str = "",
+    vibe: str = "chill",
+    duration_seconds: int = 0,
+    transcript: list[TranscriptTurn] | None = None,
+    quiz_log: list[QuizAttemptLog] | None = None,
+) -> SectionSessionReport:
+    """Generate and persist a section Coach Review, deduplicating in-flight/recent calls.
+
+    Allows gemini_live.py to summarize finished chapters quietly in the background
+    without risking duplicate Gemini token spend when the client ends the call shortly after.
+    """
+    sec_idx = max(1, min(section_index, max(1, len(deck.sections))))
+    resolved_title = section_title.strip() or (
+        deck.sections[sec_idx - 1].title
+        if 1 <= sec_idx <= len(deck.sections)
+        else f"Section {sec_idx}"
+    )
+    turns = list(transcript or [])
+    attempts = list(quiz_log or [])
+    activity_weight = len(turns) + len(attempts) * 2
+    key = (user_id, deck.deck_id, sec_idx)
+
+    # 1. Reuse an already-running background task for this exact section
+    in_flight = _INFLIGHT_SUMMARIES.get(key)
+    if in_flight and not in_flight.done():
+        return await in_flight
+
+    # 2. Reuse a fresh summary generated moments ago if no substantial new turns arrived
+    recent = _RECENT_SUMMARIES.get(key)
+    if recent:
+        ts, prev_weight, prev_report = recent
+        if (time.monotonic() - ts) < _DEDUP_WINDOW_SEC and activity_weight <= prev_weight + 2:
+            return prev_report
+
+    async def _run() -> SectionSessionReport:
+        coach = await generate_section_coach_report(
+            deck=deck,
+            section_index=sec_idx,
+            section_title=resolved_title,
+            transcript=turns,
+            vibe=vibe,
+            quiz_log=attempts,
+        )
+        saved = await asyncio.to_thread(
+            section_session_store.save_report,
+            user_id=user_id,
+            deck_id=deck.deck_id,
+            section_index=sec_idx,
+            section_title=resolved_title,
+            vibe=vibe,
+            duration_seconds=max(0, duration_seconds),
+            overview=coach.overview,
+            what_went_right=coach.what_went_right,
+            what_went_wrong=coach.what_went_wrong,
+            patterns_noticed=coach.patterns_noticed,
+            focus_next=coach.focus_next,
+            transcript=turns,
+            quiz_log=attempts,
+        )
+        _RECENT_SUMMARIES[key] = (time.monotonic(), activity_weight, saved)
+        return saved
+
+    task = asyncio.create_task(_run())
+    _INFLIGHT_SUMMARIES[key] = task
+    try:
+        return await task
+    finally:
+        if _INFLIGHT_SUMMARIES.get(key) is task:
+            _INFLIGHT_SUMMARIES.pop(key, None)

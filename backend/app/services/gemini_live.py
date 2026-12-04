@@ -8,7 +8,7 @@ from google.genai import types
 
 from app.auth import DEFAULT_DEV_USER_ID
 from app.config import settings
-from app.models import AnswerRecord, QuizScoreState, SessionMode, StudyDeck, TutorVibe
+from app.models import AnswerRecord, QuizScoreState, SessionMode, StudyDeck, TranscriptTurn, TutorVibe
 from app.personas import PERSONAS, build_system_instruction, control_prompt, opening_prompt
 from app.services.quiz_engine import (
     OPTION_LETTERS,
@@ -19,6 +19,7 @@ from app.services.quiz_engine import (
     prefetch_section_mcqs,
     quiz_registry,
 )
+from app.services.session_coach import summarize_and_save_section_once
 from app.store import deck_store, profile_store, section_session_store
 
 logger = logging.getLogger("veko.live")
@@ -303,6 +304,99 @@ async def run_voice_quiz_session(
 
     seen_verbal_ids: set[str] = set()
 
+    # Server-side per-section transcript & duration tracking so completed chapters get
+    # their Coach Review generated quietly in the background without disturbing the call.
+    session_started_at = time.monotonic()
+    section_started_at = session_started_at
+    section_durations: dict[int, float] = {}
+    section_transcripts: dict[int, list[TranscriptTurn]] = {}
+    summarized_weights: dict[int, int] = {}
+    bg_review_tasks: set[asyncio.Task] = set()
+    pending_veko_tx = ""
+    client_explicit_end = False
+
+    def _append_section_turn(sec_idx: int, role: str, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        turns = section_transcripts.setdefault(sec_idx, [])
+        if turns and turns[-1].role == role:
+            prev = turns[-1].text
+            merged = clean if (clean.startswith(prev) or len(clean) > len(prev) + 12) else f"{prev} {clean}".strip()
+            turns[-1] = TranscriptTurn(role=role, text=merged)
+        else:
+            turns.append(TranscriptTurn(role=role, text=clean))
+
+    def _flush_veko_tx(sec_idx: int) -> None:
+        nonlocal pending_veko_tx
+        if pending_veko_tx.strip():
+            _append_section_turn(sec_idx, "veko", pending_veko_tx)
+            pending_veko_tx = ""
+
+    def _schedule_bg_section_review(sec_idx: int, *, require_session_min: bool = False) -> None:
+        if sec_idx < 1:
+            return
+        total_elapsed = time.monotonic() - session_started_at
+        if require_session_min and total_elapsed < 60.0:
+            return
+        dur = int(round(section_durations.get(sec_idx, 0.0)))
+        turns = list(section_transcripts.get(sec_idx, []))
+        attempts = list(tracker.attempts_by_section.get(sec_idx, []))
+        weight = len(turns) + len(attempts) * 2
+        if weight == 0 or weight <= summarized_weights.get(sec_idx, 0):
+            return
+        # Require meaningful study on this section (preserves tokens on quick jumps)
+        has_real_study = (dur >= 45 and len(turns) >= 2) or len(attempts) >= 1
+        if not has_real_study:
+            return
+        summarized_weights[sec_idx] = weight
+        sec_title = (
+            deck.sections[sec_idx - 1].title
+            if 1 <= sec_idx <= len(deck.sections)
+            else f"Section {sec_idx}"
+        )
+
+        async def _run() -> None:
+            try:
+                await summarize_and_save_section_once(
+                    user_id=user_id,
+                    deck=deck,
+                    section_index=sec_idx,
+                    section_title=sec_title,
+                    vibe=vibe.value,
+                    duration_seconds=max(60, dur),
+                    transcript=turns,
+                    quiz_log=attempts,
+                )
+                logger.info("Background Coach Review saved for deck=%s sec=%d", deck.deck_id, sec_idx)
+            except Exception as exc:
+                logger.warning("Background Coach Review failed for deck=%s sec=%d: %s", deck.deck_id, sec_idx, exc)
+
+        task = asyncio.create_task(_run())
+        bg_review_tasks.add(task)
+        task.add_done_callback(bg_review_tasks.discard)
+
+    def _transition_section(new_sec: int, *, mark_completed_sec: int | None = None) -> None:
+        nonlocal active_section_idx, section_started_at
+        now = time.monotonic()
+        if new_sec != active_section_idx:
+            prev_sec = active_section_idx
+            _flush_veko_tx(prev_sec)
+            section_durations[prev_sec] = section_durations.get(prev_sec, 0.0) + max(0.0, now - section_started_at)
+            active_section_idx = new_sec
+            section_started_at = now
+            prefetch_section_mcqs(deck, new_sec)
+            _schedule_bg_section_review(prev_sec)
+        if mark_completed_sec and mark_completed_sec != active_section_idx:
+            _schedule_bg_section_review(mark_completed_sec)
+        elif mark_completed_sec and mark_completed_sec == active_section_idx:
+            _flush_veko_tx(mark_completed_sec)
+            section_durations[mark_completed_sec] = section_durations.get(mark_completed_sec, 0.0) + max(
+                0.0, now - section_started_at
+            )
+            section_started_at = now
+            _schedule_bg_section_review(mark_completed_sec)
+
     client = genai.Client(
         api_key=settings.gemini_api_key,
         http_options={"api_version": "v1beta"},
@@ -483,7 +577,7 @@ async def run_voice_quiz_session(
         )
 
     async def client_to_gemini() -> None:
-        nonlocal active_section_idx, verdict_sent_at, reaction_seen
+        nonlocal active_section_idx, verdict_sent_at, reaction_seen, client_explicit_end
         try:
             while not client_closed.is_set():
                 message = await websocket.receive()
@@ -536,6 +630,11 @@ async def run_voice_quiz_session(
                         continue
                     attempt, reveal = graded
                     tracker.record_attempt(active_section_idx, attempt)
+                    _append_section_turn(
+                        active_section_idx,
+                        "user",
+                        f"Quiz answer ({'Right' if attempt.correct else 'Wrong'}): {attempt.student_answer}",
+                    )
                     record = _apply_score(
                         attempt.question_id,
                         attempt.correct,
@@ -640,12 +739,11 @@ async def run_voice_quiz_session(
                 if event_type == "jump_section":
                     reset_idle()
                     idx = int(event.get("section_index", 1))
-                    active_section_idx = idx
                     # Clear any active section quiz when student explicitly switches chapters
                     if tracker.active_round and tracker.active_round.scope != "deck":
                         tracker.active_round = None
                         await _safe_send_json(websocket, {"type": "quiz_clear"})
-                    prefetch_section_mcqs(deck, idx)
+                    _transition_section(idx)
                     updated = await asyncio.to_thread(
                         deck_store.update_progress, deck, current_section_index=idx
                     )
@@ -669,6 +767,7 @@ async def run_voice_quiz_session(
                         reset_idle()
                     await send_text_turn(control_prompt(event_type, SessionMode.STUDY, vibe) or "")
                 elif event_type == "end":
+                    client_explicit_end = True
                     cancel_idle_timer()
                     quiz_registry.clear(user_id, deck.deck_id)
                     client_closed.set()
@@ -1004,9 +1103,18 @@ async def run_voice_quiz_session(
                                                     mark_section_index=int(mark_idx) if mark_idx else None,
                                                     mark_status=mark_status,
                                                 )
+                                                completed_sec = (
+                                                    int(mark_idx)
+                                                    if mark_idx and mark_status in ("covered", "mastered")
+                                                    else None
+                                                )
                                                 if updated.current_section:
-                                                    active_section_idx = updated.current_section
-                                                    prefetch_section_mcqs(deck, active_section_idx)
+                                                    _transition_section(
+                                                        updated.current_section,
+                                                        mark_completed_sec=completed_sec,
+                                                    )
+                                                elif completed_sec:
+                                                    _schedule_bg_section_review(completed_sec)
                                                 await _safe_send_json(
                                                     websocket,
                                                     {
@@ -1112,11 +1220,14 @@ async def run_voice_quiz_session(
 
                             if getattr(server_content, "interrupted", False):
                                 is_veko_speaking = False
+                                _flush_veko_tx(active_section_idx)
                                 reset_idle()
                                 await _safe_send_json(websocket, {"type": "interrupted"})
 
                             input_tx = getattr(server_content, "input_transcription", None)
                             if input_tx and getattr(input_tx, "text", None):
+                                _flush_veko_tx(active_section_idx)
+                                _append_section_turn(active_section_idx, "user", input_tx.text)
                                 reset_idle()
                                 await _safe_send_json(
                                     websocket,
@@ -1129,6 +1240,7 @@ async def run_voice_quiz_session(
                             output_tx = getattr(server_content, "output_transcription", None)
                             if output_tx and getattr(output_tx, "text", None):
                                 is_veko_speaking = True
+                                pending_veko_tx = f"{pending_veko_tx}{output_tx.text}"
                                 if (
                                     tracker.active_round
                                     and tracker.active_round.pending_advance
@@ -1163,6 +1275,7 @@ async def run_voice_quiz_session(
 
                             if getattr(server_content, "turn_complete", False):
                                 is_veko_speaking = False
+                                _flush_veko_tx(active_section_idx)
                                 await _safe_send_json(websocket, {"type": "turn_complete"})
                                 cancel_idle_timer()
 
@@ -1276,6 +1389,21 @@ async def run_voice_quiz_session(
                 )
                 break
     finally:
+        # Flush final section timing & trigger background Coach Reviews for any
+        # studied chapters that haven't been summarized yet (without blocking teardown).
+        _flush_veko_tx(active_section_idx)
+        section_durations[active_section_idx] = section_durations.get(active_section_idx, 0.0) + max(
+            0.0, time.monotonic() - section_started_at
+        )
+        studied_secs = set(section_transcripts.keys()) | set(tracker.attempts_by_section.keys())
+        for sec_k in sorted(studied_secs):
+            # If the user tapped End manually, mobile fetches the active section's review
+            # synchronously for the end screen; backend still guarantees all earlier chapters
+            # (and active chapter on idle-end/disconnect) are saved in the background.
+            if sec_k == active_section_idx and client_explicit_end:
+                continue
+            _schedule_bg_section_review(sec_k, require_session_min=True)
+
         cancel_idle_timer()
         client_closed.set()
         active_session[0] = None

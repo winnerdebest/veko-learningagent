@@ -185,6 +185,8 @@ export default function VoiceSessionScreen() {
   const activeSectionRef = useRef<number>(1);
   const transcriptBySectionRef = useRef<Record<number, TranscriptTurn[]>>({});
   const quizLogBySectionRef = useRef<Record<number, QuizAttemptLog[]>>({});
+  const sectionDurationSecRef = useRef<Record<number, number>>({});
+  const studiedOrderRef = useRef<number[]>([]);
   const sectionStartedAtRef = useRef<number>(Date.now());
   const sessionStartedAtRef = useRef<number>(Date.now());
   const pendingVekoTurnRef = useRef<string>('');
@@ -231,12 +233,19 @@ export default function VoiceSessionScreen() {
     transcriptBySectionRef.current[secIdx] = nextList;
   }, []);
 
+  const markSectionActivity = useCallback((secIdx: number) => {
+    const order = studiedOrderRef.current.filter((n) => n !== secIdx);
+    order.push(secIdx);
+    studiedOrderRef.current = order;
+  }, []);
+
   const recordQuizAttempt = useCallback((secIdx: number, attempt: QuizAttemptLog) => {
     if (!attempt?.question_id) return;
     const prev = quizLogBySectionRef.current[secIdx] || [];
     if (prev.some((item) => item.question_id === attempt.question_id)) return;
     quizLogBySectionRef.current[secIdx] = [...prev, attempt];
-  }, []);
+    markSectionActivity(secIdx);
+  }, [markSectionActivity]);
 
   const sendEvent = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -256,29 +265,6 @@ export default function VoiceSessionScreen() {
     wsRef.current = null;
     await VekoAudio.stop().catch(() => {});
   }, []);
-
-  const saveSectionReportInBackground = useCallback(
-    (secIdx: number) => {
-      if (!token || !id) return;
-      const turns = transcriptBySectionRef.current[secIdx] || [];
-      const quizLog = quizLogBySectionRef.current[secIdx] || [];
-      const durationSec = Math.round((Date.now() - sectionStartedAtRef.current) / 1000);
-      // Preserve tokens: skip summarizing quick sections under 60 seconds
-      if (durationSec < 60 || (turns.length < 2 && quizLog.length === 0)) return;
-      const secObj = deck?.sections?.[secIdx - 1];
-      api
-        .summarizeSectionSession(token, String(id), {
-          section_index: secIdx,
-          section_title: secObj?.title || `Section ${secIdx}`,
-          vibe,
-          duration_seconds: durationSec,
-          transcript: turns,
-          quiz_log: quizLog,
-        })
-        .catch(() => {});
-    },
-    [deck?.sections, id, token, vibe]
-  );
 
   // Restore connection & active quiz card automatically when returning from background
   useEffect(() => {
@@ -517,6 +503,17 @@ export default function VoiceSessionScreen() {
             setProgress(msg.progress);
             const nextSec = msg.progress.current_section || 1;
             if (nextSec !== activeSectionRef.current) {
+              const prevSec = activeSectionRef.current;
+              if (pendingVekoTurnRef.current.trim()) {
+                appendTurn(prevSec, 'veko', pendingVekoTurnRef.current);
+                pendingVekoTurnRef.current = '';
+              }
+              const elapsed = Math.max(0, Math.round((Date.now() - sectionStartedAtRef.current) / 1000));
+              sectionDurationSecRef.current[prevSec] =
+                (sectionDurationSecRef.current[prevSec] || 0) + elapsed;
+              if ((transcriptBySectionRef.current[prevSec]?.length || 0) > 0) {
+                markSectionActivity(prevSec);
+              }
               activeSectionRef.current = nextSec;
               setActiveSectionIdx(nextSec);
               sectionStartedAtRef.current = Date.now();
@@ -584,7 +581,7 @@ export default function VoiceSessionScreen() {
       sub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, id, micLevel, recordQuizAttempt, sessionKey, token, vibe]);
+  }, [appendTurn, cleanup, id, markSectionActivity, micLevel, recordQuizAttempt, sessionKey, token, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -646,17 +643,39 @@ export default function VoiceSessionScreen() {
     sendEvent({ type: 'end' });
     await cleanup();
 
-    const secIdx = activeSectionRef.current;
-    const turns = transcriptBySectionRef.current[secIdx] || [];
-    const quizLog = quizLogBySectionRef.current[secIdx] || [];
+    const currentSec = activeSectionRef.current;
+    const elapsedCurrent = Math.max(0, Math.round((Date.now() - sectionStartedAtRef.current) / 1000));
+    sectionDurationSecRef.current[currentSec] =
+      (sectionDurationSecRef.current[currentSec] || 0) + elapsedCurrent;
+
     const totalSec = Math.round((Date.now() - sessionStartedAtRef.current) / 1000);
-    const sectionSec = Math.round((Date.now() - sectionStartedAtRef.current) / 1000);
 
     // Preserve tokens: skip Coach Review if call lasted under 60 seconds
     if (totalSec < 60) {
       setEndReason('too_short');
       return;
     }
+
+    // Earlier chapters were already reviewed quietly in the background by the backend on
+    // transition. For the end-of-call Coach Review screen, show the active section if it had
+    // real study activity; otherwise fall back to the most recent studied chapter (e.g. Ch 1
+    // when the call ended seconds after moving to Ch 2).
+    const hasActivity = (idx: number) =>
+      (transcriptBySectionRef.current[idx]?.length || 0) >= 2 ||
+      (quizLogBySectionRef.current[idx]?.length || 0) > 0;
+
+    let secIdx = currentSec;
+    if (!hasActivity(currentSec)) {
+      const recentStudied = [...studiedOrderRef.current].reverse().find((idx) => hasActivity(idx));
+      if (recentStudied) {
+        secIdx = recentStudied;
+        setActiveSectionIdx(recentStudied);
+      }
+    }
+
+    const turns = transcriptBySectionRef.current[secIdx] || [];
+    const quizLog = quizLogBySectionRef.current[secIdx] || [];
+    const sectionSec = sectionDurationSecRef.current[secIdx] || totalSec;
 
     if (!token || !id || (turns.length === 0 && quizLog.length === 0)) {
       setEndReason('unavailable');
@@ -697,12 +716,17 @@ export default function VoiceSessionScreen() {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setSectionsOpen(false);
     if (sectionIndex !== activeSectionRef.current) {
-      // Save recap for the section we're leaving if we actually studied it
+      const prevSec = activeSectionRef.current;
       if (pendingVekoTurnRef.current.trim()) {
-        appendTurn(activeSectionRef.current, 'veko', pendingVekoTurnRef.current);
+        appendTurn(prevSec, 'veko', pendingVekoTurnRef.current);
         pendingVekoTurnRef.current = '';
       }
-      saveSectionReportInBackground(activeSectionRef.current);
+      const elapsed = Math.max(0, Math.round((Date.now() - sectionStartedAtRef.current) / 1000));
+      sectionDurationSecRef.current[prevSec] =
+        (sectionDurationSecRef.current[prevSec] || 0) + elapsed;
+      if ((transcriptBySectionRef.current[prevSec]?.length || 0) > 0) {
+        markSectionActivity(prevSec);
+      }
       activeSectionRef.current = sectionIndex;
       setActiveSectionIdx(sectionIndex);
       sectionStartedAtRef.current = Date.now();
