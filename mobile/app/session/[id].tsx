@@ -163,10 +163,11 @@ export default function VoiceSessionScreen() {
   const [visual, setVisual] = useState<LiveVisual | null>(null);
   const [sectionsOpen, setSectionsOpen] = useState(false);
 
-  // Post-session AI Coach Report state
-  const [showSummary, setShowSummary] = useState(false);
+  // Post-session AI Coach Report & Fallback state
+  const [endReason, setEndReason] = useState<'coach' | 'idle' | 'too_short' | 'unavailable' | null>(null);
   const [summarizing, setSummarizing] = useState(false);
   const [coachReport, setCoachReport] = useState<SectionSessionReport | null>(null);
+  const [sessionKey, setSessionKey] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const speakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -174,6 +175,7 @@ export default function VoiceSessionScreen() {
   const activeSectionRef = useRef<number>(1);
   const transcriptBySectionRef = useRef<Record<number, TranscriptTurn[]>>({});
   const sectionStartedAtRef = useRef<number>(Date.now());
+  const sessionStartedAtRef = useRef<number>(Date.now());
   const pendingVekoTurnRef = useRef<string>('');
   const micLevel = useSharedValue(0);
 
@@ -232,12 +234,10 @@ export default function VoiceSessionScreen() {
     (secIdx: number) => {
       if (!token || !id) return;
       const turns = transcriptBySectionRef.current[secIdx] || [];
-      if (turns.length < 2) return;
+      const durationSec = Math.round((Date.now() - sectionStartedAtRef.current) / 1000);
+      // Preserve tokens: skip summarizing quick sections under 60 seconds
+      if (durationSec < 60 || turns.length < 2) return;
       const secObj = deck?.sections?.[secIdx - 1];
-      const durationSec = Math.max(
-        10,
-        Math.round((Date.now() - sectionStartedAtRef.current) / 1000)
-      );
       api
         .summarizeSectionSession(token, String(id), {
           section_index: secIdx,
@@ -339,6 +339,7 @@ export default function VoiceSessionScreen() {
           if (msg.type === 'ready') {
             setStatus('live');
             setStatusNote('Listening');
+            sessionStartedAtRef.current = Date.now();
             if (msg.progress) {
               setProgress(msg.progress);
               const cur = msg.progress.current_section || 1;
@@ -347,7 +348,11 @@ export default function VoiceSessionScreen() {
               sectionStartedAtRef.current = Date.now();
             }
             if (msg.score) setScore(msg.score);
-            ws.send(JSON.stringify({ type: 'start' }));
+          } else if (msg.type === 'session_ended') {
+            // Backend cleanly ended the call (e.g. prolonged silence/inactivity)
+            cleanup().catch(() => {});
+            setStatus('ended');
+            setEndReason('idle');
           } else if (msg.type === 'ai_transcript' && msg.text) {
             const nextText = `${pendingVekoTurnRef.current}${msg.text}`;
             pendingVekoTurnRef.current = nextText;
@@ -444,7 +449,7 @@ export default function VoiceSessionScreen() {
       sub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, id, micLevel, token, vibe]);
+  }, [appendTurn, cleanup, id, micLevel, sessionKey, token, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -465,6 +470,15 @@ export default function VoiceSessionScreen() {
     });
   };
 
+  const handleResumeSession = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    setEndReason(null);
+    setCoachReport(null);
+    setStatus('connecting');
+    setStatusNote('Connecting to Veko...');
+    setSessionKey((k) => k + 1);
+  };
+
   const handleEndCall = async () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     // Flush any streaming Veko text into the active section transcript
@@ -477,33 +491,36 @@ export default function VoiceSessionScreen() {
 
     const secIdx = activeSectionRef.current;
     const turns = transcriptBySectionRef.current[secIdx] || [];
-    if (turns.length === 0 && score.answered === 0) {
-      router.back();
+    const totalSec = Math.round((Date.now() - sessionStartedAtRef.current) / 1000);
+    const sectionSec = Math.round((Date.now() - sectionStartedAtRef.current) / 1000);
+
+    // Preserve tokens: skip Coach Review if call lasted under 60 seconds
+    if (totalSec < 60) {
+      setEndReason('too_short');
       return;
     }
 
-    setShowSummary(true);
-    if (token && id && turns.length > 0) {
-      setSummarizing(true);
-      const secObj = deck?.sections?.[secIdx - 1];
-      const durationSec = Math.max(
-        10,
-        Math.round((Date.now() - sectionStartedAtRef.current) / 1000)
-      );
-      try {
-        const report = await api.summarizeSectionSession(token, String(id), {
-          section_index: secIdx,
-          section_title: secObj?.title || `Section ${secIdx}`,
-          vibe,
-          duration_seconds: durationSec,
-          transcript: turns,
-        });
-        setCoachReport(report);
-      } catch {
-        // Fallback to basic score summary if offline
-      } finally {
-        setSummarizing(false);
-      }
+    if (!token || !id || turns.length === 0) {
+      setEndReason('unavailable');
+      return;
+    }
+
+    setEndReason('coach');
+    setSummarizing(true);
+    const secObj = deck?.sections?.[secIdx - 1];
+    try {
+      const report = await api.summarizeSectionSession(token, String(id), {
+        section_index: secIdx,
+        section_title: secObj?.title || `Section ${secIdx}`,
+        vibe,
+        duration_seconds: Math.max(60, sectionSec),
+        transcript: turns,
+      });
+      setCoachReport(report);
+    } catch {
+      setEndReason('unavailable');
+    } finally {
+      setSummarizing(false);
     }
   };
 
@@ -548,8 +565,73 @@ export default function VoiceSessionScreen() {
     [activeSection?.key_points, vekoCaption]
   );
 
-  // Post-Session AI Coach Overview Screen (strictly scoped to the section studied!)
-  if (showSummary) {
+  // Post-Session Screen: AI Coach Review OR Graceful Fallback (Idle / < 60s / Unavailable)
+  if (endReason) {
+    if (endReason === 'idle' || endReason === 'too_short' || endReason === 'unavailable') {
+      const fallbackCopy =
+        endReason === 'idle'
+          ? {
+              eyebrow: 'SESSION PAUSED FOR INACTIVITY',
+              title: 'Looks like you stepped away',
+              body: `Veko ended the call to save your session. Whenever you’re ready, jump right back into ${activeSection?.title || `Section ${activeSectionIdx}`}.`,
+              primaryLabel: 'Resume Session',
+              showResume: true,
+            }
+          : endReason === 'too_short'
+          ? {
+              eyebrow: 'QUICK CHECK-IN WRAPPED',
+              title: 'No Coach Review yet',
+              body: `Talk with Veko for at least 1 minute to unlock your personalized Coach Review for ${activeSection?.title || `Section ${activeSectionIdx}`}.`,
+              primaryLabel: 'Continue Studying',
+              showResume: true,
+            }
+          : {
+              eyebrow: `SECTION ${activeSectionIdx} SAVED`,
+              title: 'Session progress saved',
+              body: 'Veko couldn’t load your AI Coach Review right now, but your progress on this deck is saved.',
+              primaryLabel: 'Resume Session',
+              showResume: false,
+            };
+
+      return (
+        <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
+          <View style={styles.fallbackWrap}>
+            <VekoCompanion
+              mood={endReason === 'idle' ? 'thinking' : (vibe as VekoMood)}
+              size={104}
+              speaking={false}
+            />
+            <Text style={[styles.verdictEyebrow, { color: colors.accent, marginTop: 14 }]}>
+              {fallbackCopy.eyebrow}
+            </Text>
+            <Text style={[styles.fallbackTitle, { color: colors.ink }]}>
+              {fallbackCopy.title}
+            </Text>
+            <Text style={[styles.fallbackBody, { color: colors.inkSecondary }]}>
+              {fallbackCopy.body}
+            </Text>
+          </View>
+
+          <View style={[styles.summaryFooter, { backgroundColor: colors.bg, borderTopColor: colors.border, gap: 10 }]}>
+            {fallbackCopy.showResume ? (
+              <SpringButton label={fallbackCopy.primaryLabel} onPress={handleResumeSession} />
+            ) : null}
+            <Pressable
+              onPress={() => router.back()}
+              style={[
+                styles.secondaryFooterBtn,
+                { backgroundColor: colors.surfaceSubtle },
+              ]}
+            >
+              <Text style={[styles.secondaryFooterText, { color: colors.ink }]}>
+                Back to Study Desk
+              </Text>
+            </Pressable>
+          </View>
+        </SafeAreaView>
+      );
+    }
+
     return (
       <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
         <ScrollView
@@ -584,16 +666,7 @@ export default function VoiceSessionScreen() {
             </GroupedCard>
           ) : coachReport ? (
             <SectionRecapContent report={coachReport} />
-          ) : (
-            <GroupedCard style={styles.verdictCard}>
-              <Text style={[styles.verdictScoreHeadline, { color: colors.ink }]}>
-                {score.correct} / {score.answered} nailed
-              </Text>
-              <Text style={[styles.verdictScoreSub, { color: colors.inkSecondary }]}>
-                {activeSection?.title || rawTitle || 'Study Deck'} · {progress?.completion_pct || 0}% covered
-              </Text>
-            </GroupedCard>
-          )}
+          ) : null}
         </ScrollView>
 
         <View style={[styles.summaryFooter, { backgroundColor: colors.bg, borderTopColor: colors.border }]}>
@@ -1469,5 +1542,35 @@ const styles = StyleSheet.create({
     paddingTop: 12,
     paddingBottom: 18,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  fallbackWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 30,
+  },
+  fallbackTitle: {
+    fontSize: 25,
+    fontWeight: '700',
+    letterSpacing: -0.6,
+    textAlign: 'center',
+    marginTop: 6,
+  },
+  fallbackBody: {
+    fontSize: 15,
+    lineHeight: 22,
+    textAlign: 'center',
+    marginTop: 8,
+    maxWidth: 310,
+  },
+  secondaryFooterBtn: {
+    height: 50,
+    borderRadius: RADII.lg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  secondaryFooterText: {
+    fontSize: 15.5,
+    fontWeight: '600',
   },
 });

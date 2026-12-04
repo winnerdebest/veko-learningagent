@@ -45,8 +45,18 @@ def test_study_prompt_includes_notes_and_human_rules() -> None:
     prompt = build_system_instruction(deck, TutorVibe.CHILL, SessionMode.STUDY)
     assert "Glycolysis happens in the cytoplasm." in prompt
     assert "PERSONALIZED, INTERACTIVE STUDY PARTNER" in prompt
-    assert "PHASE 1 — QUICK OPENING" in prompt
-    assert "PHASE 3 — MASTERY GATE BEFORE MOVING ON" in prompt
+    assert "PHASE 1: QUICK OPENING" in prompt
+    assert "PHASE 3: MASTERY GATE BEFORE MOVING ON" in prompt
+    assert "FINAL REMINDER (applies to every turn)" in prompt
+
+    from app.personas import control_prompt
+
+    for v in (TutorVibe.CHILL, TutorVibe.SAVAGE, TutorVibe.BRAINROT):
+        assert control_prompt("nudge", SessionMode.STUDY, v)
+        assert control_prompt("idle_goodbye", SessionMode.STUDY, v)
+    assert control_prompt("nudge", SessionMode.STUDY, TutorVibe.SAVAGE) != control_prompt(
+        "nudge", SessionMode.STUDY, TutorVibe.CHILL
+    )
     assert "Great question" in prompt  # listed as a banned phrase
 
 

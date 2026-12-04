@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from fastapi import WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import types
@@ -257,6 +258,60 @@ async def run_voice_quiz_session(
     active_session: list = [None]
     tool_in_flight = False
     resumption_handle: str | None = None
+    mic_ready_at = 0.0
+    idle_task: list[asyncio.Task | None] = [None]
+    idle_stage = 0  # 0 = active, 1 = nudged, 2 = goodbye sent
+
+    def cancel_idle_timer() -> None:
+        t = idle_task[0]
+        if t and not t.done():
+            t.cancel()
+        idle_task[0] = None
+
+    def reset_idle() -> None:
+        nonlocal idle_stage
+        cancel_idle_timer()
+        if idle_stage < 2:
+            idle_stage = 0
+
+    async def _finish_idle_close(delay_sec: float) -> None:
+        try:
+            await asyncio.sleep(delay_sec)
+            if client_closed.is_set():
+                return
+            await _safe_send_json(websocket, {"type": "session_ended", "reason": "idle"})
+            client_closed.set()
+            sess = active_session[0]
+            if sess is not None:
+                try:
+                    await sess.close()
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            pass
+
+    async def _idle_timeout(delay_sec: float) -> None:
+        nonlocal idle_stage
+        try:
+            await asyncio.sleep(delay_sec)
+            if client_closed.is_set() or tool_in_flight or active_session[0] is None:
+                return
+            if idle_stage == 0:
+                idle_stage = 1
+                nudge = control_prompt("nudge", mode, vibe)
+                if nudge:
+                    await send_text_turn(nudge)
+            elif idle_stage == 1:
+                idle_stage = 2
+                goodbye = control_prompt("idle_goodbye", mode, vibe)
+                if goodbye:
+                    await send_text_turn(goodbye)
+                # Safety cap in case turn_complete never arrives
+                idle_task[0] = asyncio.create_task(_finish_idle_close(12.0))
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
 
     async def send_text_turn(text: str) -> None:
         sess = active_session[0]
@@ -279,7 +334,11 @@ async def run_voice_quiz_session(
                 sess = active_session[0]
                 audio_bytes = message.get("bytes")
                 if audio_bytes:
-                    if sess is not None and not tool_in_flight:
+                    if (
+                        sess is not None
+                        and not tool_in_flight
+                        and time.monotonic() >= mic_ready_at
+                    ):
                         await sess.send_realtime_input(
                             audio=types.Blob(
                                 data=audio_bytes,
@@ -302,6 +361,7 @@ async def run_voice_quiz_session(
                 if event_type == "start":
                     continue
                 if event_type == "jump_section":
+                    reset_idle()
                     idx = int(event.get("section_index", 1))
                     updated = await asyncio.to_thread(
                         deck_store.update_progress, deck, current_section_index=idx
@@ -319,10 +379,14 @@ async def run_voice_quiz_session(
                 elif event_type == "text":
                     user_text = (event.get("text") or "").strip()
                     if user_text:
+                        reset_idle()
                         await send_text_turn(user_text)
-                elif control_prompt(event_type, mode):
-                    await send_text_turn(control_prompt(event_type, mode))
+                elif control_prompt(event_type, mode, vibe):
+                    if event_type not in ("nudge", "idle_goodbye"):
+                        reset_idle()
+                    await send_text_turn(control_prompt(event_type, mode, vibe))
                 elif event_type == "end":
+                    cancel_idle_timer()
                     client_closed.set()
                     break
         except WebSocketDisconnect:
@@ -353,6 +417,8 @@ async def run_voice_quiz_session(
                     active_session[0] = live_session
                     if not sent_ready:
                         sent_ready = True
+                        # Ignore initial 1.5s of mic hardware pop so greeting never restarts twice
+                        mic_ready_at = time.monotonic() + 1.5
                         await asyncio.gather(
                             _safe_send_json(
                                 websocket,
@@ -553,10 +619,12 @@ async def run_voice_quiz_session(
                                 continue
 
                             if getattr(server_content, "interrupted", False):
+                                reset_idle()
                                 await _safe_send_json(websocket, {"type": "interrupted"})
 
                             input_tx = getattr(server_content, "input_transcription", None)
                             if input_tx and getattr(input_tx, "text", None):
+                                reset_idle()
                                 await _safe_send_json(
                                     websocket,
                                     {
@@ -567,6 +635,8 @@ async def run_voice_quiz_session(
 
                             output_tx = getattr(server_content, "output_transcription", None)
                             if output_tx and getattr(output_tx, "text", None):
+                                if idle_stage < 2:
+                                    cancel_idle_timer()
                                 await _safe_send_json(
                                     websocket,
                                     {
@@ -584,6 +654,13 @@ async def run_voice_quiz_session(
 
                             if getattr(server_content, "turn_complete", False):
                                 await _safe_send_json(websocket, {"type": "turn_complete"})
+                                cancel_idle_timer()
+                                if idle_stage == 2:
+                                    # Let the client finish playing the goodbye PCM before closing
+                                    idle_task[0] = asyncio.create_task(_finish_idle_close(3.5))
+                                else:
+                                    wait_sec = 22.0 if idle_stage == 0 else 18.0
+                                    idle_task[0] = asyncio.create_task(_idle_timeout(wait_sec))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -603,6 +680,7 @@ async def run_voice_quiz_session(
                 )
                 break
     finally:
+        cancel_idle_timer()
         client_closed.set()
         active_session[0] = None
         upstream.cancel()
