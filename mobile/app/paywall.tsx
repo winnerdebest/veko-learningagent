@@ -10,12 +10,34 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
+import { BlurView } from 'expo-blur';
 import * as Haptics from 'expo-haptics';
 import * as WebBrowser from 'expo-web-browser';
-import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
-import { Check, CheckCircle2, Clock, RefreshCw, X } from 'lucide-react-native';
+import Animated, {
+  Easing,
+  FadeIn,
+  FadeInDown,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withSequence,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
+import {
+  AudioLines,
+  Brain,
+  Check,
+  CheckCircle2,
+  Clock,
+  Flame,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from 'lucide-react-native';
 
 import { TutorVibe } from '@/api/client';
+import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
@@ -25,10 +47,14 @@ import {
   useSubscription,
 } from '@/context/SubscriptionContext';
 import { useTheme } from '@/theme/ThemeProvider';
-import { RADII, SPACING } from '@/theme/tokens';
+import { RADII, SPACING, SPRING_CONFIG } from '@/theme/tokens';
 
 export const PAYWALL_DEV_TOOLS_ENABLED =
   __DEV__ && process.env.EXPO_PUBLIC_PAYWALL_DEV_TOOLS === '1';
+
+const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
+
+const BENEFIT_ICONS = [AudioLines, CheckCircle2, Brain, Flame] as const;
 
 const DEV_PREVIEW_PLANS_1: PaywallPlan[] = [
   {
@@ -70,6 +96,183 @@ const DEV_PREVIEW_PLANS_3: PaywallPlan[] = [
   },
 ];
 
+function formatPerWeekSubline(plan: PaywallPlan): string | null {
+  if (plan.weeksInPeriod <= 1 || plan.price <= 0) return null;
+  const currencyMatch = plan.priceString.match(/^[^0-9.,\s]+/);
+  const symbol = currencyMatch ? currencyMatch[0] : '$';
+  const perWeek = plan.price / plan.weeksInPeriod;
+  return `${symbol}${perWeek.toFixed(2)}/wk equivalent`;
+}
+
+function SkeletonPlanCard() {
+  const { colors } = useTheme();
+  const pulse = useSharedValue(0.45);
+
+  useEffect(() => {
+    pulse.value = withRepeat(
+      withSequence(
+        withTiming(0.92, { duration: 750, easing: Easing.out(Easing.ease) }),
+        withTiming(0.45, { duration: 750, easing: Easing.inOut(Easing.ease) })
+      ),
+      -1,
+      false
+    );
+  }, [pulse]);
+
+  const animStyle = useAnimatedStyle(() => ({ opacity: pulse.value }));
+
+  return (
+    <Animated.View
+      style={[
+        styles.skeletonCard,
+        { backgroundColor: colors.surface, borderColor: colors.border },
+        animStyle,
+      ]}
+    >
+      <View style={styles.skeletonLeft}>
+        <View style={[styles.skelCircle, { backgroundColor: colors.surfaceSubtle }]} />
+        <View style={{ gap: 7, flex: 1 }}>
+          <View style={[styles.skelBarMed, { backgroundColor: colors.surfaceSubtle }]} />
+          <View style={[styles.skelBarShort, { backgroundColor: colors.surfaceSubtle }]} />
+        </View>
+      </View>
+      <View style={{ alignItems: 'flex-end', gap: 6 }}>
+        <View style={[styles.skelPrice, { backgroundColor: colors.surfaceSubtle }]} />
+        <View style={[styles.skelPeriod, { backgroundColor: colors.surfaceSubtle }]} />
+      </View>
+    </Animated.View>
+  );
+}
+
+interface PlanOptionCardProps {
+  plan: PaywallPlan;
+  allPlans: PaywallPlan[];
+  selected: boolean;
+  disabled: boolean;
+  badgeLabel: string | null;
+  badgeAccent: boolean;
+  isSinglePlan: boolean;
+  onSelect: () => void;
+}
+
+function PlanOptionCard({
+  plan,
+  selected,
+  disabled,
+  badgeLabel,
+  badgeAccent,
+  isSinglePlan,
+  onSelect,
+}: PlanOptionCardProps) {
+  const { colors } = useTheme();
+  const scale = useSharedValue(1);
+
+  const pressStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: scale.value }],
+  }));
+
+  const perWeekSub = formatPerWeekSubline(plan);
+  const sublineParts = [plan.introText, perWeekSub].filter(Boolean);
+
+  const a11yLabel = [
+    plan.title,
+    `${plan.priceString} per ${plan.periodLabel}`,
+    plan.introText || '',
+    perWeekSub || '',
+    badgeLabel || '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+
+  return (
+    <AnimatedPressable
+      onPress={onSelect}
+      onPressIn={() => {
+        if (!disabled) scale.value = withSpring(0.98, SPRING_CONFIG);
+      }}
+      onPressOut={() => {
+        scale.value = withSpring(1, SPRING_CONFIG);
+      }}
+      disabled={disabled}
+      accessibilityRole="radio"
+      accessibilityLabel={a11yLabel}
+      accessibilityState={{ selected, disabled }}
+      style={[
+        styles.planCard,
+        isSinglePlan ? styles.planCardSingle : null,
+        {
+          backgroundColor: selected ? colors.accentSoft : colors.surface,
+          borderColor: selected ? colors.accent : colors.borderStrong,
+          borderWidth: selected ? 2 : StyleSheet.hairlineWidth,
+        },
+        pressStyle,
+      ]}
+    >
+      <View style={styles.planLeftCol}>
+        <View
+          style={[
+            styles.radioOuter,
+            {
+              borderColor: selected ? colors.accent : colors.inkTertiary,
+              backgroundColor: selected ? colors.accent : 'transparent',
+            },
+          ]}
+        >
+          {selected ? <Check size={12} color={colors.accentInk} strokeWidth={3} /> : null}
+        </View>
+
+        <View style={styles.planMetaCol}>
+          <View style={styles.planTitleRow}>
+            <Text style={[styles.planTitle, { color: colors.ink }]}>{plan.title}</Text>
+            {badgeLabel ? (
+              <View
+                style={[
+                  styles.planBadge,
+                  {
+                    backgroundColor: badgeAccent ? colors.accent : colors.surfaceSubtle,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.planBadgeText,
+                    { color: badgeAccent ? colors.accentInk : colors.inkSecondary },
+                  ]}
+                >
+                  {badgeLabel}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          {sublineParts.length > 0 ? (
+            <Text
+              style={[
+                styles.planSubline,
+                { color: plan.introText ? colors.accent : colors.inkSecondary },
+              ]}
+            >
+              {sublineParts.join(' · ')}
+            </Text>
+          ) : (
+            <Text style={[styles.planSubline, { color: colors.inkSecondary }]}>
+              Billed every {plan.periodLabel}
+            </Text>
+          )}
+        </View>
+      </View>
+
+      {/* Dominant Apple-compliant recurring billed price on the right */}
+      <View style={styles.planPriceCol}>
+        <Text style={[styles.priceMain, { color: colors.ink }]}>{plan.priceString}</Text>
+        <Text style={[styles.pricePeriod, { color: colors.inkSecondary }]}>
+          / {plan.periodLabel}
+        </Text>
+      </View>
+    </AnimatedPressable>
+  );
+}
+
 export default function PaywallScreen() {
   const router = useRouter();
   const { colors } = useTheme();
@@ -89,7 +292,6 @@ export default function PaywallScreen() {
 
   const source = rawSource || 'settings';
   const vibe = (rawVibe as TutorVibe) || 'chill';
-  const devState = PAYWALL_DEV_TOOLS_ENABLED ? rawDevState || '' : '';
 
   const {
     publicConfig,
@@ -97,6 +299,7 @@ export default function PaywallScreen() {
     plans,
     offeringsState,
     offeringsError,
+    sdkAvailable,
     refreshConfig,
     refreshEntitlement,
     refreshOfferings,
@@ -105,18 +308,30 @@ export default function PaywallScreen() {
     logPaywallEvent,
   } = useSubscription();
 
+  const initialDevState = PAYWALL_DEV_TOOLS_ENABLED
+    ? rawDevState || (!sdkAvailable ? 'three_plans' : '')
+    : '';
+  const [devState, setDevState] = useState<string>(initialDevState);
+
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [purchasing, setPurchasing] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [restoreNote, setRestoreNote] = useState<string | null>(null);
   const [outcomeView, setOutcomeView] = useState<'none' | 'success' | 'pending'>(
-    devState === 'success' ? 'success' : devState === 'pending' ? 'pending' : 'none'
+    initialDevState === 'success' ? 'success' : initialDevState === 'pending' ? 'pending' : 'none'
   );
 
   const viewedLoggedRef = useRef(false);
 
-  // Determine active plans & offerings status (allowing dev preview states when enabled)
+  const applyDevState = (next: string) => {
+    Haptics.selectionAsync().catch(() => {});
+    setDevState(next);
+    setInlineError(null);
+    setRestoreNote(null);
+    setOutcomeView(next === 'success' ? 'success' : next === 'pending' ? 'pending' : 'none');
+  };
+
   const effectiveOfferingsState: 'loading' | 'ready' | 'error' = useMemo(() => {
     if (devState === 'loading') return 'loading';
     if (devState === 'error') return 'error';
@@ -130,7 +345,6 @@ export default function PaywallScreen() {
     return plans;
   }, [devState, plans]);
 
-  // Refresh public config & check for stale entitlement on open
   useEffect(() => {
     if (!viewedLoggedRef.current && !devState) {
       viewedLoggedRef.current = true;
@@ -164,7 +378,7 @@ export default function PaywallScreen() {
     source,
   ]);
 
-  // Auto-dismiss if entitlement became active while mounted (stale state)
+  // Auto-dismiss if user is already entitled (stale navigation guard)
   useEffect(() => {
     if (!devState && entitlement?.entitled && outcomeView === 'none') {
       if (router.canGoBack()) {
@@ -175,7 +389,7 @@ export default function PaywallScreen() {
     }
   }, [devState, entitlement?.entitled, outcomeView, router]);
 
-  // Never pre-select an upsell when multiple plans exist; auto-select only when 1 plan exists
+  // Zero pre-selected upsell when 2+ plans exist; select only when 1 plan exists
   useEffect(() => {
     if (effectivePlans.length === 1) {
       setSelectedProductId(effectivePlans[0].productId);
@@ -244,7 +458,7 @@ export default function PaywallScreen() {
         setPurchasing(false);
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         setOutcomeView('success');
-      }, 650);
+      }, 600);
       return;
     }
 
@@ -262,7 +476,7 @@ export default function PaywallScreen() {
       } else if (res.status === 'error') {
         setInlineError(res.message);
       }
-      // 'cancelled': silently stay on paywall with no error
+      // 'cancelled': silent return to paywall, no error
     } finally {
       setPurchasing(false);
     }
@@ -296,7 +510,7 @@ export default function PaywallScreen() {
     WebBrowser.openBrowserAsync(url).catch(() => {});
   };
 
-  // Config-driven copy (never hardcoded limits or fallback prices)
+  // Config-driven copy (zero hardcoded prices or limits)
   const headline = publicConfig?.paywall_headline || 'Veko Pro';
   const subhead = publicConfig?.paywall_subhead || '';
   const benefits = publicConfig?.paywall_benefits || [];
@@ -316,34 +530,48 @@ export default function PaywallScreen() {
 
   const storeName = Platform.OS === 'ios' ? 'Apple ID' : 'Google Play';
   const settingsName = Platform.OS === 'ios' ? 'iPhone Settings' : 'Google Play Settings';
+  const hasFreeTrial = Boolean(selectedPlan?.introText?.toLowerCase().includes('free trial'));
 
-  // ---- Outcome Views: Purchase Success & Pending (Ask to Buy / Deferred) ----
+  const ctaLabel = !selectedPlan
+    ? 'Select a Plan'
+    : hasFreeTrial
+    ? 'Start Free Trial'
+    : `Continue · ${selectedPlan.priceString}/${selectedPlan.periodLabel}`;
+
+  const billingSummaryLine = !selectedPlan
+    ? 'Choose a plan above to see exact billing details.'
+    : selectedPlan.introText
+    ? `${selectedPlan.introText} · Cancel anytime in ${settingsName}.`
+    : `${selectedPlan.priceString} billed every ${selectedPlan.periodLabel} · Cancel anytime.`;
+
+  // ---- Outcome Views: Purchase Success & Pending (Ask to Buy) ----
   if (outcomeView === 'success') {
     return (
       <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
         <View style={styles.outcomeWrap}>
-          <Animated.View
-            entering={FadeIn.duration(220)}
-            style={[styles.outcomeBadge, { backgroundColor: colors.accentSoft }]}
-          >
-            <CheckCircle2 size={38} color={colors.accent} strokeWidth={2} />
+          <Animated.View entering={FadeIn.duration(220)} style={styles.heroAvatarAnchor}>
+            <View style={[styles.heroHalo, { backgroundColor: colors.accentSoft }]} />
+            <VekoCompanion mood={vibe as VekoMood} size={92} speaking={false} />
           </Animated.View>
-          <Text
-            style={[styles.outcomeTitle, { color: colors.ink }]}
-            accessibilityRole="header"
-          >
-            You’re on Veko Pro
+
+          <View style={[styles.statusBadge, { backgroundColor: colors.accentSoft }]}>
+            <CheckCircle2 size={15} color={colors.accent} strokeWidth={2.5} />
+            <Text style={[styles.statusBadgeText, { color: colors.accent }]}>VEKO PRO ACTIVE</Text>
+          </View>
+
+          <Text style={[styles.outcomeTitle, { color: colors.ink }]} accessibilityRole="header">
+            You’re all set
           </Text>
           <Text style={[styles.outcomeBody, { color: colors.inkSecondary }]}>
             {resumeDeckId
-              ? 'Your subscription is active. Heading right back into your study session.'
-              : 'Your subscription is active and synced across your account.'}
+              ? 'Your subscription is active. Taking you right back into your live study session.'
+              : 'Your Veko Pro subscription is active and synced across your account.'}
           </Text>
           {devState ? (
             <SpringButton
-              label="Done"
-              onPress={dismissToDesk}
-              style={{ marginTop: SPACING.lg, minWidth: 180 }}
+              label="Back to Paywall"
+              onPress={() => applyDevState('three_plans')}
+              style={{ marginTop: SPACING.lg, minWidth: 190 }}
             />
           ) : null}
         </View>
@@ -362,22 +590,19 @@ export default function PaywallScreen() {
             accessibilityLabel="Close"
             style={[styles.closeBtn, { backgroundColor: colors.surfaceSubtle }]}
           >
-            <X size={20} color={colors.ink} strokeWidth={2.2} />
+            <X size={19} color={colors.ink} strokeWidth={2.2} />
           </Pressable>
         </View>
         <View style={styles.outcomeWrap}>
-          <View style={[styles.outcomeBadge, { backgroundColor: colors.surfaceSubtle }]}>
-            <Clock size={34} color={colors.accent} strokeWidth={2} />
+          <View style={[styles.pendingIconWrap, { backgroundColor: colors.surfaceSubtle }]}>
+            <Clock size={30} color={colors.accent} strokeWidth={2} />
           </View>
-          <Text
-            style={[styles.outcomeTitle, { color: colors.ink }]}
-            accessibilityRole="header"
-          >
+          <Text style={[styles.outcomeTitle, { color: colors.ink }]} accessibilityRole="header">
             Awaiting Approval
           </Text>
           <Text style={[styles.outcomeBody, { color: colors.inkSecondary }]}>
-            Your purchase is pending approval (for example, Ask to Buy). Once approved, Veko Pro
-            unlocks automatically — you can keep reviewing your decks and notes in the meantime.
+            Your purchase is waiting for store approval (such as Ask to Buy). Once approved, Veko
+            Pro unlocks automatically — you can keep browsing your decks and notes right now.
           </Text>
           <SpringButton
             label="Back to Study Desk"
@@ -390,18 +615,19 @@ export default function PaywallScreen() {
   }
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
-      {/* Top Bar with 44pt accessible Close (X) button */}
+    <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]} edges={['top']}>
+      {/* Subtle Native iOS Modal Grabber */}
+      <View style={styles.grabberRow}>
+        <View style={[styles.grabber, { backgroundColor: colors.borderStrong }]} />
+      </View>
+
+      {/* Top Navigation Bar: Brand Pill + 44pt Accessible Close (X) */}
       <View style={styles.topBar}>
-        {devState ? (
-          <View style={[styles.devPill, { backgroundColor: colors.surfaceSubtle }]}>
-            <Text style={[styles.devPillText, { color: colors.inkSecondary }]}>
-              DEV · {devState}
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.topSpacer} />
-        )}
+        <View style={[styles.brandPill, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+          <MiniWaveform active color={colors.accent} />
+          <Text style={[styles.brandPillText, { color: colors.ink }]}>VEKO PRO</Text>
+        </View>
+
         <Pressable
           onPress={dismissToDesk}
           accessibilityRole="button"
@@ -409,88 +635,102 @@ export default function PaywallScreen() {
           accessibilityHint="Returns to your Study Desk without subscribing"
           style={[styles.closeBtn, { backgroundColor: colors.surfaceSubtle }]}
         >
-          <X size={20} color={colors.ink} strokeWidth={2.2} />
+          <X size={19} color={colors.ink} strokeWidth={2.3} />
         </Pressable>
       </View>
+
+      {/* Dev-only state preview strip (never rendered in production builds) */}
+      {PAYWALL_DEV_TOOLS_ENABLED ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.devSwitcherRow}
+          style={styles.devSwitcherScroll}
+        >
+          {(['three_plans', 'one_plan', 'loading', 'error', 'pending', 'success'] as const).map(
+            (st) => {
+              const active = devState === st;
+              return (
+                <Pressable
+                  key={st}
+                  onPress={() => applyDevState(st)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Preview paywall state ${st}`}
+                  style={[
+                    styles.devSwitchChip,
+                    {
+                      backgroundColor: active ? colors.accentSoft : colors.surface,
+                      borderColor: active ? colors.accent : colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.devSwitchText,
+                      { color: active ? colors.accent : colors.inkSecondary },
+                    ]}
+                  >
+                    {st}
+                  </Text>
+                </Pressable>
+              );
+            }
+          )}
+        </ScrollView>
+      ) : null}
 
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        {/* Contextual Persona / Upload Opener */}
-        {source === 'trial_end' ? (
-          <Animated.View entering={FadeIn.duration(220)} style={styles.personaWrap}>
-            <VekoCompanion mood={vibe as VekoMood} size={74} speaking={false} />
-            {contextualLine ? (
-              <GroupedCard style={styles.personaBubble}>
-                <Text style={[styles.personaText, { color: colors.ink }]}>{contextualLine}</Text>
-              </GroupedCard>
-            ) : null}
-          </Animated.View>
-        ) : contextualLine ? (
-          <GroupedCard style={styles.contextCard}>
-            <Text style={[styles.contextText, { color: colors.ink }]}>{contextualLine}</Text>
-          </GroupedCard>
-        ) : null}
+        {/* Editorial Hero: Veko Character + Clear Apple Title Hierarchy */}
+        <Animated.View entering={FadeIn.duration(220)} style={styles.heroSection}>
+          <View style={styles.heroAvatarAnchor}>
+            <View style={[styles.heroHalo, { backgroundColor: colors.accentSoft }]} />
+            <VekoCompanion mood={vibe as VekoMood} size={78} speaking={false} />
+          </View>
 
-        {/* Clear iOS Typography Hierarchy */}
-        <View style={styles.headerBlock}>
-          <Text
-            style={[styles.headline, { color: colors.ink }]}
-            accessibilityRole="header"
-          >
+          <Text style={[styles.headline, { color: colors.ink }]} accessibilityRole="header">
             {headline}
           </Text>
+
           {subhead ? (
             <Text style={[styles.subhead, { color: colors.inkSecondary }]}>{subhead}</Text>
           ) : null}
-          {limitLine ? (
-            <View style={[styles.limitPill, { backgroundColor: colors.accentSoft }]}>
-              <Text style={[styles.limitPillText, { color: colors.accent }]}>{limitLine}</Text>
+
+          {contextualLine ? (
+            <View
+              style={[
+                styles.contextBubble,
+                { backgroundColor: colors.surface, borderColor: colors.border },
+              ]}
+            >
+              <Text style={[styles.contextBubbleText, { color: colors.ink }]}>
+                {source === 'trial_end' ? `“${contextualLine}”` : contextualLine}
+              </Text>
             </View>
           ) : null}
-        </View>
+        </Animated.View>
 
-        {/* Config-driven Benefits */}
-        {benefits.length > 0 ? (
-          <GroupedCard style={styles.benefitsCard}>
-            <View style={styles.benefitsList}>
-              {benefits.map((item, idx) => (
-                <View key={idx} style={styles.benefitRow}>
-                  <View style={[styles.checkDot, { backgroundColor: colors.accentSoft }]}>
-                    <Check size={13} color={colors.accent} strokeWidth={2.8} />
-                  </View>
-                  <Text style={[styles.benefitText, { color: colors.ink }]}>{item}</Text>
-                </View>
-              ))}
-            </View>
-          </GroupedCard>
-        ) : null}
+        {/* Plan Selector Section (Put High Up So Pricing Is Clear Without Endless Scrolling) */}
+        <View style={styles.sectionBlock} accessibilityRole="radiogroup">
+          <Text style={[styles.sectionEyebrow, { color: colors.inkTertiary }]}>
+            CHOOSE YOUR PLAN
+          </Text>
 
-        {/* Adaptive Plan Cards (1, 2, or 3 plans from RevenueCat offerings) */}
-        <View style={styles.plansSection} accessibilityRole="radiogroup">
           {effectiveOfferingsState === 'loading' ? (
-            <View style={styles.skeletonStack} accessibilityLabel="Loading subscription plans">
-              {[0, 1].map((i) => (
-                <View
-                  key={i}
-                  style={[
-                    styles.skeletonCard,
-                    { backgroundColor: colors.surface, borderColor: colors.border },
-                  ]}
-                >
-                  <View style={[styles.skelLineShort, { backgroundColor: colors.surfaceSubtle }]} />
-                  <View style={[styles.skelLineWide, { backgroundColor: colors.surfaceSubtle }]} />
-                </View>
-              ))}
+            <View style={styles.planList} accessibilityLabel="Loading subscription plans">
+              <SkeletonPlanCard />
+              <SkeletonPlanCard />
             </View>
           ) : effectiveOfferingsState === 'error' ? (
             <GroupedCard style={styles.errorCard}>
               <Text style={[styles.errorTitle, { color: colors.ink }]}>
-                Couldn’t load plans right now
+                Plans couldn’t load right now
               </Text>
               <Text style={[styles.errorBody, { color: colors.inkSecondary }]}>
-                {offeringsError || 'Check your connection and try again to see live store pricing.'}
+                {offeringsError ||
+                  'Check your internet connection and tap Try Again to load live store pricing.'}
               </Text>
               <Pressable
                 onPress={() => {
@@ -513,96 +753,25 @@ export default function PaywallScreen() {
                 const savingsPct = computeSavingsPercent(plan, effectivePlans);
                 const badgeLabel =
                   configBadge?.label || (savingsPct ? `Save ${savingsPct}%` : null);
-                const badgeIsAccent =
-                  configBadge ? configBadge.style === 'accent' : Boolean(savingsPct);
-
-                const a11yLabel = [
-                  plan.title,
-                  `${plan.priceString} per ${plan.periodLabel}`,
-                  plan.introText || '',
-                  badgeLabel || '',
-                ]
-                  .filter(Boolean)
-                  .join(', ');
+                const badgeAccent = configBadge
+                  ? configBadge.style === 'accent'
+                  : Boolean(savingsPct);
 
                 return (
                   <Animated.View
                     key={plan.productId || plan.id}
                     entering={FadeInDown.delay(idx * 45).duration(220)}
                   >
-                    <Pressable
-                      onPress={() => handleSelectPlan(plan)}
+                    <PlanOptionCard
+                      plan={plan}
+                      allPlans={effectivePlans}
+                      selected={isSelected}
                       disabled={purchasing}
-                      accessibilityRole="radio"
-                      accessibilityLabel={a11yLabel}
-                      accessibilityState={{ selected: isSelected, disabled: purchasing }}
-                      style={[
-                        styles.planCard,
-                        {
-                          backgroundColor: isSelected ? colors.accentSoft : colors.surface,
-                          borderColor: isSelected ? colors.accent : colors.borderStrong,
-                          borderWidth: isSelected ? 2 : StyleSheet.hairlineWidth,
-                        },
-                      ]}
-                    >
-                      <View style={styles.planTopRow}>
-                        <View style={styles.planTitleRow}>
-                          <View
-                            style={[
-                              styles.radioOuter,
-                              {
-                                borderColor: isSelected ? colors.accent : colors.inkTertiary,
-                                backgroundColor: isSelected ? colors.accent : 'transparent',
-                              },
-                            ]}
-                          >
-                            {isSelected ? (
-                              <Check size={12} color={colors.accentInk} strokeWidth={3} />
-                            ) : null}
-                          </View>
-                          <Text style={[styles.planTitle, { color: colors.ink }]}>
-                            {plan.title}
-                          </Text>
-                        </View>
-
-                        {badgeLabel ? (
-                          <View
-                            style={[
-                              styles.planBadge,
-                              {
-                                backgroundColor: badgeIsAccent
-                                  ? colors.accent
-                                  : colors.surfaceSubtle,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.planBadgeText,
-                                { color: badgeIsAccent ? colors.accentInk : colors.inkSecondary },
-                              ]}
-                            >
-                              {badgeLabel}
-                            </Text>
-                          </View>
-                        ) : null}
-                      </View>
-
-                      <View style={styles.priceRow}>
-                        <Text style={[styles.priceMain, { color: colors.ink }]}>
-                          {plan.priceString}
-                        </Text>
-                        <Text style={[styles.pricePeriod, { color: colors.inkSecondary }]}>
-                          / {plan.periodLabel}
-                        </Text>
-                      </View>
-
-                      {plan.introText ? (
-                        <Text style={[styles.introTerms, { color: colors.accent }]}>
-                          {plan.introText}
-                        </Text>
-                      ) : null}
-                    </Pressable>
+                      badgeLabel={badgeLabel}
+                      badgeAccent={badgeAccent}
+                      isSinglePlan={effectivePlans.length === 1}
+                      onSelect={() => handleSelectPlan(plan)}
+                    />
                   </Animated.View>
                 );
               })}
@@ -610,7 +779,7 @@ export default function PaywallScreen() {
           )}
         </View>
 
-        {/* Inline error or restore status */}
+        {/* Inline Error or Restore Notice */}
         {inlineError ? (
           <View
             style={[
@@ -635,13 +804,107 @@ export default function PaywallScreen() {
           </View>
         ) : null}
 
-        {/* Apple Review Legal Disclosure & Links (all >= 44pt tap targets) */}
-        <View style={styles.legalBlock}>
-          <Text style={[styles.disclosureText, { color: colors.inkTertiary }]}>
-            Payment will be charged to your {storeName} account at confirmation of purchase.
-            Subscriptions renew automatically unless cancelled at least 24 hours before the end of
-            the current period. Manage or cancel anytime in {settingsName}.
+        {/* What You Get — Native Apple Inset Grouped Card */}
+        {benefits.length > 0 || limitLine ? (
+          <View style={styles.sectionBlock}>
+            <Text style={[styles.sectionEyebrow, { color: colors.inkTertiary }]}>
+              WHAT’S INCLUDED
+            </Text>
+            <GroupedCard padded={false}>
+              {benefits.map((item, idx) => {
+                const IconComp = BENEFIT_ICONS[idx % BENEFIT_ICONS.length];
+                return (
+                  <View key={idx}>
+                    <View style={styles.benefitRow}>
+                      <View style={[styles.benefitIconBox, { backgroundColor: colors.accentSoft }]}>
+                        <IconComp size={16} color={colors.accent} strokeWidth={2.1} />
+                      </View>
+                      <Text style={[styles.benefitText, { color: colors.ink }]}>{item}</Text>
+                    </View>
+                    {idx < benefits.length - 1 ? (
+                      <View style={[styles.insetDivider, { backgroundColor: colors.border }]} />
+                    ) : null}
+                  </View>
+                );
+              })}
+
+              {/* Calm, Honest Allowance Footer Strip inside the Included Card */}
+              {limitLine ? (
+                <View
+                  style={[
+                    styles.allowanceStrip,
+                    {
+                      backgroundColor: colors.accentSoft,
+                      borderTopColor: colors.border,
+                    },
+                  ]}
+                >
+                  <ShieldCheck size={16} color={colors.accent} strokeWidth={2.2} />
+                  <View style={styles.allowanceTextCol}>
+                    <Text style={[styles.allowanceTitle, { color: colors.ink }]}>{limitLine}</Text>
+                    <Text style={[styles.allowanceSub, { color: colors.inkSecondary }]}>
+                      Includes Chill, Savage & Brainrot vibes, live diagrams, PDF zoom, and quizzes.
+                    </Text>
+                  </View>
+                </View>
+              ) : null}
+            </GroupedCard>
+          </View>
+        ) : null}
+
+        {/* Plain-English Fine Print (Honest, Scannable, Apple Review Compliant) */}
+        <View style={styles.finePrintSection}>
+          <Text style={[styles.sectionEyebrow, { color: colors.inkTertiary }]}>
+            GOOD TO KNOW
           </Text>
+          <GroupedCard style={styles.finePrintCard}>
+            <View style={styles.finePrintRow}>
+              <Text style={[styles.finePrintLabel, { color: colors.ink }]}>Transparent billing</Text>
+              <Text style={[styles.finePrintBody, { color: colors.inkSecondary }]}>
+                Payment is charged to your {storeName} account at confirmation. Any free trial shown
+                on a plan converts to the billed price above unless cancelled at least 24 hours
+                before the trial ends.
+              </Text>
+            </View>
+            <View style={[styles.fullDivider, { backgroundColor: colors.border }]} />
+            <View style={styles.finePrintRow}>
+              <Text style={[styles.finePrintLabel, { color: colors.ink }]}>Cancel anytime</Text>
+              <Text style={[styles.finePrintBody, { color: colors.inkSecondary }]}>
+                Subscriptions renew automatically at the same rate unless turned off at least 24
+                hours before renewal. You can manage or cancel anytime in {settingsName}.
+              </Text>
+            </View>
+          </GroupedCard>
+        </View>
+      </ScrollView>
+
+      {/* Translucent Frosted-Glass Apple Checkout Dock */}
+      <View style={[styles.dockOuter, { borderTopColor: colors.border }]}>
+        <BlurView intensity={85} tint={colors.blurTint} style={StyleSheet.absoluteFill} />
+        <View
+          style={[
+            styles.dockInner,
+            {
+              backgroundColor:
+                colors.mode === 'dark' ? 'rgba(18, 18, 20, 0.72)' : 'rgba(242, 242, 247, 0.78)',
+            },
+          ]}
+        >
+          <Text style={[styles.dockSummary, { color: colors.inkSecondary }]}>
+            {billingSummaryLine}
+          </Text>
+
+          <SpringButton
+            label={ctaLabel}
+            accessibilityLabel={
+              selectedPlan
+                ? `${ctaLabel} for ${selectedPlan.title} plan`
+                : 'Select a subscription plan first'
+            }
+            onPress={handleContinue}
+            disabled={!selectedPlan || effectiveOfferingsState !== 'ready'}
+            loading={purchasing}
+          />
 
           <View style={styles.legalLinksRow}>
             <Pressable
@@ -683,25 +946,6 @@ export default function PaywallScreen() {
             ) : null}
           </View>
         </View>
-      </ScrollView>
-
-      {/* Sticky Footer with Single Primary CTA */}
-      <View style={[styles.footer, { backgroundColor: colors.bg, borderTopColor: colors.border }]}>
-        <SpringButton
-          label={
-            selectedPlan
-              ? `Continue · ${selectedPlan.priceString}/${selectedPlan.periodLabel}`
-              : 'Select a Plan'
-          }
-          accessibilityLabel={
-            selectedPlan
-              ? `Continue with ${selectedPlan.title} plan for ${selectedPlan.priceString} per ${selectedPlan.periodLabel}`
-              : 'Select a subscription plan first'
-          }
-          onPress={handleContinue}
-          disabled={!selectedPlan || effectiveOfferingsState !== 'ready'}
-          loading={purchasing}
-        />
       </View>
     </SafeAreaView>
   );
@@ -709,17 +953,40 @@ export default function PaywallScreen() {
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
+  grabberRow: {
+    alignItems: 'center',
+    paddingTop: 8,
+    paddingBottom: 2,
+  },
+  grabber: {
+    width: 36,
+    height: 4.5,
+    borderRadius: 3,
+  },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: SPACING.md,
-    paddingTop: SPACING.xs,
-    paddingBottom: SPACING.xs,
+    paddingVertical: 4,
   },
   topSpacer: {
     width: 44,
     height: 44,
+  },
+  brandPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: RADII.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  brandPillText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    letterSpacing: 0.8,
   },
   closeBtn: {
     width: 44,
@@ -728,114 +995,110 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  devPill: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: RADII.pill,
+  devSwitcherScroll: {
+    flexGrow: 0,
+    marginBottom: 4,
   },
-  devPillText: {
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.4,
+  devSwitcherRow: {
+    paddingHorizontal: SPACING.md,
+    gap: 7,
+  },
+  devSwitchChip: {
+    minHeight: 32,
+    paddingHorizontal: 11,
+    borderRadius: RADII.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  devSwitchText: {
+    fontSize: 11.5,
+    fontWeight: '600',
   },
   scrollContent: {
-    paddingHorizontal: SPACING.lg,
-    paddingBottom: SPACING.xl,
-    gap: SPACING.md,
+    paddingHorizontal: SPACING.md + 2,
+    paddingTop: 4,
+    paddingBottom: 24,
+    gap: 20,
   },
-  personaWrap: {
+
+  // Editorial Hero
+  heroSection: {
     alignItems: 'center',
-    gap: SPACING.sm,
+    paddingTop: 4,
+    gap: 8,
   },
-  personaBubble: {
+  heroAvatarAnchor: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 2,
+  },
+  heroHalo: {
+    position: 'absolute',
+    width: 96,
+    height: 96,
+    borderRadius: 48,
+  },
+  headline: {
+    fontSize: 27,
+    fontWeight: '700',
+    letterSpacing: -0.7,
+    lineHeight: 33,
+    textAlign: 'center',
+  },
+  subhead: {
+    fontSize: 15.5,
+    lineHeight: 21.5,
+    textAlign: 'center',
+    paddingHorizontal: 8,
+  },
+  contextBubble: {
     width: '100%',
-    padding: 14,
+    marginTop: 6,
+    paddingHorizontal: 15,
+    paddingVertical: 12,
+    borderRadius: RADII.lg,
+    borderWidth: StyleSheet.hairlineWidth,
   },
-  personaText: {
-    fontSize: 15,
-    lineHeight: 21,
+  contextBubbleText: {
+    fontSize: 14,
+    lineHeight: 20,
     textAlign: 'center',
     fontWeight: '500',
   },
-  contextCard: {
-    padding: 14,
-  },
-  contextText: {
-    fontSize: 14.5,
-    lineHeight: 20,
-    fontWeight: '500',
-  },
-  headerBlock: {
+
+  // Sections
+  sectionBlock: {
     gap: 8,
   },
-  headline: {
-    fontSize: 28,
-    fontWeight: '700',
-    letterSpacing: -0.6,
-    lineHeight: 34,
-  },
-  subhead: {
-    fontSize: 16,
-    lineHeight: 22,
-  },
-  limitPill: {
-    alignSelf: 'flex-start',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: RADII.pill,
-    marginTop: 2,
-  },
-  limitPillText: {
-    fontSize: 13,
+  sectionEyebrow: {
+    fontSize: 11.5,
     fontWeight: '600',
+    letterSpacing: 0.7,
+    marginLeft: 4,
   },
-  benefitsCard: {
-    padding: 16,
-  },
-  benefitsList: {
-    gap: 11,
-  },
-  benefitRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-  },
-  checkDot: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 1,
-  },
-  benefitText: {
-    flex: 1,
-    fontSize: 15,
-    lineHeight: 21,
-  },
-  plansSection: {
-    marginTop: 2,
-  },
+
+  // Plan Cards
   planList: {
     gap: 10,
   },
   planCard: {
-    borderRadius: RADII.lg,
-    paddingHorizontal: 16,
-    paddingVertical: 15,
-    minHeight: 76,
-    gap: 6,
-  },
-  planTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 10,
+    borderRadius: RADII.lg,
+    paddingHorizontal: 15,
+    paddingVertical: 15,
+    minHeight: 74,
+    gap: 12,
   },
-  planTitleRow: {
+  planCardSingle: {
+    paddingVertical: 18,
+  },
+  planLeftCol: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 12,
     flex: 1,
   },
   radioOuter: {
@@ -846,59 +1109,97 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  planMetaCol: {
+    flex: 1,
+    gap: 3,
+  },
+  planTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
   planTitle: {
-    fontSize: 16,
+    fontSize: 16.5,
     fontWeight: '600',
+    letterSpacing: -0.25,
   },
   planBadge: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
     borderRadius: RADII.pill,
   },
   planBadgeText: {
-    fontSize: 11.5,
+    fontSize: 11,
     fontWeight: '700',
+    letterSpacing: 0.1,
   },
-  priceRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    gap: 5,
-    paddingLeft: 32,
-  },
-  priceMain: {
-    fontSize: 24,
-    fontWeight: '700',
-    letterSpacing: -0.5,
-  },
-  pricePeriod: {
-    fontSize: 15,
+  planSubline: {
+    fontSize: 12.5,
+    lineHeight: 17,
     fontWeight: '500',
   },
-  introTerms: {
-    fontSize: 13.5,
-    fontWeight: '600',
-    paddingLeft: 32,
+  planPriceCol: {
+    alignItems: 'flex-end',
+    justifyContent: 'center',
   },
-  skeletonStack: {
-    gap: 10,
+  priceMain: {
+    fontSize: 21,
+    fontWeight: '700',
+    letterSpacing: -0.5,
+    fontVariant: ['tabular-nums'],
   },
+  pricePeriod: {
+    fontSize: 12.5,
+    fontWeight: '500',
+    marginTop: 1,
+  },
+
+  // Skeleton
   skeletonCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     borderRadius: RADII.lg,
     borderWidth: StyleSheet.hairlineWidth,
-    padding: 18,
-    minHeight: 82,
-    gap: 10,
+    paddingHorizontal: 15,
+    paddingVertical: 17,
+    minHeight: 74,
+    gap: 12,
   },
-  skelLineShort: {
-    width: '36%',
-    height: 14,
+  skeletonLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    flex: 1,
+  },
+  skelCircle: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+  },
+  skelBarMed: {
+    width: '48%',
+    height: 15,
     borderRadius: 7,
   },
-  skelLineWide: {
-    width: '62%',
-    height: 20,
-    borderRadius: 8,
+  skelBarShort: {
+    width: '68%',
+    height: 11,
+    borderRadius: 5,
   },
+  skelPrice: {
+    width: 64,
+    height: 20,
+    borderRadius: 7,
+  },
+  skelPeriod: {
+    width: 44,
+    height: 11,
+    borderRadius: 5,
+  },
+
+  // Error card
   errorCard: {
     alignItems: 'center',
     gap: 8,
@@ -920,37 +1221,118 @@ const styles = StyleSheet.create({
     minHeight: 44,
     paddingHorizontal: 18,
     borderRadius: RADII.pill,
-    marginTop: 6,
+    marginTop: 4,
   },
   retryText: {
     fontSize: 14.5,
     fontWeight: '600',
   },
+
+  // Feedback
   feedbackBanner: {
     borderRadius: RADII.md,
     borderWidth: 1,
     padding: 12,
   },
   feedbackText: {
-    fontSize: 14,
+    fontSize: 13.5,
     lineHeight: 19,
     textAlign: 'center',
   },
-  legalBlock: {
-    gap: 8,
-    marginTop: 4,
+
+  // What's Included (iOS Inset List)
+  benefitRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 15,
+    paddingVertical: 13,
   },
-  disclosureText: {
-    fontSize: 12,
+  benefitIconBox: {
+    width: 32,
+    height: 32,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  benefitText: {
+    flex: 1,
+    fontSize: 14.5,
+    lineHeight: 20,
+    fontWeight: '500',
+  },
+  insetDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 59,
+  },
+  allowanceStrip: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 11,
+    paddingHorizontal: 15,
+    paddingVertical: 13,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  allowanceTextCol: {
+    flex: 1,
+    gap: 2,
+  },
+  allowanceTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    letterSpacing: -0.15,
+  },
+  allowanceSub: {
+    fontSize: 12.5,
+    lineHeight: 17.5,
+  },
+
+  // Fine Print
+  finePrintSection: {
+    gap: 8,
+  },
+  finePrintCard: {
+    padding: 15,
+    gap: 12,
+  },
+  finePrintRow: {
+    gap: 3,
+  },
+  finePrintLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  finePrintBody: {
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  fullDivider: {
+    height: StyleSheet.hairlineWidth,
+  },
+
+  // Frosted Glass Sticky Checkout Dock
+  dockOuter: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  dockInner: {
+    paddingHorizontal: SPACING.md + 2,
+    paddingTop: 11,
+    paddingBottom: Platform.OS === 'ios' ? 26 : 14,
+    gap: 8,
+  },
+  dockSummary: {
+    fontSize: 12.5,
     lineHeight: 17,
     textAlign: 'center',
+    fontWeight: '500',
   },
   legalLinksRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     flexWrap: 'wrap',
-    gap: 16,
+    gap: 14,
   },
   legalLinkBtn: {
     minHeight: 44,
@@ -960,38 +1342,49 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   legalLinkText: {
-    fontSize: 13.5,
+    fontSize: 12.5,
     fontWeight: '600',
   },
-  footer: {
-    paddingHorizontal: SPACING.lg,
-    paddingTop: 12,
-    paddingBottom: 14,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
+
+  // Outcomes (Success / Pending)
   outcomeWrap: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 28,
   },
-  outcomeBadge: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
+  statusBadge: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 18,
-  },
-  outcomeTitle: {
-    fontSize: 24,
-    fontWeight: '700',
-    letterSpacing: -0.4,
-    textAlign: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: RADII.pill,
+    marginTop: 14,
     marginBottom: 10,
   },
+  statusBadgeText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+  },
+  pendingIconWrap: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 16,
+  },
+  outcomeTitle: {
+    fontSize: 25,
+    fontWeight: '700',
+    letterSpacing: -0.5,
+    textAlign: 'center',
+    marginBottom: 8,
+  },
   outcomeBody: {
-    fontSize: 15.5,
+    fontSize: 15,
     lineHeight: 22,
     textAlign: 'center',
   },

@@ -16,9 +16,9 @@ import * as Haptics from 'expo-haptics';
 import {
   AlertTriangle,
   BookOpen,
+  CheckCircle2,
   ChevronRight,
   Coffee,
-  CreditCard,
   Flame,
   LogOut,
   Moon,
@@ -68,7 +68,7 @@ export default function ProfileScreen() {
   const router = useRouter();
   const { colors, mode, toggleMode } = useTheme();
   const { token, user, saveOnboarding, signOut } = useAuth();
-  const { entitlement, refreshEntitlement } = useSubscription();
+  const { entitlement, publicConfig, refreshEntitlement } = useSubscription();
 
   const [deckCount, setDeckCount] = useState(0);
 
@@ -94,6 +94,31 @@ export default function ProfileScreen() {
 
   const activeVibe: TutorVibe = user?.default_vibe || 'chill';
   const activeVibeObj = VIBES.find((v) => v.id === activeVibe) || VIBES[0];
+
+  const freeRemainingMins = Math.max(
+    0,
+    Math.ceil(
+      (entitlement?.remaining_seconds ?? publicConfig?.free_daily_voice_seconds ?? 300) / 60
+    )
+  );
+  const voiceAllowanceText = (() => {
+    const hrs = publicConfig?.voice_limit_hours;
+    const period = publicConfig?.voice_limit_period || 'week';
+    if (hrs && hrs > 0) {
+      return `Up to ${hrs} ${hrs === 1 ? 'hour' : 'hours'} of live voice per ${period}, plus Coach Reviews.`;
+    }
+    return 'Longer live voice study sessions, adaptive quizzes, and Coach Reviews.';
+  })();
+  const renewalLabel = (() => {
+    if (!entitlement?.current_period_end) return null;
+    const dt = new Date(entitlement.current_period_end);
+    if (Number.isNaN(dt.getTime())) return null;
+    try {
+      return `Renews ${dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+    } catch {
+      return null;
+    }
+  })();
 
   const handleToggleDark = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -211,29 +236,45 @@ export default function ProfileScreen() {
         {entitlement?.billing_issue ? (
           <Animated.View entering={FadeInDown.delay(140).duration(240)}>
             <GroupedCard
+              padded={false}
               style={[
                 styles.billingBanner,
                 { borderColor: colors.warning, borderWidth: 1 },
               ]}
             >
-              <View style={styles.billingBannerTop}>
-                <AlertTriangle size={18} color={colors.warning} strokeWidth={2.2} />
-                <Text style={[styles.billingTitle, { color: colors.ink }]}>
-                  Payment needs attention
+              <View style={styles.billingBannerBodyWrap}>
+                <View style={styles.billingBannerTop}>
+                  <View
+                    style={[
+                      styles.billingIconWrap,
+                      { backgroundColor: 'rgba(245, 158, 11, 0.14)' },
+                    ]}
+                  >
+                    <AlertTriangle size={16} color={colors.warning} strokeWidth={2.2} />
+                  </View>
+                  <Text style={[styles.billingTitle, { color: colors.ink }]}>
+                    Payment needs attention
+                  </Text>
+                </View>
+                <Text style={[styles.billingBody, { color: colors.inkSecondary }]}>
+                  Your Veko Pro access remains active during the grace period. Update your payment
+                  method in Settings so it isn’t interrupted.
                 </Text>
               </View>
-              <Text style={[styles.billingBody, { color: colors.inkSecondary }]}>
-                Your Veko Pro access is still active during the grace period. Update your payment
-                method in Settings so it isn’t interrupted.
-              </Text>
+              <View style={[styles.cardHairline, { backgroundColor: colors.border }]} />
               <Pressable
                 onPress={openManageSubscriptions}
                 accessibilityRole="link"
-                accessibilityLabel="Fix payment in store settings"
-                style={[styles.billingFixBtn, { backgroundColor: colors.surfaceSubtle }]}
+                accessibilityLabel="Update payment method in store settings"
+                style={({ pressed }) => [
+                  styles.billingActionRow,
+                  { opacity: pressed ? 0.65 : 1 },
+                ]}
               >
-                <Text style={[styles.billingFixText, { color: colors.ink }]}>Fix Payment</Text>
-                <ChevronRight size={16} color={colors.inkSecondary} strokeWidth={2} />
+                <Text style={[styles.billingFixText, { color: colors.warning }]}>
+                  Update Payment Method
+                </Text>
+                <ChevronRight size={17} color={colors.warning} strokeWidth={2} />
               </Pressable>
             </GroupedCard>
           </Animated.View>
@@ -242,7 +283,7 @@ export default function ProfileScreen() {
         {/* Minimal Native iOS Preferences */}
         <Animated.View entering={FadeInDown.delay(160).duration(260)}>
           <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>SUBSCRIPTION</Text>
-          <GroupedCard padded={false} style={styles.settingsCard}>
+          <GroupedCard padded={false} style={styles.proCard}>
             <Pressable
               onPress={() => {
                 if (entitlement?.entitled) {
@@ -257,24 +298,72 @@ export default function ProfileScreen() {
               }}
               accessibilityRole="button"
               accessibilityLabel={
-                entitlement?.entitled ? 'Manage Subscription' : 'Upgrade to Veko Pro'
+                entitlement?.entitled
+                  ? 'Veko Pro Active. Manage Subscription'
+                  : `Upgrade to Veko Pro. ${freeRemainingMins} minutes of free voice left today`
               }
-              style={styles.settingRow}
+              accessibilityHint={
+                entitlement?.entitled
+                  ? 'Opens your store subscription settings'
+                  : 'Opens Veko Pro plans and pricing'
+              }
+              style={({ pressed }) => [{ opacity: pressed ? 0.82 : 1 }]}
             >
-              <View style={[styles.iosIcon, { backgroundColor: colors.accent }]}>
-                <CreditCard size={15} color="#FFFFFF" strokeWidth={2.2} />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.settingTitle, { color: colors.ink }]}>
-                  {entitlement?.entitled ? 'Manage Subscription' : 'Upgrade to Veko Pro'}
-                </Text>
-                <Text style={[styles.settingSub, { color: colors.inkSecondary }]}>
+              <View style={styles.proCardTop}>
+                <View style={styles.proHeaderRow}>
+                  <View style={[styles.proBrandPill, { backgroundColor: colors.accentSoft }]}>
+                    <MiniWaveform active color={colors.accent} />
+                    <Text style={[styles.proBrandText, { color: colors.accent }]}>VEKO PRO</Text>
+                  </View>
+
+                  {entitlement?.entitled ? (
+                    <View
+                      style={[
+                        styles.proStatusPill,
+                        { backgroundColor: colors.accentSoft },
+                      ]}
+                    >
+                      <CheckCircle2 size={13} color={colors.accent} strokeWidth={2.4} />
+                      <Text style={[styles.proStatusText, { color: colors.accent }]}>Active</Text>
+                    </View>
+                  ) : (
+                    <View
+                      style={[
+                        styles.proStatusPill,
+                        { backgroundColor: colors.surfaceSubtle },
+                      ]}
+                    >
+                      <Text style={[styles.proStatusText, { color: colors.inkSecondary }]}>
+                        {freeRemainingMins > 0
+                          ? `${freeRemainingMins} min left today`
+                          : 'Daily limit used'}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+
+                <Text style={[styles.proCardTitle, { color: colors.ink }]}>
                   {entitlement?.entitled
-                    ? 'Veko Pro · Active'
-                    : `${Math.max(0, Math.ceil((entitlement?.remaining_seconds ?? 300) / 60))} min free voice left today`}
+                    ? 'You’re on Veko Pro'
+                    : 'Study longer with live voice'}
+                </Text>
+                <Text style={[styles.proCardSub, { color: colors.inkSecondary }]}>
+                  {entitlement?.entitled
+                    ? renewalLabel
+                      ? `${renewalLabel} · Live voice & Coach Reviews unlocked.`
+                      : 'Live voice, adaptive quizzes, and Coach Reviews unlocked.'
+                    : voiceAllowanceText}
                 </Text>
               </View>
-              <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
+
+              <View style={[styles.cardHairline, { backgroundColor: colors.border }]} />
+
+              <View style={styles.proActionRow}>
+                <Text style={[styles.proActionText, { color: colors.accent }]}>
+                  {entitlement?.entitled ? 'Manage Subscription' : 'See Plans & Pricing'}
+                </Text>
+                <ChevronRight size={17} color={colors.accent} strokeWidth={2.2} />
+              </View>
             </Pressable>
           </GroupedCard>
 
@@ -506,33 +595,111 @@ const styles = StyleSheet.create({
   },
   billingBanner: {
     marginTop: 10,
+    borderRadius: 20,
+    overflow: 'hidden',
+  },
+  billingBannerBodyWrap: {
+    padding: 16,
     gap: 8,
   },
   billingBannerTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 10,
+  },
+  billingIconWrap: {
+    width: 30,
+    height: 30,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   billingTitle: {
-    fontSize: 15,
+    fontSize: 15.5,
     fontWeight: '700',
+    letterSpacing: -0.2,
   },
   billingBody: {
     fontSize: 13.5,
     lineHeight: 19,
   },
-  billingFixBtn: {
+  cardHairline: {
+    height: StyleSheet.hairlineWidth,
+  },
+  billingActionRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    minHeight: 44,
-    paddingHorizontal: 14,
-    borderRadius: RADII.md,
-    marginTop: 2,
+    minHeight: 48,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
   },
   billingFixText: {
-    fontSize: 14.5,
+    fontSize: 15,
     fontWeight: '600',
+  },
+  proCard: {
+    borderRadius: 20,
+    overflow: 'hidden',
+  },
+  proCardTop: {
+    padding: 16,
+    gap: 7,
+  },
+  proHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 4,
+  },
+  proBrandPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADII.pill,
+  },
+  proBrandText: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+  },
+  proStatusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADII.pill,
+  },
+  proStatusText: {
+    fontSize: 12,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  proCardTitle: {
+    fontSize: 17.5,
+    fontWeight: '700',
+    letterSpacing: -0.35,
+  },
+  proCardSub: {
+    fontSize: 13.5,
+    lineHeight: 19,
+  },
+  proActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 48,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  proActionText: {
+    fontSize: 15,
+    fontWeight: '600',
+    letterSpacing: -0.15,
   },
   devStatesCard: {
     padding: 12,

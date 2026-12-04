@@ -26,6 +26,7 @@ import {
   Captions,
   Check,
   ChevronDown,
+  Clock,
   GitBranch,
   HelpCircle,
   Layers,
@@ -847,12 +848,16 @@ export default function VoiceSessionScreen() {
       endReason === 'pool_exhausted'
     ) {
       const returnPhrase = formatReturnTime(voiceReturnsAt);
+      const returnPhraseTitle =
+        returnPhrase.charAt(0).toUpperCase() + returnPhrase.slice(1);
+      const isSubscriberPause =
+        endReason === 'window_cooldown' || endReason === 'pool_exhausted';
       const fallbackCopy =
         endReason === 'trial_exhausted'
           ? {
               eyebrow: 'DAILY FREE VOICE COMPLETE',
               title: 'Your free voice session wrapped up',
-              body: `Your progress on ${activeSection?.title || `Section ${activeSectionIdx}`} is saved. Opening Veko Pro options so you can keep going...`,
+              body: `Your progress on ${activeSection?.title || `Section ${activeSectionIdx}`} is saved. Continue with Veko Pro whenever you’re ready.`,
               primaryLabel: 'Continue to Veko Pro',
               action: 'paywall' as const,
             }
@@ -860,15 +865,15 @@ export default function VoiceSessionScreen() {
           ? {
               eyebrow: 'SHORT VOICE BREAK',
               title: 'Great work this session',
-              body: `You’ve hit your current study window limit. Live voice opens back up ${returnPhrase} — in the meantime, your decks, notes, and Coach Reviews are all here.`,
+              body: 'You’ve reached your current study window limit. Take a breather — your progress is saved.',
               primaryLabel: '',
               action: 'none' as const,
             }
           : endReason === 'pool_exhausted'
           ? {
-              eyebrow: 'WEEKLY VOICE POOL REACHED',
+              eyebrow: 'VOICE POOL REACHED',
               title: 'You’ve used your voice hours for this period',
-              body: `Your fresh voice pool resets ${returnPhrase}. You can still browse all your decks, notes, and Coach Reviews anytime.`,
+              body: 'Your progress is saved and your fresh voice pool will be ready automatically.',
               primaryLabel: '',
               action: 'none' as const,
             }
@@ -898,22 +903,61 @@ export default function VoiceSessionScreen() {
 
       return (
         <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
-          <View style={styles.fallbackWrap}>
-            <VekoCompanion
-              mood={endReason === 'idle' ? 'thinking' : (vibe as VekoMood)}
-              size={104}
-              speaking={false}
-            />
-            <Text style={[styles.verdictEyebrow, { color: colors.accent, marginTop: 14 }]}>
-              {fallbackCopy.eyebrow}
-            </Text>
+          <ScrollView
+            contentContainerStyle={styles.fallbackWrap}
+            showsVerticalScrollIndicator={false}
+          >
+            <View style={[styles.fallbackHalo, { backgroundColor: colors.accentSoft }]}>
+              <VekoCompanion
+                mood={endReason === 'idle' ? 'thinking' : (vibe as VekoMood)}
+                size={96}
+                speaking={false}
+              />
+            </View>
+            <View style={[styles.fallbackEyebrowPill, { backgroundColor: colors.accentSoft }]}>
+              <Text style={[styles.verdictEyebrow, { color: colors.accent }]}>
+                {fallbackCopy.eyebrow}
+              </Text>
+            </View>
             <Text style={[styles.fallbackTitle, { color: colors.ink }]}>
               {fallbackCopy.title}
             </Text>
             <Text style={[styles.fallbackBody, { color: colors.inkSecondary }]}>
               {fallbackCopy.body}
             </Text>
-          </View>
+
+            {isSubscriberPause ? (
+              <GroupedCard padded={false} style={styles.returnInfoCard}>
+                <View style={styles.returnInfoRow}>
+                  <View style={[styles.returnIconBox, { backgroundColor: colors.accentSoft }]}>
+                    <Clock size={17} color={colors.accent} strokeWidth={2.2} />
+                  </View>
+                  <View style={styles.flex}>
+                    <Text style={[styles.returnEyebrow, { color: colors.inkTertiary }]}>
+                      LIVE VOICE RETURNS
+                    </Text>
+                    <Text style={[styles.returnTimeText, { color: colors.ink }]}>
+                      {returnPhraseTitle}
+                    </Text>
+                  </View>
+                </View>
+                <View style={[styles.returnDivider, { backgroundColor: colors.border }]} />
+                <View style={styles.returnNoteRow}>
+                  <BookOpen size={15} color={colors.inkSecondary} strokeWidth={2} />
+                  <Text style={[styles.returnNoteText, { color: colors.inkSecondary }]}>
+                    Your decks, notes, and Coach Reviews stay open anytime.
+                  </Text>
+                </View>
+              </GroupedCard>
+            ) : endReason === 'trial_exhausted' ? (
+              <View style={[styles.trialOpeningPill, { backgroundColor: colors.surface }]}>
+                <ActivityIndicator size="small" color={colors.accent} />
+                <Text style={[styles.trialOpeningText, { color: colors.inkSecondary }]}>
+                  Opening Veko Pro options...
+                </Text>
+              </View>
+            ) : null}
+          </ScrollView>
 
           <View style={[styles.summaryFooter, { backgroundColor: colors.bg, borderTopColor: colors.border, gap: 10 }]}>
             {fallbackCopy.action === 'resume' ? (
@@ -1887,27 +1931,104 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   fallbackWrap: {
-    flex: 1,
+    flexGrow: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 30,
+    paddingHorizontal: 26,
+    paddingVertical: 24,
+  },
+  fallbackHalo: {
+    width: 122,
+    height: 122,
+    borderRadius: 61,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 16,
+  },
+  fallbackEyebrowPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: RADII.pill,
+    marginBottom: 12,
   },
   fallbackTitle: {
     fontSize: 25,
     fontWeight: '700',
     letterSpacing: -0.6,
     textAlign: 'center',
-    marginTop: 6,
   },
   fallbackBody: {
     fontSize: 15,
     lineHeight: 22,
     textAlign: 'center',
     marginTop: 8,
-    maxWidth: 310,
+    maxWidth: 320,
+  },
+  returnInfoCard: {
+    width: '100%',
+    maxWidth: 360,
+    borderRadius: 20,
+    marginTop: 22,
+    overflow: 'hidden',
+  },
+  returnInfoRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 13,
+    paddingHorizontal: 16,
+    paddingVertical: 15,
+  },
+  returnIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  returnEyebrow: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+  },
+  returnTimeText: {
+    fontSize: 17,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
+  returnDivider: {
+    height: StyleSheet.hairlineWidth,
+  },
+  returnNoteRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 16,
+    paddingVertical: 13,
+  },
+  returnNoteText: {
+    flex: 1,
+    fontSize: 13.5,
+    lineHeight: 18.5,
+  },
+  trialOpeningPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    paddingHorizontal: 15,
+    paddingVertical: 10,
+    borderRadius: RADII.pill,
+    marginTop: 20,
+  },
+  trialOpeningText: {
+    fontSize: 13.5,
+    fontWeight: '500',
   },
   secondaryFooterBtn: {
-    height: 50,
+    minHeight: 50,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
     borderRadius: RADII.lg,
     alignItems: 'center',
     justifyContent: 'center',
