@@ -6,6 +6,7 @@ import { StatusBar } from 'expo-status-bar';
 
 import { ConnectionBanner } from '@/components/ui/ConnectionBanner';
 import { AuthProvider } from '@/context/AuthContext';
+import { SubscriptionProvider } from '@/context/SubscriptionContext';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 
 function RootNavigator() {
@@ -37,6 +38,13 @@ function RootNavigator() {
             gestureEnabled: false,
           }}
         />
+        <Stack.Screen
+          name="paywall"
+          options={{
+            presentation: 'modal',
+            animation: 'slide_from_bottom',
+          }}
+        />
       </Stack>
       <ConnectionBanner />
     </>
@@ -49,7 +57,9 @@ export default function RootLayout() {
       <SafeAreaProvider>
         <ThemeProvider>
           <AuthProvider>
-            <RootNavigator />
+            <SubscriptionProvider>
+              <RootNavigator />
+            </SubscriptionProvider>
           </AuthProvider>
         </ThemeProvider>
       </SafeAreaProvider>

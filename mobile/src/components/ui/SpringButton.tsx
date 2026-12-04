@@ -15,6 +15,8 @@ interface SpringButtonProps {
   loading?: boolean;
   icon?: React.ReactNode;
   style?: StyleProp<ViewStyle>;
+  accessibilityLabel?: string;
+  accessibilityHint?: string;
 }
 
 export function SpringButton({
@@ -25,6 +27,8 @@ export function SpringButton({
   loading = false,
   icon,
   style,
+  accessibilityLabel,
+  accessibilityHint,
 }: SpringButtonProps) {
   const { colors } = useTheme();
   const scale = useSharedValue(1);
@@ -72,6 +76,10 @@ export function SpringButton({
       onPressIn={handlePressIn}
       onPressOut={handlePressOut}
       disabled={isDisabled}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel || label}
+      accessibilityHint={accessibilityHint}
+      accessibilityState={{ disabled: isDisabled, busy: loading }}
       style={[
         styles.base,
         { backgroundColor: bg, opacity: isDisabled ? 0.45 : 1 },
@@ -94,7 +102,8 @@ export function SpringButton({
 
 const styles = StyleSheet.create({
   base: {
-    height: 54,
+    minHeight: 54,
+    paddingVertical: 14,
     borderRadius: RADII.pill,
     alignItems: 'center',
     justifyContent: 'center',

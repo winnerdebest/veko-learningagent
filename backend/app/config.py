@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     r2_access_key_id: str = ""
     r2_secret_access_key: str = ""
 
+    # RevenueCat Subscriptions & Billing
+    revenuecat_webhook_secret: str = ""
+    revenuecat_secret_api_key: str = ""
+    revenuecat_entitlement_id: str = "pro"
+    enforce_auth_on_ws: bool = False
+
     @property
     def live_models(self) -> list[str]:
         opts = [m.strip() for m in self.live_model_options.split(",") if m.strip()]

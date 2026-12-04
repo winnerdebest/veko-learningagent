@@ -118,6 +118,79 @@ class SectionSessionRow(Base):
     )
 
 
+class AppConfigRow(Base):
+    __tablename__ = "app_config"
+
+    key: Mapped[str] = mapped_column(String(120), primary_key=True)
+    value_json: Mapped[str] = mapped_column(Text, default="null", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class UserSubscriptionRow(Base):
+    __tablename__ = "user_subscriptions"
+
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    plan_id: Mapped[str] = mapped_column(String(64), default="free", nullable=False)
+    product_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="free", nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    billing_issue: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    grace_period_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    current_period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    current_period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    auto_renew: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class VoiceUsageRow(Base):
+    __tablename__ = "voice_usage_ledger"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    deck_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    seconds_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    response_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    thoughts_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    end_reason: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+
+
+class PaywallEventRow(Base):
+    __tablename__ = "paywall_events"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    event: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    source: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    product_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    outcome: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
+
+
+class SubscriptionEventRow(Base):
+    __tablename__ = "subscription_events"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    product_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    price_usd: Mapped[str] = mapped_column(String(32), default="0", nullable=False)
+    currency: Mapped[str] = mapped_column(String(16), default="USD", nullable=False)
+    store: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    raw_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
+
+
 def build_engine(database_url: str | None = None):
     url = database_url or settings.effective_database_url
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}

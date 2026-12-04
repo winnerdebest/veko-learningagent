@@ -397,3 +397,103 @@ def test_section_review_deduplicates_background_and_end_call(monkeypatch, tmp_pa
     assert call_count == 1
     assert r1.id == r2.id == r3.id
     assert r1.overview == "Solid grasp of Chapter 1."
+
+
+def test_public_config_entitlements_webhook_and_paywall_analytics(tmp_path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from app.models import PaywallEventIn
+    from app.services.billing import BillingService
+    from app.store import DeckStore
+
+    # 1. Public config endpoint serves editable copy & limits
+    cfg_resp = client.get("/api/config/public")
+    assert cfg_resp.status_code == 200
+    cfg = cfg_resp.json()
+    assert cfg["paywall_headline"]
+    assert isinstance(cfg["paywall_benefits"], list) and len(cfg["paywall_benefits"]) >= 3
+    assert cfg["free_daily_voice_seconds"] == 300
+    assert cfg["plan_badges"] == {}  # none rendered unless configured
+
+    # 2. Isolated BillingService tests: free trial -> trial_exhausted -> Pro webhook -> grace -> cooldown -> pool
+    ds = DeckStore(data_dir=tmp_path)
+    svc = BillingService(session_factory=ds._session_factory)
+    svc.ensure_default_config()
+
+    u = "u_billing_1"
+    ent0 = svc.get_entitlement(u)
+    assert ent0.entitled is False
+    assert ent0.can_start_voice is True
+    assert ent0.remaining_seconds == 300
+
+    # Burn 300s free trial -> trial_exhausted
+    usg_id = svc.start_usage_session(u, "deck1")
+    svc.update_usage_session(usg_id, seconds_used=300, ended=True, end_reason="trial_exhausted")
+    ent1 = svc.get_entitlement(u)
+    assert ent1.can_start_voice is False
+    assert ent1.block_reason == "trial_exhausted"
+    assert ent1.voice_returns_at is not None
+
+    # RevenueCat INITIAL_PURCHASE webhook unlocks Pro immediately
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    exp_ms = int((datetime.now(timezone.utc) + timedelta(days=7)).timestamp() * 1000)
+    ok = svc.handle_revenuecat_webhook(
+        {
+            "event": {
+                "type": "INITIAL_PURCHASE",
+                "app_user_id": u,
+                "product_id": "veko_pro_weekly",
+                "store": "APP_STORE",
+                "purchased_at_ms": now_ms,
+                "expiration_at_ms": exp_ms,
+                "price": 3.99,
+                "currency": "USD",
+            }
+        }
+    )
+    assert ok is True
+    ent2 = svc.get_entitlement(u)
+    assert ent2.entitled is True
+    assert ent2.can_start_voice is True
+    assert ent2.billing_issue is False
+
+    # BILLING_ISSUE sets grace banner flag WITHOUT blocking voice access
+    grace_ms = int((datetime.now(timezone.utc) + timedelta(days=5)).timestamp() * 1000)
+    svc.handle_revenuecat_webhook(
+        {
+            "event": {
+                "type": "BILLING_ISSUE",
+                "app_user_id": u,
+                "product_id": "veko_pro_weekly",
+                "store": "APP_STORE",
+                "grace_period_expiration_at_ms": grace_ms,
+            }
+        }
+    )
+    ent3 = svc.get_entitlement(u)
+    assert ent3.entitled is True
+    assert ent3.billing_issue is True
+    assert ent3.can_start_voice is True
+
+    # Hit rolling window cap (5400s) -> window_cooldown (NOT trial_exhausted)
+    usg2 = svc.start_usage_session(u, "deck1")
+    svc.update_usage_session(usg2, seconds_used=5400, ended=True, end_reason="window_cooldown")
+    ent4 = svc.get_entitlement(u)
+    assert ent4.entitled is True
+    assert ent4.can_start_voice is False
+    assert ent4.block_reason == "window_cooldown"
+    assert ent4.voice_returns_at is not None
+
+    # Hit weekly pool cap (28800s) -> pool_exhausted
+    usg3 = svc.start_usage_session(u, "deck1")
+    svc.update_usage_session(usg3, seconds_used=25000, ended=True, end_reason="pool_exhausted")
+    ent5 = svc.get_entitlement(u)
+    assert ent5.entitled is True
+    assert ent5.can_start_voice is False
+    assert ent5.block_reason == "pool_exhausted"
+
+    # Paywall funnel analytics event logs cleanly
+    ev_id = svc.log_paywall_event(
+        u,
+        PaywallEventIn(event="paywall_viewed", source="trial_end", product_id="veko_pro_weekly", outcome="shown"),
+    )
+    assert ev_id

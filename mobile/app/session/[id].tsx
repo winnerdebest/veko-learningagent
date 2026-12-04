@@ -59,6 +59,7 @@ import { ProgressRing } from '@/components/ui/ProgressRing';
 import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
+import { useSubscription } from '@/context/SubscriptionContext';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII } from '@/theme/tokens';
 import { VekoAudio } from '../../modules/veko-audio';
@@ -126,6 +127,35 @@ function findActivePointIndex(points: string[], caption: string): number {
   return bestScore > 0 ? bestIdx : 0;
 }
 
+function formatReturnTime(iso: string | null): string {
+  if (!iso) return 'shortly';
+  try {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return 'shortly';
+    const now = new Date();
+    const sameDay =
+      dt.getFullYear() === now.getFullYear() &&
+      dt.getMonth() === now.getMonth() &&
+      dt.getDate() === now.getDate();
+    const timeStr = dt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (sameDay) return `at ${timeStr}`;
+    const dayStr = dt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+    return `on ${dayStr} at ${timeStr}`;
+  } catch {
+    return 'shortly';
+  }
+}
+
+type EndReason =
+  | 'coach'
+  | 'idle'
+  | 'too_short'
+  | 'unavailable'
+  | 'trial_exhausted'
+  | 'window_cooldown'
+  | 'pool_exhausted'
+  | null;
+
 interface ScoreState {
   answered: number;
   correct: number;
@@ -143,6 +173,7 @@ export default function VoiceSessionScreen() {
   const router = useRouter();
   const { colors } = useTheme();
   const { token } = useAuth();
+  const { refreshEntitlement } = useSubscription();
 
   const vibe = (rawVibe as TutorVibe) || 'chill';
   const [deck, setDeck] = useState<StudyDeck | null>(null);
@@ -168,19 +199,22 @@ export default function VoiceSessionScreen() {
   const [sectionsOpen, setSectionsOpen] = useState(false);
 
   // Post-session AI Coach Report & Fallback state
-  const [endReason, setEndReason] = useState<'coach' | 'idle' | 'too_short' | 'unavailable' | null>(null);
+  const [endReason, setEndReason] = useState<EndReason>(null);
+  const [voiceReturnsAt, setVoiceReturnsAt] = useState<string | null>(null);
+  const [usageWarningSec, setUsageWarningSec] = useState<number | null>(null);
   const [summarizing, setSummarizing] = useState(false);
   const [coachReport, setCoachReport] = useState<SectionSessionReport | null>(null);
   const [sessionKey, setSessionKey] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const speakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const trialNavTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAttemptsRef = useRef<number>(0);
   const hasConnectedOnceRef = useRef<boolean>(false);
   const intentionalCloseRef = useRef<boolean>(false);
   const statusRef = useRef<'connecting' | 'live' | 'ended' | 'error'>('connecting');
-  const endReasonRef = useRef<'coach' | 'idle' | 'too_short' | 'unavailable' | null>(null);
+  const endReasonRef = useRef<EndReason>(null);
   const speakerOnRef = useRef<boolean>(true);
   const activeSectionRef = useRef<number>(1);
   const transcriptBySectionRef = useRef<Record<number, TranscriptTurn[]>>({});
@@ -257,6 +291,7 @@ export default function VoiceSessionScreen() {
   const cleanup = useCallback(async () => {
     if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    if (trialNavTimerRef.current) clearTimeout(trialNavTimerRef.current);
     try {
       wsRef.current?.close();
     } catch {
@@ -293,6 +328,35 @@ export default function VoiceSessionScreen() {
           'Live voice requires the Veko Custom Dev Build (Expo Go does not support raw 16kHz/24kHz PCM streaming).'
         );
         return;
+      }
+
+      // Pre-connect entitlement gate (first connect only): show Paywall if trial ended,
+      // or calm info screen if a Pro subscriber is in window_cooldown / pool_exhausted.
+      if (!hasConnectedOnceRef.current && token) {
+        const freshEnt = await refreshEntitlement();
+        if (!mounted) return;
+        if (freshEnt && !freshEnt.can_start_voice) {
+          intentionalCloseRef.current = true;
+          if (
+            freshEnt.block_reason === 'window_cooldown' ||
+            freshEnt.block_reason === 'pool_exhausted'
+          ) {
+            setVoiceReturnsAt(freshEnt.voice_returns_at);
+            setStatus('ended');
+            setEndReason(freshEnt.block_reason);
+            return;
+          }
+          router.replace({
+            pathname: '/paywall',
+            params: {
+              source: 'gate',
+              vibe,
+              resumeDeckId: String(id || ''),
+              resumeTitle: rawTitle || '',
+            },
+          });
+          return;
+        }
       }
 
       if (Platform.OS === 'android') {
@@ -448,13 +512,40 @@ export default function VoiceSessionScreen() {
             }
           } else if (msg.type === 'quiz_round_complete' || msg.type === 'quiz_clear') {
             setQuizCard(null);
+          } else if (msg.type === 'usage_warning') {
+            if (typeof msg.remaining_seconds === 'number') {
+              setUsageWarningSec(msg.remaining_seconds);
+            }
           } else if (msg.type === 'session_ended') {
-            // Backend cleanly ended the call (e.g. prolonged silence/inactivity)
+            // Backend cleanly ended the call (idle / trial_exhausted / window_cooldown / pool_exhausted)
             intentionalCloseRef.current = true;
             setQuizCard(null);
+            setUsageWarningSec(null);
             cleanup().catch(() => {});
             setStatus('ended');
-            setEndReason('idle');
+            refreshEntitlement();
+            const reason = String(msg.reason || 'idle');
+            if (reason === 'window_cooldown' || reason === 'pool_exhausted') {
+              setVoiceReturnsAt(msg.voice_returns_at || null);
+              setEndReason(reason);
+            } else if (reason === 'trial_exhausted') {
+              setEndReason('trial_exhausted');
+              // Smooth transition from end-of-session screen into Paywall (not an abrupt mid-audio jump)
+              trialNavTimerRef.current = setTimeout(() => {
+                if (!mounted) return;
+                router.replace({
+                  pathname: '/paywall',
+                  params: {
+                    source: 'trial_end',
+                    vibe,
+                    resumeDeckId: String(id || ''),
+                    resumeTitle: rawTitle || '',
+                  },
+                });
+              }, 1600);
+            } else {
+              setEndReason('idle');
+            }
           } else if (msg.type === 'ai_transcript' && msg.text) {
             const nextText = `${pendingVekoTurnRef.current}${msg.text}`;
             pendingVekoTurnRef.current = nextText;
@@ -581,7 +672,7 @@ export default function VoiceSessionScreen() {
       sub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, id, markSectionActivity, micLevel, recordQuizAttempt, sessionKey, token, vibe]);
+  }, [appendTurn, cleanup, id, markSectionActivity, micLevel, rawTitle, recordQuizAttempt, refreshEntitlement, router, sessionKey, token, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -745,17 +836,49 @@ export default function VoiceSessionScreen() {
     [activeSection?.key_points, vekoCaption]
   );
 
-  // Post-Session Screen: AI Coach Review OR Graceful Fallback (Idle / < 60s / Unavailable)
+  // Post-Session Screen: AI Coach Review OR Graceful Fallback (Idle / < 60s / Trial / Cooldown / Unavailable)
   if (endReason) {
-    if (endReason === 'idle' || endReason === 'too_short' || endReason === 'unavailable') {
+    if (
+      endReason === 'idle' ||
+      endReason === 'too_short' ||
+      endReason === 'unavailable' ||
+      endReason === 'trial_exhausted' ||
+      endReason === 'window_cooldown' ||
+      endReason === 'pool_exhausted'
+    ) {
+      const returnPhrase = formatReturnTime(voiceReturnsAt);
       const fallbackCopy =
-        endReason === 'idle'
+        endReason === 'trial_exhausted'
+          ? {
+              eyebrow: 'DAILY FREE VOICE COMPLETE',
+              title: 'Your free voice session wrapped up',
+              body: `Your progress on ${activeSection?.title || `Section ${activeSectionIdx}`} is saved. Opening Veko Pro options so you can keep going...`,
+              primaryLabel: 'Continue to Veko Pro',
+              action: 'paywall' as const,
+            }
+          : endReason === 'window_cooldown'
+          ? {
+              eyebrow: 'SHORT VOICE BREAK',
+              title: 'Great work this session',
+              body: `You’ve hit your current study window limit. Live voice opens back up ${returnPhrase} — in the meantime, your decks, notes, and Coach Reviews are all here.`,
+              primaryLabel: '',
+              action: 'none' as const,
+            }
+          : endReason === 'pool_exhausted'
+          ? {
+              eyebrow: 'WEEKLY VOICE POOL REACHED',
+              title: 'You’ve used your voice hours for this period',
+              body: `Your fresh voice pool resets ${returnPhrase}. You can still browse all your decks, notes, and Coach Reviews anytime.`,
+              primaryLabel: '',
+              action: 'none' as const,
+            }
+          : endReason === 'idle'
           ? {
               eyebrow: 'SESSION PAUSED FOR INACTIVITY',
               title: 'Looks like you stepped away',
               body: `Veko ended the call to save your session. Whenever you’re ready, jump right back into ${activeSection?.title || `Section ${activeSectionIdx}`}.`,
               primaryLabel: 'Resume Session',
-              showResume: true,
+              action: 'resume' as const,
             }
           : endReason === 'too_short'
           ? {
@@ -763,14 +886,14 @@ export default function VoiceSessionScreen() {
               title: 'No Coach Review yet',
               body: `Talk with Veko for at least 1 minute to unlock your personalized Coach Review for ${activeSection?.title || `Section ${activeSectionIdx}`}.`,
               primaryLabel: 'Continue Studying',
-              showResume: true,
+              action: 'resume' as const,
             }
           : {
               eyebrow: `SECTION ${activeSectionIdx} SAVED`,
               title: 'Session progress saved',
               body: 'Veko couldn’t load your AI Coach Review right now, but your progress on this deck is saved.',
-              primaryLabel: 'Resume Session',
-              showResume: false,
+              primaryLabel: '',
+              action: 'none' as const,
             };
 
       return (
@@ -793,11 +916,32 @@ export default function VoiceSessionScreen() {
           </View>
 
           <View style={[styles.summaryFooter, { backgroundColor: colors.bg, borderTopColor: colors.border, gap: 10 }]}>
-            {fallbackCopy.showResume ? (
+            {fallbackCopy.action === 'resume' ? (
               <SpringButton label={fallbackCopy.primaryLabel} onPress={handleResumeSession} />
+            ) : fallbackCopy.action === 'paywall' ? (
+              <SpringButton
+                label={fallbackCopy.primaryLabel}
+                onPress={() => {
+                  if (trialNavTimerRef.current) clearTimeout(trialNavTimerRef.current);
+                  router.replace({
+                    pathname: '/paywall',
+                    params: {
+                      source: 'trial_end',
+                      vibe,
+                      resumeDeckId: String(id || ''),
+                      resumeTitle: rawTitle || '',
+                    },
+                  });
+                }}
+              />
             ) : null}
             <Pressable
-              onPress={() => router.back()}
+              onPress={() => {
+                if (trialNavTimerRef.current) clearTimeout(trialNavTimerRef.current);
+                router.back();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Back to Study Desk"
               style={[
                 styles.secondaryFooterBtn,
                 { backgroundColor: colors.surfaceSubtle },
@@ -958,6 +1102,23 @@ export default function VoiceSessionScreen() {
                 : statusNote.toUpperCase()}
             </Text>
           </View>
+
+          {usageWarningSec !== null && status === 'live' ? (
+            <View
+              style={[
+                styles.statePill,
+                {
+                  marginTop: 8,
+                  backgroundColor: colors.surfaceSubtle,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <Text style={[styles.liveState, { color: colors.inkSecondary }]}>
+                LESS THAN 1 MIN LEFT TODAY
+              </Text>
+            </View>
+          ) : null}
 
           {!visual && !quizCard ? (
             <View style={styles.topicBlock}>

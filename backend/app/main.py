@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 import httpx
 import jwt
 import pymupdf
-from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Query, UploadFile, WebSocket
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response, StreamingResponse
 
@@ -31,6 +31,8 @@ from app.models import (
     DeckSummary,
     LoginRequest,
     OnboardingUpdateRequest,
+    PaywallEventIn,
+    PublicAppConfig,
     RegisterRequest,
     SectionSessionReport,
     SectionSessionSummarizeRequest,
@@ -38,9 +40,11 @@ from app.models import (
     StudentProfile,
     StudyDeck,
     TutorVibe,
+    UserEntitlement,
     UserOut,
 )
 from app.personas import PERSONAS, VOICE_OPTIONS
+from app.services.billing import billing_service
 from app.services.gemini_live import run_voice_quiz_session
 from app.services.pdf_extractor import (
     build_study_deck_from_image,
@@ -383,6 +387,53 @@ async def reset_profile(user_id: str = Depends(get_current_user_id)) -> StudentP
 
 
 # ---------------------------------------------------------------------------
+# Public Config, Entitlements, Paywall Funnel Analytics & RevenueCat Webhook
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/config/public", response_model=PublicAppConfig)
+@app.get("/config/public", response_model=PublicAppConfig)
+async def get_public_config() -> PublicAppConfig:
+    return billing_service.get_public_config()
+
+
+@app.get("/api/me/entitlement", response_model=UserEntitlement)
+async def get_my_entitlement(user_id: str = Depends(get_current_user_id)) -> UserEntitlement:
+    return billing_service.get_entitlement(user_id)
+
+
+@app.post("/api/me/entitlement/sync", response_model=UserEntitlement)
+async def sync_my_entitlement(user_id: str = Depends(get_current_user_id)) -> UserEntitlement:
+    return await billing_service.sync_from_revenuecat_api(user_id)
+
+
+@app.post("/api/analytics/paywall")
+async def track_paywall_event(
+    payload: PaywallEventIn,
+    user_id: str = Depends(get_current_user_id),
+) -> dict:
+    ev_id = billing_service.log_paywall_event(user_id, payload)
+    return {"ok": True, "id": ev_id}
+
+
+@app.post("/api/billing/revenuecat/webhook")
+async def revenuecat_webhook(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    secret = settings.revenuecat_webhook_secret.strip()
+    if secret:
+        provided = (authorization or "").strip()
+        if provided.lower().startswith("bearer "):
+            provided = provided.split(" ", 1)[1].strip()
+        if provided != secret:
+            raise HTTPException(status_code=401, detail="Invalid webhook authorization.")
+    payload = await request.json()
+    handled = billing_service.handle_revenuecat_webhook(payload if isinstance(payload, dict) else {})
+    return {"ok": handled}
+
+
+# ---------------------------------------------------------------------------
 # Uploads & Study Decks (Multi-User Scoped + R2 Storage)
 # ---------------------------------------------------------------------------
 
@@ -473,6 +524,9 @@ async def upload_pdf(
     stream: bool = Query(default=False),
     user_id: str = Depends(get_current_user_id),
 ):
+    allowed, limit_msg = billing_service.can_upload_deck(user_id)
+    if not allowed:
+        raise HTTPException(status_code=402, detail=limit_msg)
     filename = file.filename or "lecture.pdf"
     lower = filename.lower()
     is_pdf = lower.endswith(".pdf") or file.content_type == "application/pdf"
@@ -543,6 +597,9 @@ async def upload_images(
     stream: bool = Query(default=False),
     user_id: str = Depends(get_current_user_id),
 ):
+    allowed, limit_msg = billing_service.can_upload_deck(user_id)
+    if not allowed:
+        raise HTTPException(status_code=402, detail=limit_msg)
     if not files:
         raise HTTPException(status_code=400, detail="Please upload at least one photo.")
     if len(files) > 15:
@@ -722,6 +779,10 @@ async def voice_quiz_ws(
             await websocket.send_json({"type": "error", "message": "Invalid or expired auth token."})
             await websocket.close(code=1008)
             return
+    elif settings.enforce_auth_on_ws:
+        await websocket.send_json({"type": "error", "message": "Authentication required."})
+        await websocket.close(code=1008)
+        return
     else:
         user_id = DEFAULT_DEV_USER_ID
 
@@ -737,7 +798,41 @@ async def voice_quiz_ws(
     if voice and voice not in VOICE_OPTIONS:
         voice = None
 
-    await run_voice_quiz_session(websocket, deck, vibe, SessionMode.STUDY, model, voice, user_id=user_id)
+    entitlement = billing_service.get_entitlement(user_id)
+    if not entitlement.can_start_voice:
+        await websocket.send_json(
+            {
+                "type": "session_ended",
+                "reason": entitlement.block_reason or "trial_exhausted",
+                "voice_returns_at": (
+                    entitlement.voice_returns_at.isoformat() if entitlement.voice_returns_at else None
+                ),
+            }
+        )
+        await websocket.close(code=4002)
+        return
+
+    slot_id = billing_service.acquire_voice_slot(user_id)
+    if not slot_id:
+        await websocket.send_json(
+            {"type": "error", "message": "Another voice session is already active on your account."}
+        )
+        await websocket.close(code=4009)
+        return
+
+    try:
+        await run_voice_quiz_session(
+            websocket,
+            deck,
+            vibe,
+            SessionMode.STUDY,
+            model,
+            voice,
+            user_id=user_id,
+            entitlement=entitlement,
+        )
+    finally:
+        billing_service.release_voice_slot(user_id, slot_id)
 
 
 @app.get("/test-voice", include_in_schema=False)

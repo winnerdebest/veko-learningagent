@@ -1,5 +1,7 @@
 import React, { useCallback, useState } from 'react';
 import {
+  Linking,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,9 +14,11 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import {
+  AlertTriangle,
   BookOpen,
   ChevronRight,
   Coffee,
+  CreditCard,
   Flame,
   LogOut,
   Moon,
@@ -24,11 +28,13 @@ import {
   Zap,
 } from 'lucide-react-native';
 
+import { PAYWALL_DEV_TOOLS_ENABLED } from '../paywall';
 import { api, TutorVibe } from '@/api/client';
 import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
+import { useSubscription } from '@/context/SubscriptionContext';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII } from '@/theme/tokens';
 
@@ -62,6 +68,7 @@ export default function ProfileScreen() {
   const router = useRouter();
   const { colors, mode, toggleMode } = useTheme();
   const { token, user, saveOnboarding, signOut } = useAuth();
+  const { entitlement, refreshEntitlement } = useSubscription();
 
   const [deckCount, setDeckCount] = useState(0);
 
@@ -72,8 +79,18 @@ export default function ProfileScreen() {
         .listDecks(token)
         .then((list) => setDeckCount(list.length))
         .catch(() => {});
-    }, [token])
+      refreshEntitlement();
+    }, [refreshEntitlement, token])
   );
+
+  const openManageSubscriptions = () => {
+    Haptics.selectionAsync().catch(() => {});
+    const url =
+      Platform.OS === 'ios'
+        ? 'https://apps.apple.com/account/subscriptions'
+        : 'https://play.google.com/store/account/subscriptions';
+    Linking.openURL(url).catch(() => {});
+  };
 
   const activeVibe: TutorVibe = user?.default_vibe || 'chill';
   const activeVibeObj = VIBES.find((v) => v.id === activeVibe) || VIBES[0];
@@ -190,8 +207,77 @@ export default function ProfileScreen() {
           </GroupedCard>
         </Animated.View>
 
+        {/* Gentle Billing Issue / Grace Period Banner (does not block access during grace) */}
+        {entitlement?.billing_issue ? (
+          <Animated.View entering={FadeInDown.delay(140).duration(240)}>
+            <GroupedCard
+              style={[
+                styles.billingBanner,
+                { borderColor: colors.warning, borderWidth: 1 },
+              ]}
+            >
+              <View style={styles.billingBannerTop}>
+                <AlertTriangle size={18} color={colors.warning} strokeWidth={2.2} />
+                <Text style={[styles.billingTitle, { color: colors.ink }]}>
+                  Payment needs attention
+                </Text>
+              </View>
+              <Text style={[styles.billingBody, { color: colors.inkSecondary }]}>
+                Your Veko Pro access is still active during the grace period. Update your payment
+                method in Settings so it isn’t interrupted.
+              </Text>
+              <Pressable
+                onPress={openManageSubscriptions}
+                accessibilityRole="link"
+                accessibilityLabel="Fix payment in store settings"
+                style={[styles.billingFixBtn, { backgroundColor: colors.surfaceSubtle }]}
+              >
+                <Text style={[styles.billingFixText, { color: colors.ink }]}>Fix Payment</Text>
+                <ChevronRight size={16} color={colors.inkSecondary} strokeWidth={2} />
+              </Pressable>
+            </GroupedCard>
+          </Animated.View>
+        ) : null}
+
         {/* Minimal Native iOS Preferences */}
         <Animated.View entering={FadeInDown.delay(160).duration(260)}>
+          <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>SUBSCRIPTION</Text>
+          <GroupedCard padded={false} style={styles.settingsCard}>
+            <Pressable
+              onPress={() => {
+                if (entitlement?.entitled) {
+                  openManageSubscriptions();
+                } else {
+                  Haptics.selectionAsync().catch(() => {});
+                  router.push({
+                    pathname: '/paywall',
+                    params: { source: 'settings', vibe: activeVibe },
+                  });
+                }
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={
+                entitlement?.entitled ? 'Manage Subscription' : 'Upgrade to Veko Pro'
+              }
+              style={styles.settingRow}
+            >
+              <View style={[styles.iosIcon, { backgroundColor: colors.accent }]}>
+                <CreditCard size={15} color="#FFFFFF" strokeWidth={2.2} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.settingTitle, { color: colors.ink }]}>
+                  {entitlement?.entitled ? 'Manage Subscription' : 'Upgrade to Veko Pro'}
+                </Text>
+                <Text style={[styles.settingSub, { color: colors.inkSecondary }]}>
+                  {entitlement?.entitled
+                    ? 'Veko Pro · Active'
+                    : `${Math.max(0, Math.ceil((entitlement?.remaining_seconds ?? 300) / 60))} min free voice left today`}
+                </Text>
+              </View>
+              <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
+            </Pressable>
+          </GroupedCard>
+
           <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>PREFERENCES</Text>
           <GroupedCard padded={false} style={styles.settingsCard}>
             <View style={styles.settingRow}>
@@ -231,6 +317,36 @@ export default function ProfileScreen() {
               <Text style={[styles.settingTitle, { color: colors.danger }]}>Sign Out</Text>
             </Pressable>
           </GroupedCard>
+
+          {PAYWALL_DEV_TOOLS_ENABLED ? (
+            <>
+              <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>
+                DEV · PAYWALL STATES
+              </Text>
+              <GroupedCard style={styles.devStatesCard}>
+                <View style={styles.devChipRow}>
+                  {(['loading', 'one_plan', 'three_plans', 'error', 'pending', 'success'] as const).map(
+                    (st) => (
+                      <Pressable
+                        key={st}
+                        onPress={() =>
+                          router.push({
+                            pathname: '/paywall',
+                            params: { source: 'trial_end', vibe: activeVibe, devState: st },
+                          })
+                        }
+                        accessibilityRole="button"
+                        accessibilityLabel={`Preview paywall state ${st}`}
+                        style={[styles.devChip, { backgroundColor: colors.surfaceSubtle }]}
+                      >
+                        <Text style={[styles.devChipText, { color: colors.ink }]}>{st}</Text>
+                      </Pressable>
+                    )
+                  )}
+                </View>
+              </GroupedCard>
+            </>
+          ) : null}
         </Animated.View>
       </ScrollView>
     </SafeAreaView>
@@ -381,7 +497,61 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 15,
     paddingVertical: 13,
+    minHeight: 48,
     gap: 13,
+  },
+  settingSub: {
+    fontSize: 12.5,
+    marginTop: 2,
+  },
+  billingBanner: {
+    marginTop: 10,
+    gap: 8,
+  },
+  billingBannerTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  billingTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  billingBody: {
+    fontSize: 13.5,
+    lineHeight: 19,
+  },
+  billingFixBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 44,
+    paddingHorizontal: 14,
+    borderRadius: RADII.md,
+    marginTop: 2,
+  },
+  billingFixText: {
+    fontSize: 14.5,
+    fontWeight: '600',
+  },
+  devStatesCard: {
+    padding: 12,
+  },
+  devChipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  devChip: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  devChipText: {
+    fontSize: 13,
+    fontWeight: '600',
   },
   iosIcon: {
     width: 30,

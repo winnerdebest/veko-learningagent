@@ -8,8 +8,9 @@ from google.genai import types
 
 from app.auth import DEFAULT_DEV_USER_ID
 from app.config import settings
-from app.models import AnswerRecord, QuizScoreState, SessionMode, StudyDeck, TranscriptTurn, TutorVibe
+from app.models import AnswerRecord, QuizScoreState, SessionMode, StudyDeck, TranscriptTurn, TutorVibe, UserEntitlement
 from app.personas import PERSONAS, build_system_instruction, control_prompt, opening_prompt
+from app.services.billing import billing_service
 from app.services.quiz_engine import (
     OPTION_LETTERS,
     PASS_THRESHOLD,
@@ -256,6 +257,7 @@ async def run_voice_quiz_session(
     live_model: str | None = None,
     voice_name: str | None = None,
     user_id: str = DEFAULT_DEV_USER_ID,
+    entitlement: UserEntitlement | None = None,
 ) -> None:
     """Bridge a client WebSocket (16kHz PCM in / 24kHz PCM out + JSON) to Gemini Live API."""
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
@@ -314,6 +316,19 @@ async def run_voice_quiz_session(
     bg_review_tasks: set[asyncio.Task] = set()
     pending_veko_tx = ""
     client_explicit_end = False
+
+    # Server-side metering & quota enforcement (unbypassable from client)
+    active_ent = entitlement or billing_service.get_entitlement(user_id)
+    usage_id = await asyncio.to_thread(billing_service.start_usage_session, user_id, deck.deck_id)
+    total_prompt_tokens = 0
+    total_response_tokens = 0
+    total_thoughts_tokens = 0
+    quota_ending = False
+    quota_end_reason = ""
+    quota_returns_at_iso: str | None = None
+    quota_close_task: list[asyncio.Task | None] = [None]
+    warning_sent = False
+    final_end_reason = "disconnect"
 
     def _append_section_turn(sec_idx: int, role: str, text: str) -> None:
         clean = (text or "").strip()
@@ -785,7 +800,89 @@ async def run_voice_quiz_session(
                 )
             client_closed.set()
 
+    async def _finish_quota_close(delay_sec: float) -> None:
+        nonlocal final_end_reason
+        try:
+            await asyncio.sleep(delay_sec)
+            if client_closed.is_set():
+                return
+            final_end_reason = quota_end_reason or "trial_exhausted"
+            quiz_registry.clear(user_id, deck.deck_id)
+            await _safe_send_json(
+                websocket,
+                {
+                    "type": "session_ended",
+                    "reason": final_end_reason,
+                    "voice_returns_at": quota_returns_at_iso,
+                },
+            )
+            client_closed.set()
+            sess = active_session[0]
+            if sess is not None:
+                try:
+                    await sess.close()
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            pass
+
+    async def _quota_ticker() -> None:
+        nonlocal quota_ending, quota_end_reason, quota_returns_at_iso, warning_sent
+        try:
+            while not client_closed.is_set():
+                await asyncio.sleep(15.0)
+                if client_closed.is_set():
+                    break
+                elapsed = int(round(time.monotonic() - session_started_at))
+                await asyncio.to_thread(
+                    billing_service.update_usage_session,
+                    usage_id,
+                    seconds_used=elapsed,
+                    prompt_tokens=total_prompt_tokens,
+                    response_tokens=total_response_tokens,
+                    thoughts_tokens=total_thoughts_tokens,
+                )
+                if quota_ending:
+                    continue
+                rem = active_ent.remaining_seconds - elapsed
+                if not active_ent.entitled and not warning_sent and 0 < rem <= 60:
+                    warning_sent = True
+                    await _safe_send_json(
+                        websocket,
+                        {"type": "usage_warning", "remaining_seconds": max(1, rem)},
+                    )
+                if rem <= 0:
+                    quota_ending = True
+                    cancel_idle_timer()
+                    fresh_ent = await asyncio.to_thread(billing_service.get_entitlement, user_id)
+                    quota_end_reason = fresh_ent.block_reason or (
+                        "trial_exhausted" if not active_ent.entitled else "window_cooldown"
+                    )
+                    quota_returns_at_iso = (
+                        fresh_ent.voice_returns_at.isoformat() if fresh_ent.voice_returns_at else None
+                    )
+                    if quota_end_reason == "trial_exhausted":
+                        bye = (
+                            "(The student's free voice minutes for today just finished. "
+                            "Say ONE short, warm, in-character goodbye referencing what you just worked on "
+                            "and let them know you'll pick right back up once they unlock Pro. Then stop talking.)"
+                        )
+                    else:
+                        bye = (
+                            "(The student hit their current voice study window limit and needs a short break. "
+                            "Say ONE short, supportive, in-character goodbye telling them they put in solid work "
+                            "and you'll be ready when voice opens back up. Then stop talking.)"
+                        )
+                    await send_text_turn(bye)
+                    # Safety cap in case turn_complete never arrives
+                    quota_close_task[0] = asyncio.create_task(_finish_quota_close(12.0))
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("Quota ticker error: %s", exc)
+
     upstream = asyncio.create_task(client_to_gemini())
+    quota_task = asyncio.create_task(_quota_ticker())
     sent_ready = False
     max_reconnects = 3
     attempt_num = 0
@@ -866,6 +963,12 @@ async def run_voice_quiz_session(
                             sru = getattr(response, "session_resumption_update", None)
                             if sru and getattr(sru, "new_handle", None):
                                 resumption_handle = sru.new_handle
+
+                            usage = getattr(response, "usage_metadata", None)
+                            if usage is not None:
+                                total_prompt_tokens += int(getattr(usage, "prompt_token_count", 0) or 0)
+                                total_response_tokens += int(getattr(usage, "response_token_count", 0) or 0)
+                                total_thoughts_tokens += int(getattr(usage, "thoughts_token_count", 0) or 0)
 
                             tool_call = getattr(response, "tool_call", None)
                             if tool_call and getattr(tool_call, "function_calls", None):
@@ -1288,7 +1391,15 @@ async def run_voice_quiz_session(
                                         time.monotonic() - greeting_started_at,
                                     )
 
+                                if quota_ending:
+                                    t = quota_close_task[0]
+                                    if t and not t.done():
+                                        t.cancel()
+                                    quota_close_task[0] = asyncio.create_task(_finish_quota_close(3.5))
+                                    continue
+
                                 if idle_stage == 2:
+                                    final_end_reason = "idle"
                                     idle_task[0] = asyncio.create_task(_finish_idle_close(3.5))
                                     continue
 
@@ -1405,6 +1516,29 @@ async def run_voice_quiz_session(
             _schedule_bg_section_review(sec_k, require_session_min=True)
 
         cancel_idle_timer()
+        qt = quota_close_task[0]
+        if qt and not qt.done():
+            qt.cancel()
+        quota_task.cancel()
+        await asyncio.gather(quota_task, return_exceptions=True)
+
+        total_elapsed_sec = int(round(time.monotonic() - session_started_at))
+        if client_explicit_end and final_end_reason == "disconnect":
+            final_end_reason = "user"
+        try:
+            await asyncio.to_thread(
+                billing_service.update_usage_session,
+                usage_id,
+                seconds_used=total_elapsed_sec,
+                prompt_tokens=total_prompt_tokens,
+                response_tokens=total_response_tokens,
+                thoughts_tokens=total_thoughts_tokens,
+                ended=True,
+                end_reason=final_end_reason,
+            )
+        except Exception:
+            pass
+
         client_closed.set()
         active_session[0] = None
         upstream.cancel()

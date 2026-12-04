@@ -247,3 +247,47 @@ class SectionSessionReport(BaseModel):
     transcript: list[TranscriptTurn] = Field(default_factory=list)
     quiz_log: list[QuizAttemptLog] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class PlanBadgeConfig(BaseModel):
+    label: str
+    style: str = "accent"  # "accent" | "subtle"
+
+
+class PublicAppConfig(BaseModel):
+    paywall_headline: str
+    paywall_subhead: str
+    paywall_benefits: list[str] = Field(default_factory=list)
+    voice_limit_hours: float
+    voice_limit_period: str  # e.g. "week"
+    plan_badges: dict[str, PlanBadgeConfig] = Field(default_factory=dict)
+    persona_trial_lines: dict[str, str] = Field(default_factory=dict)
+    deck_limit_line: str = ""
+    terms_url: str = ""
+    privacy_url: str = ""
+    free_daily_voice_seconds: int = 300
+    free_max_decks: int | None = None
+
+
+class UserEntitlement(BaseModel):
+    entitled: bool = False
+    tier: str = "free"  # "free" | "pro"
+    status: str = "free"  # "free" | "active" | "trialing" | "grace_period" | "billing_issue" | "canceled" | "expired" | "admin_grant"
+    plan_id: str = "free"
+    product_id: str = ""
+    billing_issue: bool = False
+    grace_period_until: datetime | None = None
+    current_period_end: datetime | None = None
+    can_start_voice: bool = True
+    block_reason: str | None = None  # "trial_exhausted" | "window_cooldown" | "pool_exhausted" | None
+    voice_returns_at: datetime | None = None
+    remaining_seconds: int = 300
+    free_decks_used: int = 0
+    free_decks_limit: int | None = None
+
+
+class PaywallEventIn(BaseModel):
+    event: str = Field(..., min_length=1, max_length=64)
+    source: str = Field(default="", max_length=64)
+    product_id: str = Field(default="", max_length=128)
+    outcome: str = Field(default="", max_length=128)

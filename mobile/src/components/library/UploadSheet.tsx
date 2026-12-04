@@ -30,7 +30,8 @@ import {
   X,
 } from 'lucide-react-native';
 
-import { api, StudyDeck } from '@/api/client';
+import { useRouter } from 'expo-router';
+import { api, ApiError, StudyDeck } from '@/api/client';
 import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
@@ -112,6 +113,7 @@ export function UploadSheet({
   onUploaded,
   initialFile = null,
 }: UploadSheetProps) {
+  const router = useRouter();
   const { colors } = useTheme();
   const { token } = useAuth();
 
@@ -213,6 +215,11 @@ export function UploadSheet({
     } catch (err) {
       setUploading(false);
       setProgressPct(0);
+      if (err instanceof ApiError && err.status === 402) {
+        onClose();
+        router.push({ pathname: '/paywall', params: { source: 'upload' } });
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Upload failed. Please try again.');
     }
   };

@@ -212,6 +212,67 @@ export interface SectionSessionSummarizePayload {
   quiz_log?: QuizAttemptLog[];
 }
 
+export interface PlanBadgeConfig {
+  label: string;
+  style: 'accent' | 'subtle' | string;
+}
+
+export interface PublicAppConfig {
+  paywall_headline: string;
+  paywall_subhead: string;
+  paywall_benefits: string[];
+  voice_limit_hours: number;
+  voice_limit_period: string;
+  plan_badges: Record<string, PlanBadgeConfig>;
+  persona_trial_lines: Record<string, string>;
+  deck_limit_line: string;
+  terms_url: string;
+  privacy_url: string;
+  free_daily_voice_seconds: number;
+  free_max_decks: number | null;
+}
+
+export interface UserEntitlement {
+  entitled: boolean;
+  tier: 'free' | 'pro' | string;
+  status: string;
+  plan_id: string;
+  product_id: string;
+  billing_issue: boolean;
+  grace_period_until: string | null;
+  current_period_end: string | null;
+  can_start_voice: boolean;
+  block_reason: 'trial_exhausted' | 'window_cooldown' | 'pool_exhausted' | null;
+  voice_returns_at: string | null;
+  remaining_seconds: number;
+  free_decks_used: number;
+  free_decks_limit: number | null;
+}
+
+export interface PaywallEventPayload {
+  event:
+    | 'paywall_viewed'
+    | 'plan_selected'
+    | 'purchase_started'
+    | 'purchase_succeeded'
+    | 'purchase_cancelled'
+    | 'purchase_failed'
+    | 'restore_tapped'
+    | 'restore_succeeded';
+  source: string;
+  product_id?: string;
+  outcome?: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 function friendlyNetworkError(err: unknown): Error {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   const lower = raw.toLowerCase();
@@ -368,7 +429,7 @@ async function uploadFormDataOnce(
       } catch {
         // ignore parse failure
       }
-      reject(new Error(detail));
+      reject(new ApiError(detail, status));
     };
 
     xhr.onerror = () => {
@@ -505,6 +566,16 @@ export const api = {
     payload: SectionSessionSummarizePayload
   ) =>
     request<SectionSessionReport>(`/api/decks/${deckId}/sessions/summarize`, {
+      method: 'POST',
+      token,
+      body: payload,
+    }),
+  getPublicConfig: () => request<PublicAppConfig>('/api/config/public'),
+  getEntitlement: (token: string) => request<UserEntitlement>('/api/me/entitlement', { token }),
+  syncEntitlement: (token: string) =>
+    request<UserEntitlement>('/api/me/entitlement/sync', { method: 'POST', token }),
+  trackPaywallEvent: (token: string, payload: PaywallEventPayload) =>
+    request<{ ok: boolean; id: string }>('/api/analytics/paywall', {
       method: 'POST',
       token,
       body: payload,
