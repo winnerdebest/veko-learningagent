@@ -50,9 +50,18 @@ class Settings(BaseSettings):
     revenuecat_entitlement_id: str = "veko_pro"
     enforce_auth_on_ws: bool = False
 
-    # Admin Portal Auth (set on Render; never commit real password)
-    admin_email: str = "admin@veko.app"
+    # Admin Portal Auth (Google OAuth + email allowlist; optional password fallback)
+    admin_emails: str = "winnerbrown9@gmail.com"
+    admin_portal_url: str = ""
+    admin_email: str = "winnerbrown9@gmail.com"
     admin_password: str = ""
+
+    @property
+    def admin_email_allowlist(self) -> set[str]:
+        emails = {e.strip().lower() for e in self.admin_emails.split(",") if e.strip()}
+        if self.admin_email.strip():
+            emails.add(self.admin_email.strip().lower())
+        return emails
 
     @property
     def live_models(self) -> list[str]:

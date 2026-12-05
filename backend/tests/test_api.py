@@ -588,3 +588,31 @@ def test_admin_api_end_to_end(monkeypatch) -> None:
         billing_service.set_config_key("free_daily_voice_seconds", orig_cfg["free_daily_voice_seconds"])
         billing_service.set_config_key("plan_badges", orig_cfg["plan_badges"])
 
+
+def test_admin_google_oauth_allowlist_and_redirect_guard(monkeypatch) -> None:
+    from app.config import settings
+    from app.main import _is_allowed_admin_redirect
+
+    assert "winnerbrown9@gmail.com" in settings.admin_email_allowlist
+    assert _is_allowed_admin_redirect("http://localhost:3001/api/auth/callback") is True
+    assert _is_allowed_admin_redirect("https://veko-admin.vercel.app/api/auth/callback") is True
+    assert _is_allowed_admin_redirect("https://evil.example.com/api/auth/callback") is False
+    assert _is_allowed_admin_redirect("https://veko-admin.vercel.app/not-callback") is False
+
+    # Open redirect attempt is rejected with 400
+    monkeypatch.setattr(settings, "google_client_id", "test-cid")
+    monkeypatch.setattr(settings, "google_client_secret", "test-csec")
+    bad = client.get(
+        "/api/admin/auth/google/start?redirect_to=https://evil.example.com/api/auth/callback",
+        follow_redirects=False,
+    )
+    assert bad.status_code == 400
+
+    good = client.get(
+        "/api/admin/auth/google/start?redirect_to=https://veko-admin.vercel.app/api/auth/callback",
+        follow_redirects=False,
+    )
+    assert good.status_code == 307
+    assert "accounts.google.com/o/oauth2/v2/auth" in good.headers["location"]
+
+

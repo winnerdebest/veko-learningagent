@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 import jwt
@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 
 logger = logging.getLogger("veko")
 
-from app.admin_api import router as admin_router
+from app.admin_api import _create_admin_token, router as admin_router
 from app.auth import (
     DEFAULT_DEV_USER_ID,
     create_access_token,
@@ -138,27 +138,58 @@ async def login_account(payload: LoginRequest) -> AuthResponse:
     return AuthResponse(token=token, user=user)
 
 
-def _create_oauth_state(redirect_uri: str, direct_redirect: bool = False) -> str:
+def _is_allowed_admin_redirect(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if not parsed.path.endswith("/api/auth/callback"):
+        return False
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1"):
+        return True
+    if parsed.scheme == "https" and (host.endswith(".vercel.app") or host.endswith(".veko.app")):
+        return True
+    if settings.admin_portal_url.strip():
+        allowed_host = (urlparse(settings.admin_portal_url.strip()).hostname or "").lower()
+        if allowed_host and host == allowed_host and parsed.scheme == "https":
+            return True
+    return False
+
+
+def _create_oauth_state(
+    redirect_uri: str,
+    direct_redirect: bool = False,
+    admin_mode: bool = False,
+) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "purpose": "google_oauth",
         "redirect": redirect_uri,
         "direct": direct_redirect,
+        "admin": admin_mode,
         "exp": int((now + timedelta(minutes=10)).timestamp()),
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
 
 
-def _verify_oauth_state(state: str) -> tuple[str, bool]:
+def _verify_oauth_state(state: str) -> tuple[str, bool, bool]:
     try:
         payload = jwt.decode(state, settings.jwt_secret, algorithms=["HS256"])
         if payload.get("purpose") != "google_oauth":
             raise ValueError("Invalid state purpose")
         redirect_uri = str(payload.get("redirect") or settings.mobile_auth_redirect_uri)
         direct = bool(payload.get("direct", False))
+        admin_mode = bool(payload.get("admin", False))
+        if admin_mode:
+            if not _is_allowed_admin_redirect(redirect_uri):
+                raise ValueError("Disallowed admin redirect URL")
+            return redirect_uri, True, True
         if not (redirect_uri.startswith("veko://") or redirect_uri.startswith("exp://")):
-            return settings.mobile_auth_redirect_uri, direct
-        return redirect_uri, direct
+            return settings.mobile_auth_redirect_uri, direct, False
+        return redirect_uri, direct, False
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid or expired Google sign-in session.") from exc
 
@@ -232,6 +263,34 @@ async def google_oauth_start(
     return RedirectResponse(url=f"https://accounts.google.com/o/oauth2/v2/auth?{params}")
 
 
+@app.get("/api/admin/auth/google/start")
+async def admin_google_oauth_start(
+    redirect_to: str = Query(...),
+) -> RedirectResponse:
+    if not settings.google_oauth_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Google sign-in is not configured on the server yet.",
+        )
+    target = redirect_to.strip()
+    if not _is_allowed_admin_redirect(target):
+        raise HTTPException(status_code=400, detail="Disallowed admin callback URL.")
+    state = _create_oauth_state(target, direct_redirect=True, admin_mode=True)
+    callback_url = f"{settings.backend_public_url.rstrip('/')}/api/auth/google/callback"
+    params = urlencode(
+        {
+            "client_id": settings.google_client_id,
+            "redirect_uri": callback_url,
+            "response_type": "code",
+            "scope": "openid email profile",
+            "access_type": "online",
+            "prompt": "select_account",
+            "state": state,
+        }
+    )
+    return RedirectResponse(url=f"https://accounts.google.com/o/oauth2/v2/auth?{params}")
+
+
 @app.get("/api/auth/google/callback")
 async def google_oauth_callback(
     code: str | None = Query(default=None),
@@ -240,9 +299,10 @@ async def google_oauth_callback(
 ) -> Response:
     target_redirect = settings.mobile_auth_redirect_uri
     direct_redirect = False
+    admin_mode = False
     if state:
         try:
-            target_redirect, direct_redirect = _verify_oauth_state(state)
+            target_redirect, direct_redirect, admin_mode = _verify_oauth_state(state)
         except HTTPException:
             err_link = f"{target_redirect}?error=session_expired"
             if direct_redirect:
@@ -283,14 +343,14 @@ async def google_oauth_callback(
             )
             if token_res.status_code != 200:
                 logger.warning("Google token exchange failed: %s", token_res.text)
-                return _oauth_bounce_html(
+                return _finish(
                     f"{target_redirect}?error=token_exchange_failed",
                     "Couldn't finish sign-in",
                     "Google rejected the sign-in token. Tap below to try again.",
                 )
             access_token = token_res.json().get("access_token")
             if not access_token:
-                return _oauth_bounce_html(
+                return _finish(
                     f"{target_redirect}?error=missing_access_token",
                     "Couldn't finish sign-in",
                     "Missing Google access token. Tap below to try again.",
@@ -301,26 +361,41 @@ async def google_oauth_callback(
                 headers={"Authorization": f"Bearer {access_token}"},
             )
             if userinfo_res.status_code != 200:
-                return _oauth_bounce_html(
+                return _finish(
                     f"{target_redirect}?error=userinfo_failed",
                     "Couldn't load profile",
                     "Google didn't return your email. Tap below to try again.",
                 )
             info = userinfo_res.json()
             email = (info.get("email") or "").strip().lower()
+            email_verified = info.get("email_verified", True) is not False
             name = (info.get("name") or info.get("given_name") or "").strip()
             if not email:
-                return _oauth_bounce_html(
+                return _finish(
                     f"{target_redirect}?error=no_email",
                     "No email found",
                     "Your Google account didn't share an email address.",
                 )
     except Exception as exc:
         logger.exception("Google OAuth callback error: %s", exc)
-        return _oauth_bounce_html(
+        return _finish(
             f"{target_redirect}?error=network_error",
             "Connection hiccup",
             "Couldn't reach Google right now. Tap below to try again.",
+        )
+
+    if admin_mode:
+        if not email_verified or email not in settings.admin_email_allowlist:
+            logger.warning("Blocked unauthorized admin Google sign-in attempt: %s", email)
+            return RedirectResponse(
+                url=f"{target_redirect}?error=unauthorized_email",
+                status_code=302,
+            )
+        admin_jwt = _create_admin_token(email)
+        sep = "&" if "?" in target_redirect else "?"
+        return RedirectResponse(
+            url=f"{target_redirect}{sep}{urlencode({'token': admin_jwt})}",
+            status_code=302,
         )
 
     user = user_store.upsert_oauth_user(email=email, name=name)
