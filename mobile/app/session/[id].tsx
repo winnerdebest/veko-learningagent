@@ -61,6 +61,11 @@ import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
 import { useSubscription } from '@/context/SubscriptionContext';
+import {
+  cancelUnstudiedDeckReminder,
+  cancelVoiceReadyReminder,
+  scheduleVoiceReadyReminder,
+} from '@/services/notifications';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII } from '@/theme/tokens';
 import { VekoAudio } from '../../modules/veko-audio';
@@ -345,6 +350,14 @@ export default function VoiceSessionScreen() {
             setVoiceReturnsAt(freshEnt.voice_returns_at);
             setStatus('ended');
             setEndReason(freshEnt.block_reason);
+            scheduleVoiceReadyReminder({
+              returnsAtIso: freshEnt.voice_returns_at,
+              reason: freshEnt.block_reason,
+              vibe,
+              deckId: String(id || ''),
+              deckTitle: rawTitle || '',
+              authToken: token,
+            }).catch(() => {});
             return;
           }
           router.replace({
@@ -446,6 +459,8 @@ export default function VoiceSessionScreen() {
             reconnectAttemptsRef.current = 0;
             setStatus('live');
             setStatusNote('Listening');
+            cancelUnstudiedDeckReminder(String(id || '')).catch(() => {});
+            cancelVoiceReadyReminder().catch(() => {});
             if (!hasConnectedOnceRef.current) {
               hasConnectedOnceRef.current = true;
               sessionStartedAtRef.current = Date.now();
@@ -529,8 +544,24 @@ export default function VoiceSessionScreen() {
             if (reason === 'window_cooldown' || reason === 'pool_exhausted') {
               setVoiceReturnsAt(msg.voice_returns_at || null);
               setEndReason(reason);
+              scheduleVoiceReadyReminder({
+                returnsAtIso: msg.voice_returns_at || null,
+                reason,
+                vibe,
+                deckId: String(id || ''),
+                deckTitle: rawTitle || '',
+                authToken: token,
+              }).catch(() => {});
             } else if (reason === 'trial_exhausted') {
               setEndReason('trial_exhausted');
+              scheduleVoiceReadyReminder({
+                returnsAtIso: msg.voice_returns_at || null,
+                reason: 'trial_exhausted',
+                vibe,
+                deckId: String(id || ''),
+                deckTitle: rawTitle || '',
+                authToken: token,
+              }).catch(() => {});
               // Smooth transition from end-of-session screen into Paywall (not an abrupt mid-audio jump)
               trialNavTimerRef.current = setTimeout(() => {
                 if (!mounted) return;

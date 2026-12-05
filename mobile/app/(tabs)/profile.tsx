@@ -1,5 +1,6 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Alert,
   Linking,
   Platform,
   Pressable,
@@ -15,8 +16,10 @@ import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import {
   AlertTriangle,
+  Bell,
   BookOpen,
   ChevronRight,
+  Clock,
   Coffee,
   Flame,
   LogOut,
@@ -33,6 +36,16 @@ import { GroupedCard } from '@/components/ui/GroupedCard';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
 import { useSubscription } from '@/context/SubscriptionContext';
+import {
+  DEFAULT_NOTIFICATION_PREFS,
+  loadNotificationPrefs,
+  NotificationPrefs,
+  registerPushTokenIfPermitted,
+  requestNotificationPermission,
+  saveNotificationPrefs,
+  syncDailyStudyReminder,
+  unregisterPushTokenOnSignOut,
+} from '@/services/notifications';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII } from '@/theme/tokens';
 
@@ -69,6 +82,11 @@ export default function ProfileScreen() {
   const { entitlement, publicConfig, refreshEntitlement } = useSubscription();
 
   const [deckCount, setDeckCount] = useState(0);
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(DEFAULT_NOTIFICATION_PREFS);
+
+  useEffect(() => {
+    loadNotificationPrefs().then(setNotifPrefs).catch(() => {});
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
@@ -136,10 +154,49 @@ export default function ProfileScreen() {
   const handleSwitchVibe = (next: TutorVibe) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     saveOnboarding({ default_vibe: next }).catch(() => {});
+    if (notifPrefs.dailyEnabled && notifPrefs.studyReminders) {
+      syncDailyStudyReminder(notifPrefs, next).catch(() => {});
+    }
+  };
+
+  const handleToggleNotifPref = async (
+    key: 'studyReminders' | 'cooldownAlerts' | 'dailyEnabled',
+    nextVal: boolean
+  ) => {
+    Haptics.selectionAsync().catch(() => {});
+    if (nextVal) {
+      const granted = await requestNotificationPermission();
+      if (!granted) {
+        Alert.alert(
+          'Notifications are off',
+          'Enable notifications for Veko in your device Settings to get study reminders and voice-ready alerts.',
+          [
+            { text: 'Not Now', style: 'cancel' },
+            { text: 'Open Settings', onPress: () => Linking.openSettings().catch(() => {}) },
+          ]
+        );
+        return;
+      }
+      if (token) {
+        registerPushTokenIfPermitted(token).catch(() => {});
+      }
+    }
+
+    const updated: NotificationPrefs = { ...notifPrefs, [key]: nextVal };
+    if (key === 'studyReminders' && !nextVal) {
+      updated.dailyEnabled = false;
+    }
+    if (key === 'dailyEnabled' && nextVal) {
+      updated.studyReminders = true;
+    }
+    setNotifPrefs(updated);
+    await saveNotificationPrefs(updated);
+    await syncDailyStudyReminder(updated, activeVibe);
   };
 
   const handleSignOut = async () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    await unregisterPushTokenOnSignOut(token);
     await signOut();
     router.replace('/auth?mode=login');
   };
@@ -446,6 +503,70 @@ export default function ProfileScreen() {
               </View>
               <Text style={[styles.settingTitle, { color: colors.danger }]}>Sign Out</Text>
             </Pressable>
+          </GroupedCard>
+
+          <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>NOTIFICATIONS</Text>
+          <GroupedCard padded={false} style={styles.settingsCard}>
+            <View style={styles.settingRow}>
+              <View style={[styles.iosIcon, { backgroundColor: '#0FA974' }]}>
+                <Bell size={15} color="#FFFFFF" strokeWidth={2.2} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.settingTitle, { color: colors.ink }]}>Study Nudges</Text>
+                <Text style={[styles.settingSub, { color: colors.inkSecondary }]}>
+                  Remind me about unstudied slides
+                </Text>
+              </View>
+              <Switch
+                value={notifPrefs.studyReminders}
+                onValueChange={(v) => handleToggleNotifPref('studyReminders', v)}
+                trackColor={{ false: colors.surfaceSubtle, true: colors.accent }}
+                thumbColor="#FFFFFF"
+                accessibilityLabel="Study Nudges for unstudied slides"
+              />
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+            <View style={styles.settingRow}>
+              <View style={[styles.iosIcon, { backgroundColor: '#0EA5E9' }]}>
+                <Clock size={15} color="#FFFFFF" strokeWidth={2.2} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.settingTitle, { color: colors.ink }]}>Voice Ready Alerts</Text>
+                <Text style={[styles.settingSub, { color: colors.inkSecondary }]}>
+                  Ping when a cooldown ends
+                </Text>
+              </View>
+              <Switch
+                value={notifPrefs.cooldownAlerts}
+                onValueChange={(v) => handleToggleNotifPref('cooldownAlerts', v)}
+                trackColor={{ false: colors.surfaceSubtle, true: colors.accent }}
+                thumbColor="#FFFFFF"
+                accessibilityLabel="Voice Ready Alerts when cooldown ends"
+              />
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+            <View style={styles.settingRow}>
+              <View style={[styles.iosIcon, { backgroundColor: '#F59E0B' }]}>
+                <Flame size={15} color="#FFFFFF" strokeWidth={2.2} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.settingTitle, { color: colors.ink }]}>Daily Check-In</Text>
+                <Text style={[styles.settingSub, { color: colors.inkSecondary }]}>
+                  8:00 PM nudge in {activeVibeObj.label} vibe
+                </Text>
+              </View>
+              <Switch
+                value={notifPrefs.dailyEnabled}
+                onValueChange={(v) => handleToggleNotifPref('dailyEnabled', v)}
+                trackColor={{ false: colors.surfaceSubtle, true: colors.accent }}
+                thumbColor="#FFFFFF"
+                accessibilityLabel="Daily 8 PM study check-in notification"
+              />
+            </View>
           </GroupedCard>
         </Animated.View>
       </ScrollView>

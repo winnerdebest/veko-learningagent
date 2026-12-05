@@ -191,6 +191,20 @@ class SubscriptionEventRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
 
 
+class UserPushTokenRow(Base):
+    __tablename__ = "user_push_tokens"
+
+    token: Mapped[str] = mapped_column(String(255), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    platform: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
 def build_engine(database_url: str | None = None):
     url = database_url or settings.effective_database_url
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}

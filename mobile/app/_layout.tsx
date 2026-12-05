@@ -1,20 +1,39 @@
 import React, { useEffect } from 'react';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { Stack } from 'expo-router';
+import { Stack, useRouter } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 
 import { ConnectionBanner } from '@/components/ui/ConnectionBanner';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { SubscriptionProvider } from '@/context/SubscriptionContext';
+import {
+  initNotificationPresentation,
+  registerPushTokenIfPermitted,
+  subscribeNotificationResponses,
+} from '@/services/notifications';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
 function RootNavigator() {
+  const router = useRouter();
   const { colors } = useTheme();
-  const { initializing } = useAuth();
+  const { initializing, token } = useAuth();
+
+  useEffect(() => {
+    initNotificationPresentation();
+    return subscribeNotificationResponses((route) => {
+      router.push(route as any);
+    });
+  }, [router]);
+
+  useEffect(() => {
+    if (token) {
+      registerPushTokenIfPermitted(token).catch(() => {});
+    }
+  }, [token]);
 
   useEffect(() => {
     if (!initializing) {

@@ -616,3 +616,25 @@ def test_admin_google_oauth_allowlist_and_redirect_guard(monkeypatch) -> None:
     assert "accounts.google.com/o/oauth2/v2/auth" in good.headers["location"]
 
 
+def test_push_token_registration_lifecycle() -> None:
+    from app.services.push import push_service
+
+    guest = client.post("/api/auth/guest").json()
+    headers = {"Authorization": f"Bearer {guest['token']}"}
+    uid = guest["user"]["id"]
+    fake_tok = f"ExponentPushToken[test_{uid[:10]}]"
+
+    reg = client.post(
+        "/api/me/push-token",
+        headers=headers,
+        json={"token": fake_tok, "platform": "android"},
+    )
+    assert reg.status_code == 200 and reg.json()["ok"] is True
+    assert fake_tok in push_service.list_user_tokens(uid)
+
+    rem = client.delete(f"/api/me/push-token?token={fake_tok}", headers=headers)
+    assert rem.status_code == 200 and rem.json()["removed"] == 1
+    assert fake_tok not in push_service.list_user_tokens(uid)
+
+
+

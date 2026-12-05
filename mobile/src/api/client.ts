@@ -580,6 +580,19 @@ export const api = {
       token,
       body: payload,
     }),
+  registerPushToken: (token: string, pushToken: string, platform: string) =>
+    request<{ ok: boolean }>('/api/me/push-token', {
+      method: 'POST',
+      token,
+      body: { token: pushToken, platform },
+    }),
+  unregisterPushToken: (token: string, pushToken?: string) => {
+    const qs = pushToken ? `?token=${encodeURIComponent(pushToken)}` : '';
+    return request<{ ok: boolean; removed: number }>(`/api/me/push-token${qs}`, {
+      method: 'DELETE',
+      token,
+    });
+  },
   uploadMaterial: uploadFile,
   uploadImages,
 };

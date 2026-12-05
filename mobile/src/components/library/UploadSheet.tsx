@@ -35,6 +35,7 @@ import { api, ApiError, StudyDeck } from '@/api/client';
 import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
+import { scheduleUnstudiedDeckReminder } from '@/services/notifications';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII, SPRING_CONFIG } from '@/theme/tokens';
 
@@ -115,7 +116,7 @@ export function UploadSheet({
 }: UploadSheetProps) {
   const router = useRouter();
   const { colors } = useTheme();
-  const { token } = useAuth();
+  const { token, user } = useAuth();
 
   const [photos, setPhotos] = useState<PickedFile[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -207,6 +208,13 @@ export function UploadSheet({
 
       setProgressPct(100);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      // Schedule a gentle 4-hour nudge in case the student doesn't start a session on this deck
+      scheduleUnstudiedDeckReminder({
+        deckId: deck.deck_id,
+        title: deck.title,
+        vibe: user?.default_vibe || 'chill',
+        authToken: token,
+      }).catch(() => {});
       setTimeout(() => {
         setUploading(false);
         setPhotos([]);

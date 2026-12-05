@@ -47,6 +47,7 @@ from app.models import (
 from app.personas import PERSONAS, VOICE_OPTIONS
 from app.services.billing import billing_service
 from app.services.gemini_live import run_voice_quiz_session
+from app.services.push import push_service
 from app.services.pdf_extractor import (
     build_study_deck_from_image,
     build_study_deck_from_images,
@@ -493,9 +494,33 @@ async def track_paywall_event(
     return {"ok": True, "id": ev_id}
 
 
+@app.post("/api/me/push-token")
+async def register_my_push_token(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+) -> dict:
+    body = await request.json()
+    token = str((body or {}).get("token") or "").strip()
+    platform = str((body or {}).get("platform") or "unknown").strip()
+    if not token:
+        raise HTTPException(status_code=422, detail="Push token is required.")
+    ok = push_service.register_token(user_id=user_id, token=token, platform=platform)
+    return {"ok": ok}
+
+
+@app.delete("/api/me/push-token")
+async def unregister_my_push_token(
+    token: str | None = Query(default=None),
+    user_id: str = Depends(get_current_user_id),
+) -> dict:
+    removed = push_service.unregister_token(user_id=user_id, token=token)
+    return {"ok": True, "removed": removed}
+
+
 @app.post("/api/billing/revenuecat/webhook")
 async def revenuecat_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     authorization: str | None = Header(default=None),
 ) -> dict:
     secret = settings.revenuecat_webhook_secret.strip()
@@ -507,6 +532,18 @@ async def revenuecat_webhook(
             raise HTTPException(status_code=401, detail="Invalid webhook authorization.")
     payload = await request.json()
     handled = billing_service.handle_revenuecat_webhook(payload if isinstance(payload, dict) else {})
+    if handled and isinstance(payload, dict):
+        ev = payload.get("event") if isinstance(payload.get("event"), dict) else payload
+        ev_type = str(ev.get("type") or "").strip().upper()
+        app_uid = str(ev.get("app_user_id") or "").strip()
+        if ev_type == "BILLING_ISSUE" and app_uid:
+            background_tasks.add_task(
+                push_service.notify_user,
+                app_uid,
+                title="Payment needs attention",
+                body="Your Veko Pro access is still active during the grace period. Update your payment method so it isn't interrupted.",
+                data={"route": "/(tabs)/profile", "kind": "billing_issue"},
+            )
     return {"ok": handled}
 
 
