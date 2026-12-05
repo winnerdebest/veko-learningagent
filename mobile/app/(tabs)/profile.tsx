@@ -16,7 +16,6 @@ import * as Haptics from 'expo-haptics';
 import {
   AlertTriangle,
   BookOpen,
-  CheckCircle2,
   ChevronRight,
   Coffee,
   Flame,
@@ -311,42 +310,21 @@ export default function ProfileScreen() {
             >
               <View style={styles.proCardTop}>
                 <View style={styles.proHeaderRow}>
-                  <View style={[styles.proBrandPill, { backgroundColor: colors.accentSoft }]}>
-                    <MiniWaveform active color={colors.accent} />
-                    <Text style={[styles.proBrandText, { color: colors.accent }]}>VEKO PRO</Text>
-                  </View>
-
-                  {entitlement?.entitled ? (
-                    <View
-                      style={[
-                        styles.proStatusPill,
-                        { backgroundColor: colors.accentSoft },
-                      ]}
-                    >
-                      <CheckCircle2 size={13} color={colors.accent} strokeWidth={2.4} />
-                      <Text style={[styles.proStatusText, { color: colors.accent }]}>Active</Text>
-                    </View>
-                  ) : (
-                    <View
-                      style={[
-                        styles.proStatusPill,
-                        { backgroundColor: colors.surfaceSubtle },
-                      ]}
-                    >
-                      <Text style={[styles.proStatusText, { color: colors.inkSecondary }]}>
-                        {freeRemainingMins > 0
-                          ? `${freeRemainingMins} min left today`
-                          : 'Daily limit used'}
-                      </Text>
-                    </View>
-                  )}
+                  <Text style={[styles.proCardTitle, { color: colors.ink }]}>Veko Pro</Text>
+                  <Text
+                    style={[
+                      styles.proStatusLabel,
+                      { color: entitlement?.entitled ? colors.accent : colors.inkSecondary },
+                    ]}
+                  >
+                    {entitlement?.entitled
+                      ? 'Active'
+                      : freeRemainingMins > 0
+                      ? `${freeRemainingMins} min left today`
+                      : 'Daily limit used'}
+                  </Text>
                 </View>
 
-                <Text style={[styles.proCardTitle, { color: colors.ink }]}>
-                  {entitlement?.entitled
-                    ? 'You’re on Veko Pro'
-                    : 'Study longer with live voice'}
-                </Text>
                 <Text style={[styles.proCardSub, { color: colors.inkSecondary }]}>
                   {entitlement?.entitled
                     ? renewalLabel
@@ -360,7 +338,7 @@ export default function ProfileScreen() {
 
               <View style={styles.proActionRow}>
                 <Text style={[styles.proActionText, { color: colors.accent }]}>
-                  {entitlement?.entitled ? 'Manage Subscription' : 'See Plans & Pricing'}
+                  {entitlement?.entitled ? 'Manage Subscription' : 'See Plans'}
                 </Text>
                 <ChevronRight size={17} color={colors.accent} strokeWidth={2.2} />
               </View>
@@ -644,45 +622,23 @@ const styles = StyleSheet.create({
   },
   proCardTop: {
     padding: 16,
-    gap: 7,
+    gap: 5,
   },
   proHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
-    marginBottom: 4,
   },
-  proBrandPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: RADII.pill,
-  },
-  proBrandText: {
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.7,
-  },
-  proStatusPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: RADII.pill,
-  },
-  proStatusText: {
-    fontSize: 12,
+  proStatusLabel: {
+    fontSize: 13,
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
   },
   proCardTitle: {
-    fontSize: 17.5,
+    fontSize: 17,
     fontWeight: '700',
-    letterSpacing: -0.35,
+    letterSpacing: -0.3,
   },
   proCardSub: {
     fontSize: 13.5,

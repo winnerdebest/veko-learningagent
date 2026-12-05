@@ -907,18 +907,14 @@ export default function VoiceSessionScreen() {
             contentContainerStyle={styles.fallbackWrap}
             showsVerticalScrollIndicator={false}
           >
-            <View style={[styles.fallbackHalo, { backgroundColor: colors.accentSoft }]}>
-              <VekoCompanion
-                mood={endReason === 'idle' ? 'thinking' : (vibe as VekoMood)}
-                size={96}
-                speaking={false}
-              />
-            </View>
-            <View style={[styles.fallbackEyebrowPill, { backgroundColor: colors.accentSoft }]}>
-              <Text style={[styles.verdictEyebrow, { color: colors.accent }]}>
-                {fallbackCopy.eyebrow}
-              </Text>
-            </View>
+            <VekoCompanion
+              mood={endReason === 'idle' ? 'thinking' : (vibe as VekoMood)}
+              size={84}
+              speaking={false}
+            />
+            <Text style={[styles.verdictEyebrow, { color: colors.accent, marginTop: 14 }]}>
+              {fallbackCopy.eyebrow}
+            </Text>
             <Text style={[styles.fallbackTitle, { color: colors.ink }]}>
               {fallbackCopy.title}
             </Text>
@@ -1937,25 +1933,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 26,
     paddingVertical: 24,
   },
-  fallbackHalo: {
-    width: 122,
-    height: 122,
-    borderRadius: 61,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 16,
-  },
-  fallbackEyebrowPill: {
-    paddingHorizontal: 12,
-    paddingVertical: 5,
-    borderRadius: RADII.pill,
-    marginBottom: 12,
-  },
   fallbackTitle: {
     fontSize: 25,
     fontWeight: '700',
     letterSpacing: -0.6,
     textAlign: 'center',
+    marginTop: 6,
   },
   fallbackBody: {
     fontSize: 15,
