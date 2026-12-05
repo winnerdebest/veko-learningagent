@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     # RevenueCat Subscriptions & Billing
     revenuecat_webhook_secret: str = ""
     revenuecat_secret_api_key: str = ""
-    revenuecat_entitlement_id: str = "pro"
+    revenuecat_entitlement_id: str = "veko_pro"
     enforce_auth_on_ws: bool = False
 
     @property

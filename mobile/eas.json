@@ -13,7 +13,7 @@
       "env": {
         "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com",
         "EXPO_PUBLIC_REVENUECAT_TEST_KEY": "test_gkxgZXWKexBaJRqzMktsWLujXqq",
-        "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "pro"
+        "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "veko_pro"
       }
     },
     "preview": {
@@ -23,14 +23,14 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com",
-        "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "pro"
+        "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "veko_pro"
       }
     },
     "production": {
       "autoIncrement": true,
       "env": {
         "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com",
-        "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "pro"
+        "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "veko_pro"
       }
     }
   }
