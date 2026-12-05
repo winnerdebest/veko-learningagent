@@ -11,7 +11,9 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com",
+        "EXPO_PUBLIC_REVENUECAT_TEST_KEY": "test_gkxgZXWKexBaJRqzMktsWLujXqq",
+        "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "pro"
       }
     },
     "preview": {
@@ -20,13 +22,15 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com",
+        "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "pro"
       }
     },
     "production": {
       "autoIncrement": true,
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com",
+        "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "pro"
       }
     }
   }

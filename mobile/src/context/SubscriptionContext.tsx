@@ -52,6 +52,8 @@ const SubscriptionContext = createContext<SubscriptionContextValue | null>(null)
 const RC_ENTITLEMENT_ID = process.env.EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID || 'pro';
 const RC_IOS_KEY = process.env.EXPO_PUBLIC_REVENUECAT_IOS_KEY || '';
 const RC_ANDROID_KEY = process.env.EXPO_PUBLIC_REVENUECAT_ANDROID_KEY || '';
+// RevenueCat strictly forbids test_ keys in release builds; gate to __DEV__ only
+const RC_TEST_KEY = __DEV__ ? process.env.EXPO_PUBLIC_REVENUECAT_TEST_KEY || '' : '';
 
 function getPurchasesModule(): any | null {
   try {
@@ -121,8 +123,14 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
   const [offeringsError, setOfferingsError] = useState<string | null>(null);
 
   const configuredRef = useRef(false);
+  const loggedInUserRef = useRef<string | null>(null);
+  const tokenRef = useRef<string | null>(token);
   const purchasesRef = useRef<any | null>(getPurchasesModule());
   const sdkAvailable = Boolean(purchasesRef.current);
+
+  useEffect(() => {
+    tokenRef.current = token;
+  }, [token]);
 
   const logPaywallEvent = useCallback(
     (payload: PaywallEventPayload) => {
@@ -160,13 +168,32 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
     async (userId?: string) => {
       const Purchases = purchasesRef.current;
       if (!Purchases) return false;
-      const apiKey = Platform.OS === 'ios' ? RC_IOS_KEY : RC_ANDROID_KEY;
+      const platformKey = Platform.OS === 'ios' ? RC_IOS_KEY : RC_ANDROID_KEY;
+      const apiKey = platformKey || RC_TEST_KEY;
       if (!apiKey) return false;
       if (!configuredRef.current) {
+        if (__DEV__ && Purchases.LOG_LEVEL?.DEBUG && Purchases.setLogLevel) {
+          Purchases.setLogLevel(Purchases.LOG_LEVEL.DEBUG);
+        }
         Purchases.configure({ apiKey, appUserID: userId || undefined });
         configuredRef.current = true;
-      } else if (userId) {
+        loggedInUserRef.current = userId || null;
+
+        if (typeof Purchases.addCustomerInfoUpdateListener === 'function') {
+          Purchases.addCustomerInfoUpdateListener(() => {
+            const activeToken = tokenRef.current;
+            if (!activeToken) return;
+            api
+              .syncEntitlement(activeToken)
+              .then((fresh) => {
+                if (fresh) setEntitlement(fresh);
+              })
+              .catch(() => {});
+          });
+        }
+      } else if (userId && loggedInUserRef.current !== userId) {
         await Purchases.logIn(userId).catch(() => {});
+        loggedInUserRef.current = userId;
       }
       return true;
     },
@@ -230,6 +257,13 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
   useEffect(() => {
     if (!token || !user?.id) {
       setEntitlement(null);
+      if (configuredRef.current && loggedInUserRef.current) {
+        loggedInUserRef.current = null;
+        const Purchases = purchasesRef.current;
+        if (Purchases && typeof Purchases.logOut === 'function') {
+          Purchases.logOut().catch(() => {});
+        }
+      }
       return;
     }
     refreshEntitlement();

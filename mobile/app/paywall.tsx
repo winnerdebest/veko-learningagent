@@ -864,6 +864,27 @@ export default function PaywallScreen() {
               ]}
             >
               <Text style={[styles.devModalTitle, { color: colors.ink }]}>Preview State</Text>
+              {sdkAvailable ? (
+                <Pressable
+                  onPress={() => applyDevState('')}
+                  style={[
+                    styles.devModalRow,
+                    {
+                      backgroundColor: devState === '' ? colors.accentSoft : 'transparent',
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.devModalRowText,
+                      { color: devState === '' ? colors.accent : colors.ink },
+                    ]}
+                  >
+                    Live Store (RevenueCat)
+                  </Text>
+                  {devState === '' ? <Check size={16} color={colors.accent} strokeWidth={2.4} /> : null}
+                </Pressable>
+              ) : null}
               {DEV_STATES.map((item) => {
                 const active = devState === item.id;
                 return (
