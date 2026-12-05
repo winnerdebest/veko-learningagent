@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { NativeModules, Platform } from 'react-native';
+import * as SecureStore from 'expo-secure-store';
 
 import {
   api,
@@ -54,6 +55,28 @@ const RC_IOS_KEY = process.env.EXPO_PUBLIC_REVENUECAT_IOS_KEY || '';
 const RC_ANDROID_KEY = process.env.EXPO_PUBLIC_REVENUECAT_ANDROID_KEY || '';
 // RevenueCat strictly forbids test_ keys in release builds; gate to __DEV__ only
 const RC_TEST_KEY = __DEV__ ? process.env.EXPO_PUBLIC_REVENUECAT_TEST_KEY || '' : '';
+
+function entitlementCacheKey(userId: string): string {
+  const safe = userId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `veko_entitlement_${safe}`;
+}
+
+async function readCachedEntitlement(userId: string): Promise<UserEntitlement | null> {
+  try {
+    const raw = await SecureStore.getItemAsync(entitlementCacheKey(userId));
+    return raw ? (JSON.parse(raw) as UserEntitlement) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedEntitlement(userId: string, ent: UserEntitlement): Promise<void> {
+  try {
+    await SecureStore.setItemAsync(entitlementCacheKey(userId), JSON.stringify(ent));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function getPurchasesModule(): any | null {
   try {
@@ -125,12 +148,29 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
   const configuredRef = useRef(false);
   const loggedInUserRef = useRef<string | null>(null);
   const tokenRef = useRef<string | null>(token);
+  const userIdRef = useRef<string | null>(user?.id || null);
+  const recentPurchaseAtRef = useRef<number>(0);
   const purchasesRef = useRef<any | null>(getPurchasesModule());
   const sdkAvailable = Boolean(purchasesRef.current);
 
   useEffect(() => {
     tokenRef.current = token;
-  }, [token]);
+    userIdRef.current = user?.id || null;
+  }, [token, user?.id]);
+
+  const applyEntitlement = useCallback((ent: UserEntitlement, force = false) => {
+    setEntitlement((prev) => {
+      // Avoid flickering back to Free right after a confirmed purchase while webhook settles
+      const justPurchased = Date.now() - recentPurchaseAtRef.current < 15000;
+      if (!force && justPurchased && prev?.entitled && !ent.entitled) {
+        return prev;
+      }
+      if (userIdRef.current) {
+        writeCachedEntitlement(userIdRef.current, ent);
+      }
+      return ent;
+    });
+  }, []);
 
   const logPaywallEvent = useCallback(
     (payload: PaywallEventPayload) => {
@@ -157,12 +197,12 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
     }
     try {
       const ent = await api.getEntitlement(token);
-      setEntitlement(ent);
+      applyEntitlement(ent);
       return ent;
     } catch {
       return null;
     }
-  }, [token]);
+  }, [applyEntitlement, token]);
 
   const ensureConfigured = useCallback(
     async (userId?: string) => {
@@ -180,13 +220,18 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
         loggedInUserRef.current = userId || null;
 
         if (typeof Purchases.addCustomerInfoUpdateListener === 'function') {
-          Purchases.addCustomerInfoUpdateListener(() => {
+          Purchases.addCustomerInfoUpdateListener((info: any) => {
             const activeToken = tokenRef.current;
             if (!activeToken) return;
+            const activeEnts = info?.entitlements?.active || {};
+            const activeEntry = activeEnts[RC_ENTITLEMENT_ID] || Object.values(activeEnts)[0];
+            if (activeEntry) {
+              recentPurchaseAtRef.current = Date.now();
+            }
             api
               .syncEntitlement(activeToken)
               .then((fresh) => {
-                if (fresh) setEntitlement(fresh);
+                if (fresh) applyEntitlement(fresh);
               })
               .catch(() => {});
           });
@@ -257,6 +302,7 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
   useEffect(() => {
     if (!token || !user?.id) {
       setEntitlement(null);
+      recentPurchaseAtRef.current = 0;
       if (configuredRef.current && loggedInUserRef.current) {
         loggedInUserRef.current = null;
         const Purchases = purchasesRef.current;
@@ -266,10 +312,20 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
       }
       return;
     }
+    // Hydrate cached entitlement immediately so returning Pro users never flash Free
+    let cancelled = false;
+    readCachedEntitlement(user.id).then((cached) => {
+      if (!cancelled && cached) {
+        setEntitlement((prev) => prev || cached);
+      }
+    });
     refreshEntitlement();
     ensureConfigured(user.id).then((ok) => {
       if (ok) refreshOfferings();
     });
+    return () => {
+      cancelled = true;
+    };
   }, [ensureConfigured, refreshEntitlement, refreshOfferings, token, user?.id]);
 
   const purchasePlan = useCallback(
@@ -292,13 +348,46 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
       try {
         const res = await Purchases.purchasePackage(plan.rcPackage);
         const activeEnts = res?.customerInfo?.entitlements?.active || {};
-        const hasPro = Boolean(activeEnts[RC_ENTITLEMENT_ID] || Object.keys(activeEnts).length > 0);
+        const activeEntry: any = activeEnts[RC_ENTITLEMENT_ID] || Object.values(activeEnts)[0] || null;
+        const hasPro = Boolean(activeEntry);
+
+        if (hasPro) {
+          recentPurchaseAtRef.current = Date.now();
+          // Optimistically unlock Pro immediately so UI never flashes Free while backend syncs
+          const optimistic: UserEntitlement = {
+            entitled: true,
+            tier: 'pro',
+            status: 'active',
+            plan_id: plan.productId || 'pro',
+            product_id: plan.productId || String(activeEntry?.productIdentifier || ''),
+            billing_issue: false,
+            grace_period_until: null,
+            current_period_end: activeEntry?.expirationDate || null,
+            can_start_voice: true,
+            block_reason: null,
+            voice_returns_at: null,
+            remaining_seconds: (publicConfig?.voice_limit_hours || 8) * 3600,
+            free_decks_used: entitlement?.free_decks_used ?? 0,
+            free_decks_limit: null,
+          };
+          applyEntitlement(optimistic, true);
+        }
+
         if (token) {
           const synced = await api.syncEntitlement(token).catch(() => null);
-          if (synced) {
-            setEntitlement(synced);
-          } else {
-            await refreshEntitlement();
+          if (synced && synced.entitled) {
+            applyEntitlement(synced, true);
+          } else if (hasPro) {
+            setTimeout(() => {
+              api
+                .syncEntitlement(token)
+                .then((later) => {
+                  if (later && later.entitled) applyEntitlement(later, true);
+                })
+                .catch(() => {});
+            }, 1800);
+          } else if (synced) {
+            applyEntitlement(synced);
           }
         }
         if (hasPro) {
@@ -358,10 +447,33 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
       try {
         const info = await Purchases.restorePurchases();
         const activeEnts = info?.entitlements?.active || {};
-        const hasPro = Boolean(activeEnts[RC_ENTITLEMENT_ID] || Object.keys(activeEnts).length > 0);
+        const activeEntry: any = activeEnts[RC_ENTITLEMENT_ID] || Object.values(activeEnts)[0] || null;
+        const hasPro = Boolean(activeEntry);
+        if (hasPro) {
+          recentPurchaseAtRef.current = Date.now();
+          applyEntitlement(
+            {
+              entitled: true,
+              tier: 'pro',
+              status: 'active',
+              plan_id: String(activeEntry?.productIdentifier || 'pro'),
+              product_id: String(activeEntry?.productIdentifier || ''),
+              billing_issue: false,
+              grace_period_until: null,
+              current_period_end: activeEntry?.expirationDate || null,
+              can_start_voice: true,
+              block_reason: null,
+              voice_returns_at: null,
+              remaining_seconds: (publicConfig?.voice_limit_hours || 8) * 3600,
+              free_decks_used: entitlement?.free_decks_used ?? 0,
+              free_decks_limit: null,
+            },
+            true
+          );
+        }
         if (token) {
           const synced = await api.syncEntitlement(token).catch(() => null);
-          if (synced) setEntitlement(synced);
+          if (synced) applyEntitlement(synced);
         }
         if (hasPro) {
           logPaywallEvent({ event: 'restore_succeeded', source, outcome: 'restored' });

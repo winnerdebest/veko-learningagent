@@ -647,6 +647,10 @@ export default function AuthScreen() {
                   Haptics.selectionAsync().catch(() => {});
                   setErrorMsg(null);
                   setInfoMsg(null);
+                  if (authMode === 'login' && !fromOnboarding) {
+                    router.replace('/onboarding');
+                    return;
+                  }
                   setAuthMode((m) => (m === 'signup' ? 'login' : 'signup'));
                 }}
                 style={styles.switchModeBtn}

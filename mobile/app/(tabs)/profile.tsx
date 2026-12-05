@@ -125,12 +125,6 @@ export default function ProfileScreen() {
     if (pid.includes('lifetime')) return 'Lifetime Access';
     return 'Pro Membership';
   })();
-  const proPoolHoursTotal = publicConfig?.voice_limit_hours || 8;
-  const proRemainingHours = Math.min(
-    proPoolHoursTotal,
-    Math.max(0, (entitlement?.remaining_seconds ?? proPoolHoursTotal * 3600) / 3600)
-  );
-  const proPoolPct = proPoolHoursTotal > 0 ? Math.min(1, proRemainingHours / proPoolHoursTotal) : 1;
 
   const handleToggleDark = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -319,7 +313,7 @@ export default function ProfileScreen() {
               <Pressable
                 onPress={openManageSubscriptions}
                 accessibilityRole="button"
-                accessibilityLabel={`Veko Pro Active. ${planNameLabel}. ${proRemainingHours.toFixed(1)} of ${proPoolHoursTotal} hours left. Manage Subscription`}
+                accessibilityLabel={`Veko Pro Active. ${planNameLabel}. Manage Subscription`}
                 style={({ pressed }) => [{ opacity: pressed ? 0.85 : 1 }]}
               >
                 <View style={styles.proCardTop}>
@@ -342,38 +336,9 @@ export default function ProfileScreen() {
                     {[planNameLabel, renewalLabel].filter(Boolean).join(' · ')}
                   </Text>
 
-                  {/* Live Weekly Voice Pool Meter */}
-                  <View style={styles.meterWrap}>
-                    <View style={styles.meterLabelRow}>
-                      <Text style={[styles.meterLabel, { color: colors.inkSecondary }]}>
-                        Live voice pool
-                      </Text>
-                      <Text style={[styles.meterValue, { color: colors.ink }]}>
-                        {proRemainingHours.toFixed(1)} / {proPoolHoursTotal} hrs left
-                      </Text>
-                    </View>
-                    <View
-                      style={[
-                        styles.meterTrack,
-                        {
-                          backgroundColor:
-                            mode === 'dark'
-                              ? 'rgba(255, 255, 255, 0.1)'
-                              : 'rgba(15, 169, 116, 0.16)',
-                        },
-                      ]}
-                    >
-                      <View
-                        style={[
-                          styles.meterFill,
-                          {
-                            backgroundColor: colors.accent,
-                            width: `${Math.max(4, Math.round(proPoolPct * 100))}%`,
-                          },
-                        ]}
-                      />
-                    </View>
-                  </View>
+                  <Text style={[styles.proCardSub, { color: colors.inkSecondary }]}>
+                    Live voice tutoring, adaptive quizzes, and Coach Reviews unlocked.
+                  </Text>
                 </View>
 
                 <View
@@ -396,7 +361,7 @@ export default function ProfileScreen() {
                 </View>
               </Pressable>
             </View>
-          ) : (
+          ) : entitlement ? (
             <GroupedCard padded={false} style={styles.proCard}>
               <Pressable
                 onPress={() => {
@@ -433,6 +398,11 @@ export default function ProfileScreen() {
                   <ChevronRight size={17} color={colors.accent} strokeWidth={2.2} />
                 </View>
               </Pressable>
+            </GroupedCard>
+          ) : (
+            <GroupedCard style={styles.proLoadingCard}>
+              <View style={[styles.proSkelBar, { backgroundColor: colors.surfaceSubtle }]} />
+              <View style={[styles.proSkelBarSub, { backgroundColor: colors.surfaceSubtle }]} />
             </GroupedCard>
           )}
 
@@ -726,32 +696,20 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
-  meterWrap: {
-    marginTop: 8,
-    gap: 6,
+  proLoadingCard: {
+    borderRadius: 20,
+    gap: 10,
+    paddingVertical: 18,
   },
-  meterLabelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+  proSkelBar: {
+    width: '38%',
+    height: 15,
+    borderRadius: 7,
   },
-  meterLabel: {
-    fontSize: 12.5,
-    fontWeight: '500',
-  },
-  meterValue: {
-    fontSize: 12.5,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-  },
-  meterTrack: {
-    height: 5,
-    borderRadius: RADII.pill,
-    overflow: 'hidden',
-  },
-  meterFill: {
-    height: '100%',
-    borderRadius: RADII.pill,
+  proSkelBarSub: {
+    width: '72%',
+    height: 12,
+    borderRadius: 6,
   },
   proCard: {
     borderRadius: 20,
