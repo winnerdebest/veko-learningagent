@@ -359,6 +359,16 @@ export async function cancelVoiceReadyReminder(): Promise<void> {
   }
 }
 
+export async function cancelAllScheduledReminders(): Promise<void> {
+  const Notifications = getNotificationsModule();
+  if (!Notifications) return;
+  try {
+    await Notifications.cancelAllScheduledNotificationsAsync();
+  } catch {
+    // ignore
+  }
+}
+
 export async function syncDailyStudyReminder(
   prefs: NotificationPrefs,
   vibe: TutorVibe
