@@ -1,16 +1,26 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { Stack } from 'expo-router';
+import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 
 import { ConnectionBanner } from '@/components/ui/ConnectionBanner';
-import { AuthProvider } from '@/context/AuthContext';
+import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { SubscriptionProvider } from '@/context/SubscriptionContext';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 
+SplashScreen.preventAutoHideAsync().catch(() => {});
+
 function RootNavigator() {
   const { colors } = useTheme();
+  const { initializing } = useAuth();
+
+  useEffect(() => {
+    if (!initializing) {
+      SplashScreen.hideAsync().catch(() => {});
+    }
+  }, [initializing]);
   return (
     <>
       <StatusBar style={colors.statusBar} />
