@@ -21,13 +21,12 @@ import {
   Flame,
   LogOut,
   Moon,
-  RotateCcw,
+  Pencil,
   ShieldCheck,
   Target,
   Zap,
 } from 'lucide-react-native';
 
-import { PAYWALL_DEV_TOOLS_ENABLED } from '../paywall';
 import { api, TutorVibe } from '@/api/client';
 import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
 import { GroupedCard } from '@/components/ui/GroupedCard';
@@ -365,12 +364,14 @@ export default function ProfileScreen() {
             <Pressable
               onPress={() => {
                 Haptics.selectionAsync().catch(() => {});
-                router.push('/onboarding');
+                router.push('/edit-profile');
               }}
+              accessibilityRole="button"
+              accessibilityLabel="Edit Study Profile"
               style={styles.settingRow}
             >
               <View style={[styles.iosIcon, { backgroundColor: '#0FA974' }]}>
-                <RotateCcw size={15} color="#FFFFFF" strokeWidth={2.2} />
+                <Pencil size={14} color="#FFFFFF" strokeWidth={2.2} />
               </View>
               <Text style={[styles.settingTitle, { color: colors.ink }]}>Edit Study Profile</Text>
               <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
@@ -384,36 +385,6 @@ export default function ProfileScreen() {
               <Text style={[styles.settingTitle, { color: colors.danger }]}>Sign Out</Text>
             </Pressable>
           </GroupedCard>
-
-          {PAYWALL_DEV_TOOLS_ENABLED ? (
-            <>
-              <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>
-                DEV · PAYWALL STATES
-              </Text>
-              <GroupedCard style={styles.devStatesCard}>
-                <View style={styles.devChipRow}>
-                  {(['loading', 'one_plan', 'three_plans', 'error', 'pending', 'success'] as const).map(
-                    (st) => (
-                      <Pressable
-                        key={st}
-                        onPress={() =>
-                          router.push({
-                            pathname: '/paywall',
-                            params: { source: 'trial_end', vibe: activeVibe, devState: st },
-                          })
-                        }
-                        accessibilityRole="button"
-                        accessibilityLabel={`Preview paywall state ${st}`}
-                        style={[styles.devChip, { backgroundColor: colors.surfaceSubtle }]}
-                      >
-                        <Text style={[styles.devChipText, { color: colors.ink }]}>{st}</Text>
-                      </Pressable>
-                    )
-                  )}
-                </View>
-              </GroupedCard>
-            </>
-          ) : null}
         </Animated.View>
       </ScrollView>
     </SafeAreaView>
@@ -656,25 +627,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '600',
     letterSpacing: -0.15,
-  },
-  devStatesCard: {
-    padding: 12,
-  },
-  devChipRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  devChip: {
-    minHeight: 44,
-    paddingHorizontal: 12,
-    borderRadius: RADII.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  devChipText: {
-    fontSize: 13,
-    fontWeight: '600',
   },
   iosIcon: {
     width: 30,

@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -39,59 +38,7 @@ import {
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII, SPACING, SPRING_CONFIG } from '@/theme/tokens';
 
-export const PAYWALL_DEV_TOOLS_ENABLED =
-  __DEV__ && process.env.EXPO_PUBLIC_PAYWALL_DEV_TOOLS === '1';
-
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
-
-const DEV_STATES = [
-  { id: 'three_plans', label: '3 Plans (Weekly / Monthly / Yearly)' },
-  { id: 'one_plan', label: '1 Plan (Weekly Only)' },
-  { id: 'loading', label: 'Loading Skeleton' },
-  { id: 'error', label: 'Offerings Failed (Retry)' },
-  { id: 'pending', label: 'Pending Approval (Ask to Buy)' },
-  { id: 'success', label: 'Purchase Success' },
-] as const;
-
-const DEV_PREVIEW_PLANS_1: PaywallPlan[] = [
-  {
-    id: '$rc_weekly',
-    productId: 'veko_pro_weekly',
-    title: 'Weekly',
-    periodLabel: 'week',
-    priceString: '$3.99',
-    price: 3.99,
-    weeksInPeriod: 1,
-    introText: null,
-    rcPackage: null,
-  },
-];
-
-const DEV_PREVIEW_PLANS_3: PaywallPlan[] = [
-  ...DEV_PREVIEW_PLANS_1,
-  {
-    id: '$rc_monthly',
-    productId: 'veko_pro_monthly',
-    title: 'Monthly',
-    periodLabel: 'month',
-    priceString: '$9.99',
-    price: 9.99,
-    weeksInPeriod: 4.345,
-    introText: null,
-    rcPackage: null,
-  },
-  {
-    id: '$rc_annual',
-    productId: 'veko_pro_yearly',
-    title: 'Yearly',
-    periodLabel: 'year',
-    priceString: '$59.99',
-    price: 59.99,
-    weeksInPeriod: 52,
-    introText: '3-day free trial, then $59.99',
-    rcPackage: null,
-  },
-];
 
 function formatPerWeekSubline(plan: PaywallPlan): string | null {
   if (plan.weeksInPeriod <= 1 || plan.price <= 0) return null;
@@ -277,13 +224,11 @@ export default function PaywallScreen() {
     vibe: rawVibe,
     resumeDeckId,
     resumeTitle,
-    devState: rawDevState,
   } = useLocalSearchParams<{
     source?: string;
     vibe?: string;
     resumeDeckId?: string;
     resumeTitle?: string;
-    devState?: string;
   }>();
 
   const source = rawSource || 'settings';
@@ -295,7 +240,6 @@ export default function PaywallScreen() {
     plans,
     offeringsState,
     offeringsError,
-    sdkAvailable,
     refreshConfig,
     refreshEntitlement,
     refreshOfferings,
@@ -304,67 +248,34 @@ export default function PaywallScreen() {
     logPaywallEvent,
   } = useSubscription();
 
-  const initialDevState = PAYWALL_DEV_TOOLS_ENABLED
-    ? rawDevState || (!sdkAvailable ? 'three_plans' : '')
-    : '';
-  const [devState, setDevState] = useState<string>(initialDevState);
-  const [devPickerOpen, setDevPickerOpen] = useState(false);
-
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [purchasing, setPurchasing] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [restoreNote, setRestoreNote] = useState<string | null>(null);
-  const [outcomeView, setOutcomeView] = useState<'none' | 'success' | 'pending'>(
-    initialDevState === 'success' ? 'success' : initialDevState === 'pending' ? 'pending' : 'none'
-  );
+  const [outcomeView, setOutcomeView] = useState<'none' | 'success' | 'pending'>('none');
 
   const viewedLoggedRef = useRef(false);
 
-  const applyDevState = (next: string) => {
-    Haptics.selectionAsync().catch(() => {});
-    setDevState(next);
-    setDevPickerOpen(false);
-    setInlineError(null);
-    setRestoreNote(null);
-    setOutcomeView(next === 'success' ? 'success' : next === 'pending' ? 'pending' : 'none');
-  };
-
-  const effectiveOfferingsState: 'loading' | 'ready' | 'error' = useMemo(() => {
-    if (devState === 'loading') return 'loading';
-    if (devState === 'error') return 'error';
-    if (devState === 'one_plan' || devState === 'three_plans') return 'ready';
-    return offeringsState;
-  }, [devState, offeringsState]);
-
-  const effectivePlans: PaywallPlan[] = useMemo(() => {
-    if (devState === 'one_plan') return DEV_PREVIEW_PLANS_1;
-    if (devState === 'three_plans') return DEV_PREVIEW_PLANS_3;
-    return plans;
-  }, [devState, plans]);
-
   useEffect(() => {
-    if (!viewedLoggedRef.current && !devState) {
+    if (!viewedLoggedRef.current) {
       viewedLoggedRef.current = true;
       logPaywallEvent({ event: 'paywall_viewed', source });
     }
     if (!publicConfig) refreshConfig();
-    if (!devState) {
-      refreshEntitlement().then((fresh) => {
-        if (fresh?.entitled) {
-          if (router.canGoBack()) {
-            router.back();
-          } else {
-            router.replace('/(tabs)');
-          }
+    refreshEntitlement().then((fresh) => {
+      if (fresh?.entitled) {
+        if (router.canGoBack()) {
+          router.back();
+        } else {
+          router.replace('/(tabs)');
         }
-      });
-      if (offeringsState === 'error' || plans.length === 0) {
-        refreshOfferings();
       }
+    });
+    if (offeringsState === 'error' || plans.length === 0) {
+      refreshOfferings();
     }
   }, [
-    devState,
     logPaywallEvent,
     offeringsState,
     plans.length,
@@ -378,30 +289,27 @@ export default function PaywallScreen() {
 
   // Auto-dismiss if user is already entitled (stale navigation guard)
   useEffect(() => {
-    if (!devState && entitlement?.entitled && outcomeView === 'none') {
+    if (entitlement?.entitled && outcomeView === 'none') {
       if (router.canGoBack()) {
         router.back();
       } else {
         router.replace('/(tabs)');
       }
     }
-  }, [devState, entitlement?.entitled, outcomeView, router]);
+  }, [entitlement?.entitled, outcomeView, router]);
 
   // Zero pre-selected upsell when 2+ plans exist; select only when 1 plan exists
   useEffect(() => {
-    if (effectivePlans.length === 1) {
-      setSelectedProductId(effectivePlans[0].productId);
-    } else if (
-      selectedProductId &&
-      !effectivePlans.some((p) => p.productId === selectedProductId)
-    ) {
+    if (plans.length === 1) {
+      setSelectedProductId(plans[0].productId);
+    } else if (selectedProductId && !plans.some((p) => p.productId === selectedProductId)) {
       setSelectedProductId(null);
     }
-  }, [effectivePlans, selectedProductId]);
+  }, [plans, selectedProductId]);
 
   const selectedPlan = useMemo(
-    () => effectivePlans.find((p) => p.productId === selectedProductId) || null,
-    [effectivePlans, selectedProductId]
+    () => plans.find((p) => p.productId === selectedProductId) || null,
+    [plans, selectedProductId]
   );
 
   const dismissToDesk = () => {
@@ -436,29 +344,17 @@ export default function PaywallScreen() {
     setInlineError(null);
     setRestoreNote(null);
     setSelectedProductId(plan.productId);
-    if (!devState) {
-      logPaywallEvent({
-        event: 'plan_selected',
-        source,
-        product_id: plan.productId,
-      });
-    }
+    logPaywallEvent({
+      event: 'plan_selected',
+      source,
+      product_id: plan.productId,
+    });
   };
 
   const handleContinue = async () => {
     if (!selectedPlan || purchasing) return;
     setInlineError(null);
     setRestoreNote(null);
-
-    if (devState) {
-      setPurchasing(true);
-      setTimeout(() => {
-        setPurchasing(false);
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-        setOutcomeView('success');
-      }, 550);
-      return;
-    }
 
     setPurchasing(true);
     try {
@@ -560,13 +456,6 @@ export default function PaywallScreen() {
               ? 'Your subscription is active. Taking you back into your live study session.'
               : 'Your Veko Pro subscription is active across your account.'}
           </Text>
-          {devState ? (
-            <SpringButton
-              label="Back to Paywall"
-              onPress={() => applyDevState('three_plans')}
-              style={{ marginTop: SPACING.lg, minWidth: 190 }}
-            />
-          ) : null}
         </View>
       </SafeAreaView>
     );
@@ -609,23 +498,9 @@ export default function PaywallScreen() {
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]} edges={['top']}>
-      {/* Minimal Top Bar: Quiet Dev Trigger (dev-only) + Accessible 44pt Close (X) */}
+      {/* Minimal Top Bar: Accessible 44pt Close (X) */}
       <View style={styles.topBar}>
-        {PAYWALL_DEV_TOOLS_ENABLED ? (
-          <Pressable
-            onPress={() => {
-              Haptics.selectionAsync().catch(() => {});
-              setDevPickerOpen(true);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Open paywall preview state switcher"
-            style={styles.devTriggerBtn}
-          >
-            <Text style={[styles.devTriggerText, { color: colors.inkTertiary }]}>Preview</Text>
-          </Pressable>
-        ) : (
-          <View style={styles.topSpacer} />
-        )}
+        <View style={styles.topSpacer} />
 
         <Pressable
           onPress={dismissToDesk}
@@ -661,14 +536,14 @@ export default function PaywallScreen() {
           ) : null}
         </Animated.View>
 
-        {/* Plan Selector — Clean, Low-Noise Rows */}
+        {/* Plan Selector — Live Offerings from RevenueCat */}
         <View style={styles.planSection} accessibilityRole="radiogroup">
-          {effectiveOfferingsState === 'loading' ? (
+          {offeringsState === 'loading' ? (
             <View style={styles.planList} accessibilityLabel="Loading subscription plans">
               <SkeletonPlanCard />
               <SkeletonPlanCard />
             </View>
-          ) : effectiveOfferingsState === 'error' ? (
+          ) : offeringsState === 'error' ? (
             <GroupedCard style={styles.errorCard}>
               <Text style={[styles.errorTitle, { color: colors.ink }]}>
                 Plans couldn’t load right now
@@ -692,10 +567,10 @@ export default function PaywallScreen() {
             </GroupedCard>
           ) : (
             <View style={styles.planList}>
-              {effectivePlans.map((plan, idx) => {
+              {plans.map((plan, idx) => {
                 const isSelected = selectedProductId === plan.productId;
                 const configBadge = publicConfig?.plan_badges?.[plan.productId] || null;
-                const savingsPct = computeSavingsPercent(plan, effectivePlans);
+                const savingsPct = computeSavingsPercent(plan, plans);
                 const badgeLabel =
                   configBadge?.label || (savingsPct ? `Save ${savingsPct}%` : null);
                 const badgeAccent = configBadge
@@ -713,7 +588,7 @@ export default function PaywallScreen() {
                       disabled={purchasing}
                       badgeLabel={badgeLabel}
                       badgeAccent={badgeAccent}
-                      isSinglePlan={effectivePlans.length === 1}
+                      isSinglePlan={plans.length === 1}
                       onSelect={() => handleSelectPlan(plan)}
                     />
                   </Animated.View>
@@ -742,7 +617,7 @@ export default function PaywallScreen() {
           </Text>
         ) : null}
 
-        {/* Open-Canvas Editorial Benefits (No Heavy Card Chrome) */}
+        {/* Open-Canvas Editorial Benefits */}
         {limitLine || benefits.length > 0 ? (
           <View style={styles.benefitsSection}>
             {limitLine ? (
@@ -798,7 +673,7 @@ export default function PaywallScreen() {
                 : 'Select a subscription plan first'
             }
             onPress={handleContinue}
-            disabled={!selectedPlan || effectiveOfferingsState !== 'ready'}
+            disabled={!selectedPlan || offeringsState !== 'ready'}
             loading={purchasing}
           />
 
@@ -843,77 +718,6 @@ export default function PaywallScreen() {
           </View>
         </View>
       </View>
-
-      {/* Compact Dev-Only State Switcher Modal (Never Rendered in Production) */}
-      {PAYWALL_DEV_TOOLS_ENABLED ? (
-        <Modal
-          visible={devPickerOpen}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setDevPickerOpen(false)}
-        >
-          <Pressable
-            style={styles.devModalBackdrop}
-            onPress={() => setDevPickerOpen(false)}
-          >
-            <Pressable
-              onPress={() => {}}
-              style={[
-                styles.devModalSheet,
-                { backgroundColor: colors.surface, borderColor: colors.border },
-              ]}
-            >
-              <Text style={[styles.devModalTitle, { color: colors.ink }]}>Preview State</Text>
-              {sdkAvailable ? (
-                <Pressable
-                  onPress={() => applyDevState('')}
-                  style={[
-                    styles.devModalRow,
-                    {
-                      backgroundColor: devState === '' ? colors.accentSoft : 'transparent',
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.devModalRowText,
-                      { color: devState === '' ? colors.accent : colors.ink },
-                    ]}
-                  >
-                    Live Store (RevenueCat)
-                  </Text>
-                  {devState === '' ? <Check size={16} color={colors.accent} strokeWidth={2.4} /> : null}
-                </Pressable>
-              ) : null}
-              {DEV_STATES.map((item) => {
-                const active = devState === item.id;
-                return (
-                  <Pressable
-                    key={item.id}
-                    onPress={() => applyDevState(item.id)}
-                    style={[
-                      styles.devModalRow,
-                      {
-                        backgroundColor: active ? colors.accentSoft : 'transparent',
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.devModalRowText,
-                        { color: active ? colors.accent : colors.ink },
-                      ]}
-                    >
-                      {item.label}
-                    </Text>
-                    {active ? <Check size={16} color={colors.accent} strokeWidth={2.4} /> : null}
-                  </Pressable>
-                );
-              })}
-            </Pressable>
-          </Pressable>
-        </Modal>
-      ) : null}
     </SafeAreaView>
   );
 }
@@ -931,16 +735,6 @@ const styles = StyleSheet.create({
   topSpacer: {
     width: 44,
     height: 44,
-  },
-  devTriggerBtn: {
-    minWidth: 44,
-    minHeight: 44,
-    justifyContent: 'center',
-    paddingHorizontal: 4,
-  },
-  devTriggerText: {
-    fontSize: 13,
-    fontWeight: '500',
   },
   closeBtn: {
     width: 44,
@@ -1250,38 +1044,5 @@ const styles = StyleSheet.create({
     lineHeight: 22,
     textAlign: 'center',
     maxWidth: 310,
-  },
-
-  // Dev Preview Sheet
-  devModalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.42)',
-    justifyContent: 'flex-end',
-    padding: 16,
-    paddingBottom: 28,
-  },
-  devModalSheet: {
-    borderRadius: 20,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 16,
-    gap: 4,
-  },
-  devModalTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    marginBottom: 6,
-    paddingHorizontal: 8,
-  },
-  devModalRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    minHeight: 44,
-    paddingHorizontal: 10,
-    borderRadius: 10,
-  },
-  devModalRowText: {
-    fontSize: 14.5,
-    fontWeight: '500',
   },
 });

@@ -154,6 +154,13 @@ export default function OnboardingScreen() {
 
   const progressAnim = useSharedValue(0);
 
+  // Onboarding is strictly first-time setup; redirect already-onboarded users back to Study Desk
+  useEffect(() => {
+    if (token && user?.onboarding_completed) {
+      router.replace('/(tabs)');
+    }
+  }, [router, token, user?.onboarding_completed]);
+
   // Cycle live study preview moments on the Welcome Hero
   useEffect(() => {
     if (step !== 0) return;
