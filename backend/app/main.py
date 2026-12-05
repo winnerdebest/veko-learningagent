@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 
 logger = logging.getLogger("veko")
 
+from app.admin_api import router as admin_router
 from app.auth import (
     DEFAULT_DEV_USER_ID,
     create_access_token,
@@ -69,6 +70,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(admin_router)
 
 
 @app.get("/", include_in_schema=False)

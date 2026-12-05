@@ -497,3 +497,94 @@ def test_public_config_entitlements_webhook_and_paywall_analytics(tmp_path) -> N
         PaywallEventIn(event="paywall_viewed", source="trial_end", product_id="veko_pro_weekly", outcome="shown"),
     )
     assert ev_id
+
+
+def test_admin_api_end_to_end(monkeypatch) -> None:
+    from app.config import settings
+    from app.services.billing import billing_service
+
+    monkeypatch.setattr(settings, "admin_email", "boss@veko.app")
+    monkeypatch.setattr(settings, "admin_password", "super-secret-admin-pw")
+
+    # 1. Unauthenticated and normal student tokens are rejected
+    assert client.get("/api/admin/overview").status_code == 401
+    guest = client.post("/api/auth/guest").json()
+    student_headers = {"Authorization": f"Bearer {guest['token']}"}
+    assert client.get("/api/admin/overview", headers=student_headers).status_code == 403
+
+    # 2. Wrong password -> 401, valid login -> 200 JWT
+    bad = client.post(
+        "/api/admin/login",
+        json={"email": "boss@veko.app", "password": "wrong"},
+    )
+    assert bad.status_code == 401
+
+    good = client.post(
+        "/api/admin/login",
+        json={"email": "boss@veko.app", "password": "super-secret-admin-pw"},
+    )
+    assert good.status_code == 200
+    admin_headers = {"Authorization": f"Bearer {good.json()['token']}"}
+    assert client.get("/api/admin/me", headers=admin_headers).json()["email"] == "boss@veko.app"
+
+    # 3. Overview, Users, Revenue, Usage endpoints return structured payloads
+    ov = client.get("/api/admin/overview?days=7", headers=admin_headers)
+    assert ov.status_code == 200
+    assert "kpis" in ov.json() and len(ov.json()["daily_series"]) == 7
+
+    users_resp = client.get("/api/admin/users", headers=admin_headers)
+    assert users_resp.status_code == 200
+    uid = guest["user"]["id"]
+    assert any(u["id"] == uid for u in users_resp.json()["users"])
+
+    # 4. Grant Pro -> verify entitlement -> Revoke Free -> Reset Usage
+    grant = client.post(
+        f"/api/admin/users/{uid}/subscription",
+        headers=admin_headers,
+        json={"action": "grant_pro", "days": 14, "note": "beta tester"},
+    )
+    assert grant.status_code == 200
+    assert grant.json()["entitlement"]["entitled"] is True
+
+    revoke = client.post(
+        f"/api/admin/users/{uid}/subscription",
+        headers=admin_headers,
+        json={"action": "revoke_free"},
+    )
+    assert revoke.status_code == 200
+    assert revoke.json()["entitlement"]["entitled"] is False
+
+    reset = client.post(
+        f"/api/admin/users/{uid}/reset-usage",
+        headers=admin_headers,
+        json={"scope": "today"},
+    )
+    assert reset.status_code == 200 and reset.json()["ok"] is True
+
+    # 5. Revenue & Usage endpoints
+    assert client.get("/api/admin/revenue?days=30", headers=admin_headers).status_code == 200
+    assert client.get("/api/admin/usage?days=30", headers=admin_headers).status_code == 200
+
+    # 6. Config read + update + restore
+    orig_cfg = client.get("/api/admin/config", headers=admin_headers).json()["config"]
+    try:
+        upd = client.put(
+            "/api/admin/config",
+            headers=admin_headers,
+            json={
+                "paywall_headline": "Admin Edited Headline",
+                "free_daily_voice_seconds": 420,
+                "plan_badges": {"veko_pro_yearly": {"label": "Best value", "style": "accent"}},
+            },
+        )
+        assert upd.status_code == 200
+        assert upd.json()["config"]["paywall_headline"] == "Admin Edited Headline"
+        assert upd.json()["config"]["free_daily_voice_seconds"] == 420
+        pub = client.get("/api/config/public").json()
+        assert pub["paywall_headline"] == "Admin Edited Headline"
+        assert pub["plan_badges"]["veko_pro_yearly"]["label"] == "Best value"
+    finally:
+        billing_service.set_config_key("paywall_headline", orig_cfg["paywall_headline"])
+        billing_service.set_config_key("free_daily_voice_seconds", orig_cfg["free_daily_voice_seconds"])
+        billing_service.set_config_key("plan_badges", orig_cfg["plan_badges"])
+

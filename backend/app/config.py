@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     revenuecat_entitlement_id: str = "veko_pro"
     enforce_auth_on_ws: bool = False
 
+    # Admin Portal Auth (set on Render; never commit real password)
+    admin_email: str = "admin@veko.app"
+    admin_password: str = ""
+
     @property
     def live_models(self) -> list[str]:
         opts = [m.strip() for m in self.live_model_options.split(",") if m.strip()]
