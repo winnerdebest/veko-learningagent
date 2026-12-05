@@ -16,9 +16,9 @@
         {
           "backgroundColor": "#F2F2F7",
           "image": "./assets/splash-icon.png",
-          "imageWidth": 180,
+          "imageWidth": 190,
           "dark": {
-            "backgroundColor": "#03140E",
+            "backgroundColor": "#000000",
             "image": "./assets/splash-icon-dark.png"
           }
         }
@@ -40,7 +40,7 @@
         "android.permission.CAMERA"
       ],
       "adaptiveIcon": {
-        "backgroundColor": "#022318",
+        "backgroundColor": "#091612",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
