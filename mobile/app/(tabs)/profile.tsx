@@ -117,6 +117,20 @@ export default function ProfileScreen() {
       return null;
     }
   })();
+  const planNameLabel = (() => {
+    const pid = (entitlement?.product_id || entitlement?.plan_id || '').toLowerCase();
+    if (pid.includes('year') || pid.includes('annual')) return 'Yearly Plan';
+    if (pid.includes('month')) return 'Monthly Plan';
+    if (pid.includes('week')) return 'Weekly Plan';
+    if (pid.includes('lifetime')) return 'Lifetime Access';
+    return 'Pro Membership';
+  })();
+  const proPoolHoursTotal = publicConfig?.voice_limit_hours || 8;
+  const proRemainingHours = Math.min(
+    proPoolHoursTotal,
+    Math.max(0, (entitlement?.remaining_seconds ?? proPoolHoursTotal * 3600) / 3600)
+  );
+  const proPoolPct = proPoolHoursTotal > 0 ? Math.min(1, proRemainingHours / proPoolHoursTotal) : 1;
 
   const handleToggleDark = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -143,9 +157,19 @@ export default function ProfileScreen() {
         <Animated.View entering={FadeIn.duration(260)} style={styles.heroHeader}>
           <VekoCompanion mood={activeVibe as VekoMood} size={94} speaking />
 
-          <Text style={[styles.nameTitle, { color: colors.ink }]}>
-            {user?.name || 'Student'}
-          </Text>
+          <View style={styles.nameRow}>
+            <Text style={[styles.nameTitle, { color: colors.ink }]}>
+              {user?.name || 'Student'}
+            </Text>
+            {entitlement?.entitled ? (
+              <View
+                style={[styles.heroProPill, { backgroundColor: colors.accent }]}
+                accessibilityLabel="Veko Pro Member"
+              >
+                <Text style={[styles.heroProText, { color: colors.accentInk }]}>PRO</Text>
+              </View>
+            ) : null}
+          </View>
 
           <Text style={[styles.schoolSub, { color: colors.inkSecondary }]}>
             {[user?.department, user?.education_level].filter(Boolean).join(' · ') || 'Veko Learner'}
@@ -281,68 +305,136 @@ export default function ProfileScreen() {
         {/* Minimal Native iOS Preferences */}
         <Animated.View entering={FadeInDown.delay(160).duration(260)}>
           <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>SUBSCRIPTION</Text>
-          <GroupedCard padded={false} style={styles.proCard}>
-            <Pressable
-              onPress={() => {
-                if (entitlement?.entitled) {
-                  openManageSubscriptions();
-                } else {
+          {entitlement?.entitled ? (
+            <View
+              style={[
+                styles.proPassCard,
+                {
+                  backgroundColor: mode === 'dark' ? '#0F1D18' : '#F2FBF7',
+                  borderColor:
+                    mode === 'dark' ? 'rgba(24, 199, 139, 0.28)' : 'rgba(15, 169, 116, 0.24)',
+                },
+              ]}
+            >
+              <Pressable
+                onPress={openManageSubscriptions}
+                accessibilityRole="button"
+                accessibilityLabel={`Veko Pro Active. ${planNameLabel}. ${proRemainingHours.toFixed(1)} of ${proPoolHoursTotal} hours left. Manage Subscription`}
+                style={({ pressed }) => [{ opacity: pressed ? 0.85 : 1 }]}
+              >
+                <View style={styles.proCardTop}>
+                  <View style={styles.proHeaderRow}>
+                    <Text style={[styles.proPassTitle, { color: colors.ink }]}>Veko Pro</Text>
+                    <View
+                      style={[
+                        styles.activeBadgePill,
+                        { backgroundColor: colors.accentSoft },
+                      ]}
+                    >
+                      <View style={[styles.activeDot, { backgroundColor: colors.accent }]} />
+                      <Text style={[styles.activeBadgeText, { color: colors.accent }]}>
+                        Active
+                      </Text>
+                    </View>
+                  </View>
+
+                  <Text style={[styles.proPassMeta, { color: colors.inkSecondary }]}>
+                    {[planNameLabel, renewalLabel].filter(Boolean).join(' · ')}
+                  </Text>
+
+                  {/* Live Weekly Voice Pool Meter */}
+                  <View style={styles.meterWrap}>
+                    <View style={styles.meterLabelRow}>
+                      <Text style={[styles.meterLabel, { color: colors.inkSecondary }]}>
+                        Live voice pool
+                      </Text>
+                      <Text style={[styles.meterValue, { color: colors.ink }]}>
+                        {proRemainingHours.toFixed(1)} / {proPoolHoursTotal} hrs left
+                      </Text>
+                    </View>
+                    <View
+                      style={[
+                        styles.meterTrack,
+                        {
+                          backgroundColor:
+                            mode === 'dark'
+                              ? 'rgba(255, 255, 255, 0.1)'
+                              : 'rgba(15, 169, 116, 0.16)',
+                        },
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.meterFill,
+                          {
+                            backgroundColor: colors.accent,
+                            width: `${Math.max(4, Math.round(proPoolPct * 100))}%`,
+                          },
+                        ]}
+                      />
+                    </View>
+                  </View>
+                </View>
+
+                <View
+                  style={[
+                    styles.cardHairline,
+                    {
+                      backgroundColor:
+                        mode === 'dark'
+                          ? 'rgba(24, 199, 139, 0.2)'
+                          : 'rgba(15, 169, 116, 0.16)',
+                    },
+                  ]}
+                />
+
+                <View style={styles.proActionRow}>
+                  <Text style={[styles.proActionText, { color: colors.accent }]}>
+                    Manage Subscription
+                  </Text>
+                  <ChevronRight size={17} color={colors.accent} strokeWidth={2.2} />
+                </View>
+              </Pressable>
+            </View>
+          ) : (
+            <GroupedCard padded={false} style={styles.proCard}>
+              <Pressable
+                onPress={() => {
                   Haptics.selectionAsync().catch(() => {});
                   router.push({
                     pathname: '/paywall',
                     params: { source: 'settings', vibe: activeVibe },
                   });
-                }
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={
-                entitlement?.entitled
-                  ? 'Veko Pro Active. Manage Subscription'
-                  : `Upgrade to Veko Pro. ${freeRemainingMins} minutes of free voice left today`
-              }
-              accessibilityHint={
-                entitlement?.entitled
-                  ? 'Opens your store subscription settings'
-                  : 'Opens Veko Pro plans and pricing'
-              }
-              style={({ pressed }) => [{ opacity: pressed ? 0.82 : 1 }]}
-            >
-              <View style={styles.proCardTop}>
-                <View style={styles.proHeaderRow}>
-                  <Text style={[styles.proCardTitle, { color: colors.ink }]}>Veko Pro</Text>
-                  <Text
-                    style={[
-                      styles.proStatusLabel,
-                      { color: entitlement?.entitled ? colors.accent : colors.inkSecondary },
-                    ]}
-                  >
-                    {entitlement?.entitled
-                      ? 'Active'
-                      : freeRemainingMins > 0
-                      ? `${freeRemainingMins} min left today`
-                      : 'Daily limit used'}
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Upgrade to Veko Pro. ${freeRemainingMins} minutes of free voice left today`}
+                accessibilityHint="Opens Veko Pro plans and pricing"
+                style={({ pressed }) => [{ opacity: pressed ? 0.82 : 1 }]}
+              >
+                <View style={styles.proCardTop}>
+                  <View style={styles.proHeaderRow}>
+                    <Text style={[styles.proCardTitle, { color: colors.ink }]}>Veko Pro</Text>
+                    <Text style={[styles.proStatusLabel, { color: colors.inkSecondary }]}>
+                      {freeRemainingMins > 0
+                        ? `${freeRemainingMins} min left today`
+                        : 'Daily limit used'}
+                    </Text>
+                  </View>
+
+                  <Text style={[styles.proCardSub, { color: colors.inkSecondary }]}>
+                    {voiceAllowanceText}
                   </Text>
                 </View>
 
-                <Text style={[styles.proCardSub, { color: colors.inkSecondary }]}>
-                  {entitlement?.entitled
-                    ? renewalLabel
-                      ? `${renewalLabel} · Live voice & Coach Reviews unlocked.`
-                      : 'Live voice, adaptive quizzes, and Coach Reviews unlocked.'
-                    : voiceAllowanceText}
-                </Text>
-              </View>
+                <View style={[styles.cardHairline, { backgroundColor: colors.border }]} />
 
-              <View style={[styles.cardHairline, { backgroundColor: colors.border }]} />
-
-              <View style={styles.proActionRow}>
-                <Text style={[styles.proActionText, { color: colors.accent }]}>
-                  {entitlement?.entitled ? 'Manage Subscription' : 'See Plans'}
-                </Text>
-                <ChevronRight size={17} color={colors.accent} strokeWidth={2.2} />
-              </View>
-            </Pressable>
-          </GroupedCard>
+                <View style={styles.proActionRow}>
+                  <Text style={[styles.proActionText, { color: colors.accent }]}>See Plans</Text>
+                  <ChevronRight size={17} color={colors.accent} strokeWidth={2.2} />
+                </View>
+              </Pressable>
+            </GroupedCard>
+          )}
 
           <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>PREFERENCES</Text>
           <GroupedCard padded={false} style={styles.settingsCard}>
@@ -404,11 +496,27 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 20,
   },
+  nameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 2,
+  },
   nameTitle: {
     fontSize: 28,
     fontWeight: '700',
     letterSpacing: -0.7,
-    marginTop: 2,
+  },
+  heroProPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADII.pill,
+  },
+  heroProText: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.7,
   },
   schoolSub: {
     fontSize: 14,
@@ -586,6 +694,64 @@ const styles = StyleSheet.create({
   billingFixText: {
     fontSize: 15,
     fontWeight: '600',
+  },
+  proPassCard: {
+    borderRadius: 20,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  proPassTitle: {
+    fontSize: 18,
+    fontWeight: '700',
+    letterSpacing: -0.35,
+  },
+  proPassMeta: {
+    fontSize: 13.5,
+    fontWeight: '500',
+  },
+  activeBadgePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: RADII.pill,
+  },
+  activeDot: {
+    width: 6.5,
+    height: 6.5,
+    borderRadius: 3.5,
+  },
+  activeBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  meterWrap: {
+    marginTop: 8,
+    gap: 6,
+  },
+  meterLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  meterLabel: {
+    fontSize: 12.5,
+    fontWeight: '500',
+  },
+  meterValue: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  meterTrack: {
+    height: 5,
+    borderRadius: RADII.pill,
+    overflow: 'hidden',
+  },
+  meterFill: {
+    height: '100%',
+    borderRadius: RADII.pill,
   },
   proCard: {
     borderRadius: 20,

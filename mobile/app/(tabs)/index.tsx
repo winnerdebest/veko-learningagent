@@ -41,6 +41,7 @@ import { GroupedCard } from '@/components/ui/GroupedCard';
 import { ProgressRing } from '@/components/ui/ProgressRing';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
+import { useSubscription } from '@/context/SubscriptionContext';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII, SPRING_CONFIG } from '@/theme/tokens';
 
@@ -182,6 +183,7 @@ export default function LibraryScreen() {
   const router = useRouter();
   const { colors } = useTheme();
   const { token, user, saveOnboarding } = useAuth();
+  const { entitlement, publicConfig, refreshEntitlement } = useSubscription();
 
   const [decks, setDecks] = useState<DeckSummary[]>([]);
   const [progressMap, setProgressMap] = useState<Record<string, DeckProgress>>({});
@@ -235,7 +237,15 @@ export default function LibraryScreen() {
   useFocusEffect(
     useCallback(() => {
       loadDecks();
-    }, [loadDecks])
+      refreshEntitlement();
+    }, [loadDecks, refreshEntitlement])
+  );
+
+  const freeMinutesLeft = Math.max(
+    0,
+    Math.ceil(
+      (entitlement?.remaining_seconds ?? publicConfig?.free_daily_voice_seconds ?? 300) / 60
+    )
   );
 
   const onRefresh = async () => {
@@ -324,7 +334,39 @@ export default function LibraryScreen() {
       >
         {/* Native iOS Large-Title Header */}
         <Animated.View entering={FadeIn.duration(240)} style={styles.header}>
-          <Text style={[styles.largeTitle, { color: colors.ink }]}>Library</Text>
+          <View style={styles.titleCluster}>
+            <Text style={[styles.largeTitle, { color: colors.ink }]}>Library</Text>
+            {entitlement?.entitled ? (
+              <Pressable
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  router.push('/(tabs)/profile');
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Veko Pro active. View membership"
+                style={[styles.proPill, { backgroundColor: colors.accentSoft }]}
+              >
+                <Text style={[styles.proPillText, { color: colors.accent }]}>PRO</Text>
+              </Pressable>
+            ) : entitlement ? (
+              <Pressable
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  router.push({
+                    pathname: '/paywall',
+                    params: { source: 'settings', vibe: activeVibe },
+                  });
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`${freeMinutesLeft} minutes of free voice left today. Tap to upgrade to Veko Pro`}
+                style={[styles.freePill, { backgroundColor: colors.surfaceSubtle }]}
+              >
+                <Text style={[styles.freePillText, { color: colors.inkSecondary }]}>
+                  {freeMinutesLeft > 0 ? `${freeMinutesLeft}m free` : 'Upgrade'}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
           <Pressable
             onPress={() => {
               Haptics.selectionAsync().catch(() => {});
@@ -598,10 +640,35 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 12,
   },
+  titleCluster: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+  },
   largeTitle: {
     fontSize: 34,
     fontWeight: '700',
     letterSpacing: -0.9,
+  },
+  proPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: RADII.pill,
+  },
+  proPillText: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.7,
+  },
+  freePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: RADII.pill,
+  },
+  freePillText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
   },
   vibeChip: {
     flexDirection: 'row',
