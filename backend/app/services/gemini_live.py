@@ -324,6 +324,8 @@ async def run_voice_quiz_session(
     total_response_tokens = 0
     total_thoughts_tokens = 0
     quota_ending = False
+    quota_bye_sent = False
+    quota_bye_audio_seen = False
     quota_end_reason = ""
     quota_returns_at_iso: str | None = None
     quota_close_task: list[asyncio.Task | None] = [None]
@@ -609,7 +611,7 @@ async def run_voice_quiz_session(
                     mic_unlocked = (greeting_done and now >= mic_ready_at) or (
                         greeting_started_at > 0 and now >= greeting_started_at + 16.0
                     )
-                    if sess is not None and not tool_in_flight and mic_unlocked:
+                    if sess is not None and not tool_in_flight and mic_unlocked and not quota_ending:
                         await sess.send_realtime_input(
                             audio=types.Blob(
                                 data=audio_bytes,
@@ -827,24 +829,30 @@ async def run_voice_quiz_session(
             pass
 
     async def _quota_ticker() -> None:
-        nonlocal quota_ending, quota_end_reason, quota_returns_at_iso, warning_sent
+        nonlocal quota_ending, quota_bye_sent, quota_bye_audio_seen, quota_end_reason, quota_returns_at_iso, warning_sent
+        last_db_flush = time.monotonic()
         try:
             while not client_closed.is_set():
-                await asyncio.sleep(15.0)
+                elapsed_preview = int(round(time.monotonic() - session_started_at))
+                rem_preview = active_ent.remaining_seconds - elapsed_preview
+                await asyncio.sleep(5.0 if rem_preview <= 45 else 15.0)
                 if client_closed.is_set():
                     break
-                elapsed = int(round(time.monotonic() - session_started_at))
-                await asyncio.to_thread(
-                    billing_service.update_usage_session,
-                    usage_id,
-                    seconds_used=elapsed,
-                    prompt_tokens=total_prompt_tokens,
-                    response_tokens=total_response_tokens,
-                    thoughts_tokens=total_thoughts_tokens,
-                )
+                now_mono = time.monotonic()
+                elapsed = int(round(now_mono - session_started_at))
+                rem = active_ent.remaining_seconds - elapsed
+                if now_mono - last_db_flush >= 14.5 or rem <= 0:
+                    last_db_flush = now_mono
+                    await asyncio.to_thread(
+                        billing_service.update_usage_session,
+                        usage_id,
+                        seconds_used=elapsed,
+                        prompt_tokens=total_prompt_tokens,
+                        response_tokens=total_response_tokens,
+                        thoughts_tokens=total_thoughts_tokens,
+                    )
                 if quota_ending:
                     continue
-                rem = active_ent.remaining_seconds - elapsed
                 if not active_ent.entitled and not warning_sent and 0 < rem <= 60:
                     warning_sent = True
                     await _safe_send_json(
@@ -854,6 +862,13 @@ async def run_voice_quiz_session(
                 if rem <= 0:
                     quota_ending = True
                     cancel_idle_timer()
+                    # Let Veko finish any sentence already in progress (up to 6s) so we
+                    # don't chop mid-word or have Gemini drop the wrap-up prompt.
+                    wait_deadline = time.monotonic() + 6.0
+                    while is_veko_speaking and not client_closed.is_set() and time.monotonic() < wait_deadline:
+                        await asyncio.sleep(0.2)
+                    if client_closed.is_set():
+                        break
                     fresh_ent = await asyncio.to_thread(billing_service.get_entitlement, user_id)
                     quota_end_reason = fresh_ent.block_reason or (
                         "trial_exhausted" if not active_ent.entitled else "window_cooldown"
@@ -861,21 +876,36 @@ async def run_voice_quiz_session(
                     quota_returns_at_iso = (
                         fresh_ent.voice_returns_at.isoformat() if fresh_ent.voice_returns_at else None
                     )
+                    # Show the Time's Up + Plans card on the student's screen right as Veko speaks
+                    await _safe_send_json(
+                        websocket,
+                        {
+                            "type": "quota_wrapping_up",
+                            "reason": quota_end_reason,
+                            "voice_returns_at": quota_returns_at_iso,
+                        },
+                    )
                     if quota_end_reason == "trial_exhausted":
                         bye = (
-                            "(The student's free voice minutes for today just finished. "
-                            "Say ONE short, warm, in-character goodbye referencing what you just worked on "
-                            "and let them know you'll pick right back up once they unlock Pro. Then stop talking.)"
+                            "(IMPORTANT: The student's free voice minutes are now up, and the Veko Pro plans "
+                            "are showing on their screen right now. Tell them clearly and naturally in character "
+                            "that their free time is up, briefly shout out what you just studied together, and "
+                            "walk them through unlocking Veko Pro right there on screen — Weekly, Monthly, or "
+                            "Yearly — so you can keep going with unlimited study sessions right where you left off. "
+                            "Keep it warm, natural, 2 to 3 short sentences, then stop talking.)"
                         )
                     else:
                         bye = (
-                            "(The student hit their current voice study window limit and needs a short break. "
-                            "Say ONE short, supportive, in-character goodbye telling them they put in solid work "
-                            "and you'll be ready when voice opens back up. Then stop talking.)"
+                            "(IMPORTANT: The student hit their current voice study window limit and the break "
+                            "timer is showing on their screen right now. Tell them clearly and warmly in character "
+                            "that time is up for this study block, praise the work they just put in, and let them "
+                            "know you'll pick right back up as soon as voice opens back up. 2 short sentences, then stop talking.)"
                         )
+                    quota_bye_audio_seen = False
+                    quota_bye_sent = True
                     await send_text_turn(bye)
                     # Safety cap in case turn_complete never arrives
-                    quota_close_task[0] = asyncio.create_task(_finish_quota_close(12.0))
+                    quota_close_task[0] = asyncio.create_task(_finish_quota_close(24.0))
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -1343,6 +1373,8 @@ async def run_voice_quiz_session(
                             output_tx = getattr(server_content, "output_transcription", None)
                             if output_tx and getattr(output_tx, "text", None):
                                 is_veko_speaking = True
+                                if quota_bye_sent:
+                                    quota_bye_audio_seen = True
                                 pending_veko_tx = f"{pending_veko_tx}{output_tx.text}"
                                 if (
                                     tracker.active_round
@@ -1366,6 +1398,8 @@ async def run_voice_quiz_session(
                                     inline_data = getattr(part, "inline_data", None)
                                     if inline_data and inline_data.data:
                                         is_veko_speaking = True
+                                        if quota_bye_sent:
+                                            quota_bye_audio_seen = True
                                         if (
                                             tracker.active_round
                                             and tracker.active_round.pending_advance
@@ -1391,11 +1425,11 @@ async def run_voice_quiz_session(
                                         time.monotonic() - greeting_started_at,
                                     )
 
-                                if quota_ending:
+                                if quota_bye_sent and quota_bye_audio_seen:
                                     t = quota_close_task[0]
                                     if t and not t.done():
                                         t.cancel()
-                                    quota_close_task[0] = asyncio.create_task(_finish_quota_close(3.5))
+                                    quota_close_task[0] = asyncio.create_task(_finish_quota_close(3.0))
                                     continue
 
                                 if idle_stage == 2:

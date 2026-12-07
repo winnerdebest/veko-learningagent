@@ -16,6 +16,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { BlurView } from 'expo-blur';
 import Animated, {
   FadeIn,
+  FadeInUp,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
@@ -179,7 +180,7 @@ export default function VoiceSessionScreen() {
   const router = useRouter();
   const { colors } = useTheme();
   const { token } = useAuth();
-  const { refreshEntitlement } = useSubscription();
+  const { refreshEntitlement, plans } = useSubscription();
 
   const vibe = (rawVibe as TutorVibe) || 'chill';
   const [deck, setDeck] = useState<StudyDeck | null>(null);
@@ -208,11 +209,16 @@ export default function VoiceSessionScreen() {
   const [endReason, setEndReason] = useState<EndReason>(null);
   const [voiceReturnsAt, setVoiceReturnsAt] = useState<string | null>(null);
   const [usageWarningSec, setUsageWarningSec] = useState<number | null>(null);
+  const [quotaWrappingUp, setQuotaWrappingUp] = useState<{
+    reason: 'trial_exhausted' | 'window_cooldown' | 'pool_exhausted';
+    returnsAt: string | null;
+  } | null>(null);
   const [summarizing, setSummarizing] = useState(false);
   const [coachReport, setCoachReport] = useState<SectionSessionReport | null>(null);
   const [sessionKey, setSessionKey] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const captionScrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
   const speakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const trialNavTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -230,7 +236,12 @@ export default function VoiceSessionScreen() {
   const sectionStartedAtRef = useRef<number>(Date.now());
   const sessionStartedAtRef = useRef<number>(Date.now());
   const pendingVekoTurnRef = useRef<string>('');
+  const refreshEntitlementRef = useRef(refreshEntitlement);
   const micLevel = useSharedValue(0);
+
+  useEffect(() => {
+    refreshEntitlementRef.current = refreshEntitlement;
+  }, [refreshEntitlement]);
 
   useEffect(() => {
     statusRef.current = status;
@@ -308,12 +319,15 @@ export default function VoiceSessionScreen() {
   }, []);
 
   // Restore connection & active quiz card automatically when returning from background
+  // Only after the session has connected at least once so OS mic permission prompts
+  // (which transition AppState inactive -> active) never spawn a duplicate WebSocket.
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState !== 'active') return;
+      if (!hasConnectedOnceRef.current) return;
       if (intentionalCloseRef.current || endReasonRef.current) return;
       const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
         reconnectAttemptsRef.current = 0;
         setStatus('connecting');
         setStatusNote('Reconnecting to Veko...');
@@ -339,7 +353,7 @@ export default function VoiceSessionScreen() {
       // Pre-connect entitlement gate (first connect only): show Paywall if trial ended,
       // or calm info screen if a Pro subscriber is in window_cooldown / pool_exhausted.
       if (!hasConnectedOnceRef.current && token) {
-        const freshEnt = await refreshEntitlement();
+        const freshEnt = await refreshEntitlementRef.current();
         if (!mounted) return;
         if (freshEnt && !freshEnt.can_start_voice) {
           intentionalCloseRef.current = true;
@@ -390,7 +404,23 @@ export default function VoiceSessionScreen() {
         }
       }
 
-      // Open WebSocket immediately in parallel with audio init (single Study mode)
+      // Initialize native audio BEFORE opening the WebSocket so ws.onmessage is always
+      // attached synchronously on connect and zero early 'ready' or PCM frames are dropped.
+      try {
+        VekoAudio.setSpeakerphone(speakerOnRef.current);
+        await VekoAudio.start(16000, 24000);
+      } catch (err) {
+        if (!mounted) return;
+        setStatus('error');
+        setStatusNote(err instanceof Error ? err.message : 'Could not start microphone.');
+        return;
+      }
+
+      if (!mounted) {
+        await VekoAudio.stop().catch(() => {});
+        return;
+      }
+
       const wsBase = API_BASE_URL.replace(/^http/i, 'ws');
       const params = new URLSearchParams({
         deck_id: String(id || ''),
@@ -401,31 +431,6 @@ export default function VoiceSessionScreen() {
       const ws = new WebSocket(`${wsBase}/ws/study-session?${params.toString()}`);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
-
-      try {
-        VekoAudio.setSpeakerphone(speakerOnRef.current);
-        await VekoAudio.start(16000, 24000);
-      } catch (err) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        if (!mounted) return;
-        setStatus('error');
-        setStatusNote(err instanceof Error ? err.message : 'Could not start microphone.');
-        return;
-      }
-
-      if (!mounted) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        await VekoAudio.stop().catch(() => {});
-        return;
-      }
 
       sub = VekoAudio.addAudioChunkListener((ev) => {
         micLevel.value = withTiming(Math.min(1, ev.rms * 7.5), { duration: 90 });
@@ -532,11 +537,26 @@ export default function VoiceSessionScreen() {
             if (typeof msg.remaining_seconds === 'number') {
               setUsageWarningSec(msg.remaining_seconds);
             }
+          } else if (msg.type === 'quota_wrapping_up') {
+            const rawReason = String(msg.reason || 'trial_exhausted');
+            const normReason =
+              rawReason === 'window_cooldown' || rawReason === 'pool_exhausted'
+                ? rawReason
+                : 'trial_exhausted';
+            setQuizCard(null);
+            setVisual(null);
+            setUsageWarningSec(null);
+            setQuotaWrappingUp({
+              reason: normReason,
+              returnsAt: msg.voice_returns_at || null,
+            });
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
           } else if (msg.type === 'session_ended') {
             // Backend cleanly ended the call (idle / trial_exhausted / window_cooldown / pool_exhausted)
             intentionalCloseRef.current = true;
             setQuizCard(null);
             setUsageWarningSec(null);
+            setQuotaWrappingUp(null);
             cleanup().catch(() => {});
             setStatus('ended');
             refreshEntitlement();
@@ -622,6 +642,10 @@ export default function VoiceSessionScreen() {
           } else if (msg.type === 'interrupted') {
             VekoAudio.flushPlayback();
             setVekoSpeaking(false);
+            if (pendingVekoTurnRef.current.trim()) {
+              appendTurn(activeSectionRef.current, 'veko', pendingVekoTurnRef.current.trim());
+              pendingVekoTurnRef.current = '';
+            }
           } else if (msg.type === 'deck_progress' && msg.progress) {
             setProgress(msg.progress);
             const nextSec = msg.progress.current_section || 1;
@@ -675,15 +699,15 @@ export default function VoiceSessionScreen() {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (!mounted) return;
         setVekoSpeaking(false);
         if (
           !intentionalCloseRef.current &&
           !endReasonRef.current &&
-          hasConnectedOnceRef.current &&
           AppState.currentState === 'active' &&
-          reconnectAttemptsRef.current < 2
+          reconnectAttemptsRef.current < 2 &&
+          (hasConnectedOnceRef.current || ev?.code === 4009)
         ) {
           reconnectAttemptsRef.current += 1;
           setStatus('connecting');
@@ -693,6 +717,16 @@ export default function VoiceSessionScreen() {
               setSessionKey((k) => k + 1);
             }
           }, 1200);
+          return;
+        }
+        if (
+          !intentionalCloseRef.current &&
+          !endReasonRef.current &&
+          !hasConnectedOnceRef.current &&
+          statusRef.current === 'connecting'
+        ) {
+          setStatus('error');
+          setStatusNote('Could not connect to Veko. Please try again.');
         }
       };
     };
@@ -704,7 +738,7 @@ export default function VoiceSessionScreen() {
       sub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, id, markSectionActivity, micLevel, rawTitle, recordQuizAttempt, refreshEntitlement, router, sessionKey, token, vibe]);
+  }, [appendTurn, cleanup, id, markSectionActivity, micLevel, rawTitle, recordQuizAttempt, router, sessionKey, token, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -1156,7 +1190,7 @@ export default function VoiceSessionScreen() {
             />
             <VekoCompanion
               mood={vibe as VekoMood}
-              size={visual || quizCard ? 86 : 134}
+              size={visual || quizCard || quotaWrappingUp ? 84 : 134}
               speaking={vekoSpeaking}
             />
           </View>
@@ -1165,7 +1199,9 @@ export default function VoiceSessionScreen() {
             <MiniWaveform active={status === 'live' && !muted} color={colors.accent} />
             <Text style={[styles.liveState, { color: colors.accent }]}>
               {status === 'live'
-                ? muted
+                ? quotaWrappingUp
+                  ? 'WRAPPING UP'
+                  : muted
                   ? 'MUTED'
                   : vekoSpeaking
                   ? 'VEKO IS SPEAKING'
@@ -1174,7 +1210,7 @@ export default function VoiceSessionScreen() {
             </Text>
           </View>
 
-          {usageWarningSec !== null && status === 'live' ? (
+          {usageWarningSec !== null && status === 'live' && !quotaWrappingUp ? (
             <View
               style={[
                 styles.statePill,
@@ -1191,7 +1227,7 @@ export default function VoiceSessionScreen() {
             </View>
           ) : null}
 
-          {!visual && !quizCard ? (
+          {!visual && !quizCard && !quotaWrappingUp ? (
             <View style={styles.topicBlock}>
               <Text style={[styles.topicTitle, { color: colors.ink }]} numberOfLines={2}>
                 {activeSection?.title || rawTitle || 'Live Study Session'}
@@ -1202,32 +1238,106 @@ export default function VoiceSessionScreen() {
             </View>
           ) : null}
 
-          {/* Optional CC box — OFF by default, shown only if user taps CC */}
+          {/* Optional CC box — auto-scrolls smoothly as Veko speaks so text never freezes off-screen */}
           {captionsOn && vekoCaption && !quizCard ? (
             <Animated.View
               entering={FadeIn.duration(180)}
               style={[
                 styles.optionalCcBox,
+                quotaWrappingUp ? styles.optionalCcBoxCompact : null,
                 { backgroundColor: colors.surface, borderColor: colors.border },
               ]}
             >
-              <Text style={[styles.optionalCcText, { color: colors.ink }]} numberOfLines={4}>
-                {vekoCaption}
-              </Text>
+              <ScrollView
+                ref={captionScrollRef}
+                showsVerticalScrollIndicator={false}
+                nestedScrollEnabled
+                contentContainerStyle={styles.optionalCcContent}
+                onContentSizeChange={() => {
+                  captionScrollRef.current?.scrollToEnd({ animated: true });
+                }}
+              >
+                <Text style={[styles.optionalCcText, { color: colors.ink }]}>
+                  {vekoCaption}
+                </Text>
+              </ScrollView>
             </Animated.View>
           ) : null}
         </View>
       )}
 
-      {/* Slide-Up Objective Quiz Card OR Visual Card (shares the clean center-bottom slot) */}
-      {quizCard ? (
+      {/* Slide-Up Wrap-Up Plans Card, Objective Quiz Card, OR Visual Card */}
+      {quotaWrappingUp ? (
+        <Animated.View
+          entering={FadeInUp.duration(260)}
+          style={[
+            styles.wrapUpCard,
+            { backgroundColor: colors.surface, borderColor: colors.borderStrong },
+          ]}
+        >
+          <Text style={[styles.wrapUpEyebrow, { color: colors.accent }]}>
+            {quotaWrappingUp.reason === 'trial_exhausted' ? "TIME'S UP" : 'STUDY BREAK'}
+          </Text>
+          <Text style={[styles.wrapUpTitle, { color: colors.ink }]}>
+            {quotaWrappingUp.reason === 'trial_exhausted'
+              ? 'Your free voice time is up'
+              : 'Time for a quick breather'}
+          </Text>
+          <Text style={[styles.wrapUpSubtitle, { color: colors.inkSecondary }]}>
+            {quotaWrappingUp.reason === 'trial_exhausted'
+              ? 'Keep studying with unlimited voice sessions & quizzes on Veko Pro.'
+              : `Voice opens back up ${formatReturnTime(quotaWrappingUp.returnsAt)}.`}
+          </Text>
+
+          {quotaWrappingUp.reason === 'trial_exhausted' && plans.length > 0 ? (
+            <View style={styles.wrapUpPlansRow}>
+              {plans.slice(0, 3).map((plan) => (
+                <View
+                  key={plan.id}
+                  style={[
+                    styles.wrapUpPlanPill,
+                    { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                  ]}
+                >
+                  <Text style={[styles.wrapUpPlanTitle, { color: colors.inkSecondary }]} numberOfLines={1}>
+                    {plan.title}
+                  </Text>
+                  <Text style={[styles.wrapUpPlanPrice, { color: colors.ink }]} numberOfLines={1}>
+                    {plan.priceString}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {quotaWrappingUp.reason === 'trial_exhausted' ? (
+            <SpringButton
+              label="Unlock Veko Pro"
+              onPress={() => {
+                intentionalCloseRef.current = true;
+                cleanup().catch(() => {});
+                router.replace({
+                  pathname: '/paywall',
+                  params: {
+                    source: 'trial_end',
+                    vibe,
+                    resumeDeckId: String(id || ''),
+                    resumeTitle: rawTitle || '',
+                  },
+                });
+              }}
+              style={{ marginTop: 12 }}
+            />
+          ) : null}
+        </Animated.View>
+      ) : quizCard ? (
         <QuizCard card={quizCard} onSelectOption={handleSelectQuizOption} />
       ) : visual ? (
         <VisualCard visual={visual} token={token} onDismiss={() => setVisual(null)} />
       ) : null}
 
       {/* Quick In-Call Action Pills */}
-      {status === 'live' ? (
+      {status === 'live' && !quotaWrappingUp ? (
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -1611,16 +1721,72 @@ const styles = StyleSheet.create({
   },
   optionalCcBox: {
     width: '100%',
+    maxHeight: 118,
     borderRadius: RADII.lg,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingVertical: 10,
     marginTop: 4,
+    overflow: 'hidden',
+  },
+  optionalCcBoxCompact: {
+    maxHeight: 82,
+  },
+  optionalCcContent: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    paddingVertical: 2,
   },
   optionalCcText: {
     fontSize: 15,
     lineHeight: 22,
     textAlign: 'center',
+  },
+  wrapUpCard: {
+    marginHorizontal: 18,
+    marginBottom: 10,
+    padding: 16,
+    borderRadius: RADII.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  wrapUpEyebrow: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1,
+    marginBottom: 4,
+  },
+  wrapUpTitle: {
+    fontSize: 18,
+    fontWeight: '700',
+    letterSpacing: -0.35,
+  },
+  wrapUpSubtitle: {
+    fontSize: 13.5,
+    lineHeight: 19,
+    marginTop: 4,
+  },
+  wrapUpPlansRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 12,
+  },
+  wrapUpPlanPill: {
+    flex: 1,
+    borderRadius: RADII.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    alignItems: 'center',
+    gap: 2,
+  },
+  wrapUpPlanTitle: {
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  wrapUpPlanPrice: {
+    fontSize: 14,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   presenceHeader: {
     flexDirection: 'row',
