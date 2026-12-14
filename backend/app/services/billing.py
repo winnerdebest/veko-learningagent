@@ -81,7 +81,8 @@ class BillingService:
     def __init__(self, session_factory: Callable[[], Session] = SessionLocal) -> None:
         self._session_factory = session_factory
         self._config_cache: tuple[float, dict[str, object]] | None = None
-        self._active_voice_users: dict[str, str] = {}
+        # Maps user_id -> (slot_id, optional preempt callback to gracefully close stale session)
+        self._active_voice_users: dict[str, tuple[str, Callable[[], None] | None]] = {}
 
     def ensure_default_config(self) -> None:
         with self._session_factory() as db:
@@ -322,15 +323,31 @@ class BillingService:
         return True, ""
 
     # ---- Per-user concurrency lock ----
-    def acquire_voice_slot(self, user_id: str) -> str | None:
-        if user_id in self._active_voice_users:
-            return None
+    def acquire_voice_slot(
+        self,
+        user_id: str,
+        on_preempt: Callable[[], None] | None = None,
+        *,
+        preempt: bool = True,
+    ) -> str | None:
+        existing = self._active_voice_users.get(user_id)
+        if existing is not None:
+            if not preempt:
+                return None
+            _, old_preempt_cb = existing
+            self._active_voice_users.pop(user_id, None)
+            if old_preempt_cb is not None:
+                try:
+                    old_preempt_cb()
+                except Exception:
+                    pass
         slot_id = uuid.uuid4().hex
-        self._active_voice_users[user_id] = slot_id
+        self._active_voice_users[user_id] = (slot_id, on_preempt)
         return slot_id
 
     def release_voice_slot(self, user_id: str, slot_id: str) -> None:
-        if self._active_voice_users.get(user_id) == slot_id:
+        existing = self._active_voice_users.get(user_id)
+        if existing is not None and existing[0] == slot_id:
             self._active_voice_users.pop(user_id, None)
 
     # ---- Voice usage ledger ----

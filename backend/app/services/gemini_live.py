@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from fastapi import WebSocket, WebSocketDisconnect
 from google import genai
@@ -25,6 +26,16 @@ from app.store import deck_store, profile_store, section_session_store
 
 logger = logging.getLogger("veko.live")
 
+_EXPLICIT_QUIZ_REQUEST_RE = re.compile(
+    r"\b(quiz|quizzes|test me|pop quiz|exam me|question me|ask me (?:a |some )?questions?|"
+    r"ready for (?:a |the )?(?:quiz|check|test)|let'?s (?:do|start|take) (?:a |the )?(?:quiz|test))\b",
+    re.IGNORECASE,
+)
+
+
+def _text_requests_quiz(text: str) -> bool:
+    return bool(text and _EXPLICIT_QUIZ_REQUEST_RE.search(text))
+
 
 def compute_verdict(answered: int, readiness_pct: int) -> str:
     if answered == 0:
@@ -45,9 +56,12 @@ RECORD_ANSWER_TOOL = types.Tool(
         types.FunctionDeclaration(
             name="start_quiz_round",
             description=(
-                "Start a backend-managed multiple-choice quiz round. The backend selects the round size "
-                "(2-5 for section mastery checks, 5-8 for full-deck exam drills, or only missed questions "
-                "for re-quiz), validates and shuffles options, and returns the first question_id. "
+                "Start a backend-managed multiple-choice quiz round ONLY after you finish explaining a full "
+                "section OR when the student explicitly asks to be quizzed ('quiz me', 'test me'). "
+                "NEVER call this during the opening greeting, right after the student interrupts you with a "
+                "question/comment, or mid-explanation. The backend selects the round size (2-5 for section "
+                "mastery checks, 5-8 for full-deck exam drills, or only missed questions for re-quiz), "
+                "validates and shuffles options, and returns the first question_id. "
                 "Call show_quiz_question(question_id) right after to display the first card."
             ),
             parameters=types.Schema(
@@ -227,6 +241,34 @@ RECORD_ANSWER_TOOL = types.Tool(
                 required=["kind", "title"],
             ),
         ),
+        types.FunctionDeclaration(
+            name="end_study_session",
+            description=(
+                "Cleanly end the ENTIRE live voice study session when the student clearly asks to end the whole call "
+                "(e.g. 'can we end the session, I have to go', 'let's stop for today', 'end the call'). "
+                "NEVER call this for ending a single topic, section, or quiz (e.g. 'end this topic' or 'skip this section'). "
+                "If ambiguous, confirm out loud first instead of calling this tool. "
+                "Never ask out loud if they want feedback — use feedback_mode='ask' unless they explicitly skipped or requested feedback."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "feedback_mode": types.Schema(
+                        type=types.Type.STRING,
+                        description=(
+                            "One of: 'ask' (default — show 1-tap Wrap-Up choice on screen), "
+                            "'skip' (ONLY when student explicitly says no feedback / skip feedback), "
+                            "or 'include' (when student explicitly asks for feedback/recap right away)."
+                        ),
+                    ),
+                    "reason": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional short reason, e.g. student_requested or done_for_now.",
+                    ),
+                },
+                required=["feedback_mode"],
+            ),
+        ),
     ]
 )
 
@@ -258,6 +300,7 @@ async def run_voice_quiz_session(
     voice_name: str | None = None,
     user_id: str = DEFAULT_DEV_USER_ID,
     entitlement: UserEntitlement | None = None,
+    preempt_event: asyncio.Event | None = None,
 ) -> None:
     """Bridge a client WebSocket (16kHz PCM in / 24kHz PCM out + JSON) to Gemini Live API."""
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
@@ -316,6 +359,12 @@ async def run_voice_quiz_session(
     bg_review_tasks: set[asyncio.Task] = set()
     pending_veko_tx = ""
     client_explicit_end = False
+    ai_ending = False
+    ai_end_bye_sent = False
+    ai_end_bye_audio_seen = False
+    ai_end_feedback_mode = "ask"
+    ai_end_close_task: list[asyncio.Task | None] = [None]
+    skip_feedback_requested = False
 
     # Server-side metering & quota enforcement (unbypassable from client)
     active_ent = entitlement or billing_service.get_entitlement(user_id)
@@ -394,7 +443,7 @@ async def run_voice_quiz_session(
         task.add_done_callback(bg_review_tasks.discard)
 
     def _transition_section(new_sec: int, *, mark_completed_sec: int | None = None) -> None:
-        nonlocal active_section_idx, section_started_at
+        nonlocal active_section_idx, section_started_at, section_veko_teaching_chars, section_veko_teaching_turns
         now = time.monotonic()
         if new_sec != active_section_idx:
             prev_sec = active_section_idx
@@ -402,6 +451,8 @@ async def run_voice_quiz_session(
             section_durations[prev_sec] = section_durations.get(prev_sec, 0.0) + max(0.0, now - section_started_at)
             active_section_idx = new_sec
             section_started_at = now
+            section_veko_teaching_chars = 0
+            section_veko_teaching_turns = 0
             prefetch_section_mcqs(deck, new_sec)
             _schedule_bg_section_review(prev_sec)
         if mark_completed_sec and mark_completed_sec != active_section_idx:
@@ -459,6 +510,54 @@ async def run_voice_quiz_session(
     greeting_done = False
     greeting_started_at = 0.0
     mic_ready_at = 0.0
+
+    # Premature / post-interruption pop-quiz guards
+    last_interrupted_at = 0.0
+    interrupted_since_last_complete = False
+    last_user_quiz_request_at = 0.0
+    section_veko_teaching_chars = 0
+    section_veko_teaching_turns = 0
+    veko_spoke_this_turn = False
+
+    def _check_model_quiz_allowed(scope: str) -> dict | None:
+        """Return a block response dict if Gemini tried to fire a premature pop quiz, else None."""
+        norm = scope if scope in ("section", "deck", "missed") else "section"
+        if norm == "missed":
+            return None
+        now = time.monotonic()
+        user_explicitly_asked = (
+            last_user_quiz_request_at > 0 and (now - last_user_quiz_request_at) <= 35.0
+        )
+        if user_explicitly_asked:
+            return None
+        if not greeting_done:
+            return {
+                "status": "blocked_greeting",
+                "instruction": (
+                    "You are still in the opening greeting. Introduce yourself as Veko and greet the "
+                    "student naturally first — do NOT start a quiz yet."
+                ),
+            }
+        if interrupted_since_last_complete or (
+            last_interrupted_at > 0 and (now - last_interrupted_at) < 15.0
+        ):
+            return {
+                "status": "blocked_interrupted",
+                "instruction": (
+                    "The student just interrupted you with a question or comment and did NOT ask for a quiz. "
+                    "Do NOT launch a pop quiz right now. Respond directly and naturally to what they just said, "
+                    "then continue teaching the section."
+                ),
+            }
+        if norm == "section" and section_veko_teaching_chars < 220 and section_veko_teaching_turns < 1:
+            return {
+                "status": "blocked_too_early",
+                "instruction": (
+                    "Too early for a quiz — you haven't finished explaining this section yet and the student "
+                    "didn't ask to be quizzed. Respond naturally and finish teaching the section first."
+                ),
+            }
+        return None
 
     idle_task: list[asyncio.Task | None] = [None]
     idle_stage = 0  # 0 = active, 1 = nudged, 2 = goodbye sent
@@ -518,6 +617,8 @@ async def run_voice_quiz_session(
                 client_closed.is_set()
                 or tool_in_flight
                 or is_veko_speaking
+                or quota_ending
+                or ai_ending
                 or active_session[0] is None
             ):
                 return
@@ -594,7 +695,7 @@ async def run_voice_quiz_session(
         )
 
     async def client_to_gemini() -> None:
-        nonlocal active_section_idx, verdict_sent_at, reaction_seen, client_explicit_end
+        nonlocal active_section_idx, verdict_sent_at, reaction_seen, client_explicit_end, skip_feedback_requested, last_user_quiz_request_at
         try:
             while not client_closed.is_set():
                 message = await websocket.receive()
@@ -611,7 +712,7 @@ async def run_voice_quiz_session(
                     mic_unlocked = (greeting_done and now >= mic_ready_at) or (
                         greeting_started_at > 0 and now >= greeting_started_at + 16.0
                     )
-                    if sess is not None and not tool_in_flight and mic_unlocked and not quota_ending:
+                    if sess is not None and not tool_in_flight and mic_unlocked and not quota_ending and not ai_ending:
                         await sess.send_realtime_input(
                             audio=types.Blob(
                                 data=audio_bytes,
@@ -777,6 +878,8 @@ async def run_voice_quiz_session(
                 elif event_type == "text":
                     user_text = (event.get("text") or "").strip()
                     if user_text:
+                        if _text_requests_quiz(user_text):
+                            last_user_quiz_request_at = time.monotonic()
                         reset_idle()
                         await send_text_turn(user_text)
                 elif control_prompt(event_type, SessionMode.STUDY, vibe):
@@ -785,6 +888,8 @@ async def run_voice_quiz_session(
                     await send_text_turn(control_prompt(event_type, SessionMode.STUDY, vibe) or "")
                 elif event_type == "end":
                     client_explicit_end = True
+                    if event.get("skip_feedback"):
+                        skip_feedback_requested = True
                     cancel_idle_timer()
                     quiz_registry.clear(user_id, deck.deck_id)
                     client_closed.set()
@@ -828,6 +933,32 @@ async def run_voice_quiz_session(
         except asyncio.CancelledError:
             pass
 
+    async def _finish_ai_end_close(delay_sec: float) -> None:
+        nonlocal final_end_reason
+        try:
+            await asyncio.sleep(delay_sec)
+            if client_closed.is_set():
+                return
+            final_end_reason = "user_voice"
+            quiz_registry.clear(user_id, deck.deck_id)
+            await _safe_send_json(
+                websocket,
+                {
+                    "type": "session_ended",
+                    "reason": "ai_ended",
+                    "feedback_mode": ai_end_feedback_mode,
+                },
+            )
+            client_closed.set()
+            sess = active_session[0]
+            if sess is not None:
+                try:
+                    await sess.close()
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            pass
+
     async def _quota_ticker() -> None:
         nonlocal quota_ending, quota_bye_sent, quota_bye_audio_seen, quota_end_reason, quota_returns_at_iso, warning_sent
         last_db_flush = time.monotonic()
@@ -851,7 +982,7 @@ async def run_voice_quiz_session(
                         response_tokens=total_response_tokens,
                         thoughts_tokens=total_thoughts_tokens,
                     )
-                if quota_ending:
+                if quota_ending or ai_ending:
                     continue
                 if not active_ent.entitled and not warning_sent and 0 < rem <= 60:
                     warning_sent = True
@@ -911,8 +1042,35 @@ async def run_voice_quiz_session(
         except Exception as exc:
             logger.warning("Quota ticker error: %s", exc)
 
+    async def _watch_preempt() -> None:
+        nonlocal final_end_reason
+        if preempt_event is None:
+            return
+        try:
+            await preempt_event.wait()
+            if client_closed.is_set():
+                return
+            logger.info("Voice session superseded by newer connection for user=%s", user_id)
+            final_end_reason = "superseded"
+            cancel_idle_timer()
+            await _safe_send_json(websocket, {"type": "session_ended", "reason": "superseded"})
+            client_closed.set()
+            sess = active_session[0]
+            if sess is not None:
+                try:
+                    await sess.close()
+                except Exception:
+                    pass
+            try:
+                await websocket.close(code=4010)
+            except Exception:
+                pass
+        except asyncio.CancelledError:
+            pass
+
     upstream = asyncio.create_task(client_to_gemini())
     quota_task = asyncio.create_task(_quota_ticker())
+    preempt_task = asyncio.create_task(_watch_preempt()) if preempt_event is not None else None
     sent_ready = False
     max_reconnects = 3
     attempt_num = 0
@@ -959,26 +1117,27 @@ async def run_voice_quiz_session(
                                 past_sessions=past_sessions,
                             )
 
-                        await asyncio.gather(
-                            _safe_send_json(
-                                websocket,
-                                {
-                                    "type": "ready",
-                                    "deck_id": deck.deck_id,
-                                    "title": deck.title,
-                                    "vibe": vibe.value,
-                                    "mode": SessionMode.STUDY.value,
-                                    "voice": voice,
-                                    "model": model_name,
-                                    "profile": student_profile.model_dump(),
-                                    "progress": deck_progress.model_dump(mode="json"),
-                                    "score": score_state.model_dump(),
-                                    "active_quiz": restored_card,
-                                    "quiz_attempts": restored_attempts,
-                                },
-                            ),
-                            send_text_turn(first_prompt),
+                        await _safe_send_json(
+                            websocket,
+                            {
+                                "type": "ready",
+                                "deck_id": deck.deck_id,
+                                "title": deck.title,
+                                "vibe": vibe.value,
+                                "mode": SessionMode.STUDY.value,
+                                "voice": voice,
+                                "model": model_name,
+                                "profile": student_profile.model_dump(),
+                                "progress": deck_progress.model_dump(mode="json"),
+                                "score": score_state.model_dump(),
+                                "active_quiz": restored_card,
+                                "quiz_attempts": restored_attempts,
+                            },
                         )
+                        # Brief settle window so mobile UI & iOS AVAudioEngine are ready before syllable 1
+                        await asyncio.sleep(0.30)
+                        if not client_closed.is_set():
+                            await send_text_turn(first_prompt)
                     elif tracker.active_round and not tracker.active_round.completed:
                         # Gemini Live auto-resumed mid-round: re-sync current card to mobile
                         payload = tracker.active_round.card_payload()
@@ -1012,20 +1171,49 @@ async def run_voice_quiz_session(
                                         if fc.name == "start_quiz_round":
                                             args = fc.args or {}
                                             scope = str(args.get("scope", "section")).strip().lower()
-                                            result, _ = await _start_round_for_scope(scope)
-                                            fn_responses.append(
-                                                types.FunctionResponse(
-                                                    id=fc.id,
-                                                    name=fc.name,
-                                                    response=result,
+                                            blocked = _check_model_quiz_allowed(scope)
+                                            if blocked is not None:
+                                                logger.info(
+                                                    "Blocked premature start_quiz_round(scope=%s): %s",
+                                                    scope,
+                                                    blocked["status"],
                                                 )
-                                            )
+                                                fn_responses.append(
+                                                    types.FunctionResponse(
+                                                        id=fc.id,
+                                                        name=fc.name,
+                                                        response=blocked,
+                                                    )
+                                                )
+                                            else:
+                                                result, _ = await _start_round_for_scope(scope)
+                                                fn_responses.append(
+                                                    types.FunctionResponse(
+                                                        id=fc.id,
+                                                        name=fc.name,
+                                                        response=result,
+                                                    )
+                                                )
                                         elif fc.name == "show_quiz_question":
                                             args = fc.args or {}
                                             req_qid = str(args.get("question_id", "")).strip()
                                             rnd = tracker.active_round
                                             if rnd is None or rnd.completed:
-                                                # Auto-start a section round if model jumped straight here
+                                                blocked = _check_model_quiz_allowed("section")
+                                                if blocked is not None:
+                                                    logger.info(
+                                                        "Blocked premature show_quiz_question: %s",
+                                                        blocked["status"],
+                                                    )
+                                                    fn_responses.append(
+                                                        types.FunctionResponse(
+                                                            id=fc.id,
+                                                            name=fc.name,
+                                                            response=blocked,
+                                                        )
+                                                    )
+                                                    continue
+                                                # Auto-start a section round if allowed and model jumped straight here
                                                 await _start_round_for_scope("section")
                                                 rnd = tracker.active_round
                                             if rnd is None:
@@ -1340,6 +1528,38 @@ async def run_voice_quiz_session(
                                                     response={"status": "displayed", "kind": kind, "title": title},
                                                 )
                                             )
+                                        elif fc.name == "end_study_session":
+                                            args = fc.args or {}
+                                            raw_mode = str(args.get("feedback_mode", "ask")).strip().lower()
+                                            norm_mode = raw_mode if raw_mode in ("ask", "skip", "include") else "ask"
+                                            ai_ending = True
+                                            ai_end_feedback_mode = norm_mode
+                                            if norm_mode == "skip":
+                                                skip_feedback_requested = True
+                                            ai_end_bye_sent = True
+                                            ai_end_bye_audio_seen = False
+                                            cancel_idle_timer()
+                                            if tracker.active_round:
+                                                tracker.active_round = None
+                                                await _safe_send_json(websocket, {"type": "quiz_clear"})
+                                            prev_ai_task = ai_end_close_task[0]
+                                            if prev_ai_task and not prev_ai_task.done():
+                                                prev_ai_task.cancel()
+                                            ai_end_close_task[0] = asyncio.create_task(_finish_ai_end_close(12.0))
+                                            fn_responses.append(
+                                                types.FunctionResponse(
+                                                    id=fc.id,
+                                                    name=fc.name,
+                                                    response={
+                                                        "status": "ending_session",
+                                                        "feedback_mode": norm_mode,
+                                                        "instruction": (
+                                                            "Say ONE short, warm in-character goodbye (1 sentence max). "
+                                                            "Do NOT ask whether they want feedback. Then stop talking."
+                                                        ),
+                                                    },
+                                                )
+                                            )
                                     if fn_responses:
                                         await live_session.send_tool_response(
                                             function_responses=fn_responses
@@ -1353,6 +1573,9 @@ async def run_voice_quiz_session(
 
                             if getattr(server_content, "interrupted", False):
                                 is_veko_speaking = False
+                                veko_spoke_this_turn = False
+                                last_interrupted_at = time.monotonic()
+                                interrupted_since_last_complete = True
                                 _flush_veko_tx(active_section_idx)
                                 reset_idle()
                                 await _safe_send_json(websocket, {"type": "interrupted"})
@@ -1361,6 +1584,8 @@ async def run_voice_quiz_session(
                             if input_tx and getattr(input_tx, "text", None):
                                 _flush_veko_tx(active_section_idx)
                                 _append_section_turn(active_section_idx, "user", input_tx.text)
+                                if _text_requests_quiz(input_tx.text):
+                                    last_user_quiz_request_at = time.monotonic()
                                 reset_idle()
                                 await _safe_send_json(
                                     websocket,
@@ -1373,9 +1598,14 @@ async def run_voice_quiz_session(
                             output_tx = getattr(server_content, "output_transcription", None)
                             if output_tx and getattr(output_tx, "text", None):
                                 is_veko_speaking = True
+                                veko_spoke_this_turn = True
                                 if quota_bye_sent:
                                     quota_bye_audio_seen = True
+                                if ai_end_bye_sent:
+                                    ai_end_bye_audio_seen = True
                                 pending_veko_tx = f"{pending_veko_tx}{output_tx.text}"
+                                if greeting_done and not (tracker.active_round and not tracker.active_round.completed):
+                                    section_veko_teaching_chars += len(output_tx.text)
                                 if (
                                     tracker.active_round
                                     and tracker.active_round.pending_advance
@@ -1400,6 +1630,8 @@ async def run_voice_quiz_session(
                                         is_veko_speaking = True
                                         if quota_bye_sent:
                                             quota_bye_audio_seen = True
+                                        if ai_end_bye_sent:
+                                            ai_end_bye_audio_seen = True
                                         if (
                                             tracker.active_round
                                             and tracker.active_round.pending_advance
@@ -1419,17 +1651,37 @@ async def run_voice_quiz_session(
                                 # Unlock mic only after the opening greeting finishes + 1.0s AEC buffer drain
                                 if not greeting_done:
                                     greeting_done = True
+                                    veko_spoke_this_turn = False
+                                    interrupted_since_last_complete = False
+                                    last_interrupted_at = 0.0
                                     mic_ready_at = time.monotonic() + 1.0
                                     logger.info(
                                         "Opening greeting done in %.2fs; mic opens in 1.0s",
                                         time.monotonic() - greeting_started_at,
                                     )
+                                else:
+                                    if veko_spoke_this_turn and not (
+                                        tracker.active_round and not tracker.active_round.completed
+                                    ):
+                                        section_veko_teaching_turns += 1
+                                    veko_spoke_this_turn = False
+                                    interrupted_since_last_complete = False
+                                    last_interrupted_at = 0.0
 
                                 if quota_bye_sent and quota_bye_audio_seen:
                                     t = quota_close_task[0]
                                     if t and not t.done():
                                         t.cancel()
                                     quota_close_task[0] = asyncio.create_task(_finish_quota_close(3.0))
+                                    continue
+
+                                if ai_end_bye_sent:
+                                    t = ai_end_close_task[0]
+                                    if t and not t.done():
+                                        t.cancel()
+                                    ai_end_close_task[0] = asyncio.create_task(
+                                        _finish_ai_end_close(2.5 if ai_end_bye_audio_seen else 0.5)
+                                    )
                                     continue
 
                                 if idle_stage == 2:
@@ -1534,18 +1786,57 @@ async def run_voice_quiz_session(
                 )
                 break
     finally:
-        # Flush final section timing & trigger background Coach Reviews for any
-        # studied chapters that haven't been summarized yet (without blocking teardown).
+        # Flush final section timing & always persist deck progress + quiz attempts
+        # (even when Coach Feedback is skipped) without blocking teardown unnecessarily.
         _flush_veko_tx(active_section_idx)
         section_durations[active_section_idx] = section_durations.get(active_section_idx, 0.0) + max(
             0.0, time.monotonic() - section_started_at
         )
         studied_secs = set(section_transcripts.keys()) | set(tracker.attempts_by_section.keys())
+
+        # Always persist current section progress whenever the student actually engaged
+        if studied_secs and deck.sections and 1 <= active_section_idx <= len(deck.sections):
+            try:
+                await asyncio.to_thread(
+                    deck_store.update_progress,
+                    deck,
+                    current_section_index=active_section_idx,
+                )
+            except Exception as exc:
+                logger.warning("Final deck progress save failed for deck=%s: %s", deck.deck_id, exc)
+
+        # Always persist quiz results & raw activity for any studied section that won't get a Coach Review
         for sec_k in sorted(studied_secs):
-            # If the user tapped End manually, mobile fetches the active section's review
-            # synchronously for the end screen; backend still guarantees all earlier chapters
-            # (and active chapter on idle-end/disconnect) are saved in the background.
-            if sec_k == active_section_idx and client_explicit_end:
+            sec_attempts = list(tracker.attempts_by_section.get(sec_k, []))
+            sec_turns = list(section_transcripts.get(sec_k, []))
+            sec_dur = int(round(section_durations.get(sec_k, 0.0)))
+            sec_title = (
+                deck.sections[sec_k - 1].title
+                if 1 <= sec_k <= len(deck.sections)
+                else f"Section {sec_k}"
+            )
+            client_owns_active = sec_k == active_section_idx and (client_explicit_end or ai_ending)
+            if skip_feedback_requested or client_owns_active:
+                if sec_attempts:
+                    try:
+                        await asyncio.to_thread(
+                            section_session_store.save_session_activity,
+                            user_id=user_id,
+                            deck_id=deck.deck_id,
+                            section_index=sec_k,
+                            section_title=sec_title,
+                            vibe=vibe.value,
+                            duration_seconds=sec_dur,
+                            transcript=sec_turns,
+                            quiz_log=sec_attempts,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Final quiz/activity save failed for deck=%s sec=%d: %s",
+                            deck.deck_id,
+                            sec_k,
+                            exc,
+                        )
                 continue
             _schedule_bg_section_review(sec_k, require_session_min=True)
 
@@ -1553,12 +1844,24 @@ async def run_voice_quiz_session(
         qt = quota_close_task[0]
         if qt and not qt.done():
             qt.cancel()
+        at = ai_end_close_task[0]
+        if at and not at.done():
+            at.cancel()
         quota_task.cancel()
-        await asyncio.gather(quota_task, return_exceptions=True)
+        if preempt_task is not None and not preempt_task.done():
+            preempt_task.cancel()
+        await asyncio.gather(
+            quota_task,
+            *([preempt_task] if preempt_task is not None else []),
+            return_exceptions=True,
+        )
 
         total_elapsed_sec = int(round(time.monotonic() - session_started_at))
-        if client_explicit_end and final_end_reason == "disconnect":
-            final_end_reason = "user"
+        if final_end_reason == "disconnect":
+            if ai_ending:
+                final_end_reason = "user_voice"
+            elif client_explicit_end:
+                final_end_reason = "user"
         try:
             await asyncio.to_thread(
                 billing_service.update_usage_session,

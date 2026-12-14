@@ -1,0 +1,30 @@
+# Exclude non-mobile workspace folders from EAS Build archive
+backend/
+admin/
+docs/
+.github/
+
+# Mobile build artifacts & dependencies
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+mobile/web-build/
+mobile/ios/
+mobile/android/
+mobile/.env
+mobile/.env*.local
+
+# Binary/key artifacts
+*.apk
+*.ipa
+*.aab
+*.p8
+*.p12
+*.jks
+*.key
+*.mobileprovision
+*.tsbuildinfo
+
+# OS / misc
+.DS_Store
+Thumbs.db

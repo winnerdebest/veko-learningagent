@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { BlurView } from 'expo-blur';
 import Animated, { FadeIn, FadeInUp, FadeOutDown } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
@@ -41,7 +41,10 @@ interface QuizCardProps {
 
 export function QuizCard({ card, onSelectOption }: QuizCardProps) {
   const { colors } = useTheme();
+  const { height: windowHeight } = useWindowDimensions();
   const isDark = colors.mode === 'dark';
+  const isCompact = windowHeight < 760;
+  const maxCardHeight = Math.max(250, Math.min(490, Math.round(windowHeight * (isCompact ? 0.56 : 0.55))));
 
   const [localSelected, setLocalSelected] = useState<number | null>(
     card.reveal?.selected_index ?? null
@@ -102,7 +105,9 @@ export function QuizCard({ card, onSelectOption }: QuizCardProps) {
       exiting={FadeOutDown.duration(180)}
       style={[
         styles.card,
+        isCompact ? styles.cardCompact : null,
         {
+          maxHeight: maxCardHeight,
           backgroundColor: isDark ? 'rgba(28, 28, 30, 0.96)' : 'rgba(255, 255, 255, 0.96)',
           borderColor: colors.borderStrong,
         },
@@ -110,9 +115,9 @@ export function QuizCard({ card, onSelectOption }: QuizCardProps) {
     >
       <BlurView intensity={85} tint={colors.blurTint} style={StyleSheet.absoluteFill} />
 
-      <View style={styles.header}>
+      <View style={[styles.header, isCompact ? styles.headerCompact : null]}>
         <View style={styles.headerLeft}>
-          <Text style={[styles.eyebrow, { color: colors.accent }]}>
+          <Text style={[styles.eyebrow, { color: colors.accent }]} numberOfLines={1}>
             {scopeLabel} · QUESTION {card.question_number} OF {card.total_in_round}
           </Text>
         </View>
@@ -130,12 +135,20 @@ export function QuizCard({ card, onSelectOption }: QuizCardProps) {
       <ScrollView
         style={styles.bodyScroll}
         contentContainerStyle={styles.bodyContent}
-        showsVerticalScrollIndicator={false}
+        showsVerticalScrollIndicator
         nestedScrollEnabled
       >
-        <Text style={[styles.questionText, { color: colors.ink }]}>{card.question}</Text>
+        <Text
+          style={[
+            styles.questionText,
+            isCompact ? styles.questionTextCompact : null,
+            { color: colors.ink },
+          ]}
+        >
+          {card.question}
+        </Text>
 
-        <View style={styles.optionsList}>
+        <View style={[styles.optionsList, isCompact ? styles.optionsListCompact : null]}>
           {card.options.slice(0, 4).map((opt, idx) => {
             const letter = LETTERS[idx] || String(idx + 1);
             const isChosen = chosenIndex === idx;
@@ -174,6 +187,7 @@ export function QuizCard({ card, onSelectOption }: QuizCardProps) {
                 onPress={() => handlePressOption(idx)}
                 style={({ pressed }) => [
                   styles.optionBtn,
+                  isCompact ? styles.optionBtnCompact : null,
                   {
                     backgroundColor: bg,
                     borderColor,
@@ -190,7 +204,15 @@ export function QuizCard({ card, onSelectOption }: QuizCardProps) {
                     <Text style={[styles.letterText, { color: badgeText }]}>{letter}</Text>
                   )}
                 </View>
-                <Text style={[styles.optionText, { color: labelColor }]}>{opt}</Text>
+                <Text
+                  style={[
+                    styles.optionText,
+                    isCompact ? styles.optionTextCompact : null,
+                    { color: labelColor },
+                  ]}
+                >
+                  {opt}
+                </Text>
               </Pressable>
             );
           })}
@@ -219,13 +241,18 @@ export function QuizCard({ card, onSelectOption }: QuizCardProps) {
 
 const styles = StyleSheet.create({
   card: {
-    marginHorizontal: 16,
-    marginBottom: 8,
+    marginHorizontal: 14,
+    marginBottom: 6,
     borderRadius: RADII.xl,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
     padding: 14,
-    maxHeight: 370,
+    flexShrink: 1,
+  },
+  cardCompact: {
+    marginHorizontal: 12,
+    padding: 11,
+    marginBottom: 4,
   },
   header: {
     flexDirection: 'row',
@@ -233,6 +260,9 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
     marginBottom: 8,
+  },
+  headerCompact: {
+    marginBottom: 6,
   },
   headerLeft: {
     flex: 1,
@@ -264,8 +294,16 @@ const styles = StyleSheet.create({
     letterSpacing: -0.2,
     marginBottom: 11,
   },
+  questionTextCompact: {
+    fontSize: 14.5,
+    lineHeight: 19.5,
+    marginBottom: 8,
+  },
   optionsList: {
     gap: 8,
+  },
+  optionsListCompact: {
+    gap: 6,
   },
   optionBtn: {
     flexDirection: 'row',
@@ -275,6 +313,11 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: RADII.md,
     borderWidth: 1,
+  },
+  optionBtnCompact: {
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
   },
   letterBadge: {
     width: 24,
@@ -292,6 +335,10 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 19,
     fontWeight: '500',
+  },
+  optionTextCompact: {
+    fontSize: 13.5,
+    lineHeight: 18,
   },
   explainBox: {
     marginTop: 10,

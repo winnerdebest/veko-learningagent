@@ -942,7 +942,12 @@ async def voice_quiz_ws(
         await websocket.close(code=4002)
         return
 
-    slot_id = billing_service.acquire_voice_slot(user_id)
+    preempt_event = asyncio.Event()
+    slot_id = billing_service.acquire_voice_slot(
+        user_id,
+        on_preempt=preempt_event.set,
+        preempt=True,
+    )
     if not slot_id:
         await websocket.send_json(
             {"type": "error", "message": "Another voice session is already active on your account."}
@@ -960,6 +965,7 @@ async def voice_quiz_ws(
             voice,
             user_id=user_id,
             entitlement=entitlement,
+            preempt_event=preempt_event,
         )
     finally:
         billing_service.release_voice_slot(user_id, slot_id)

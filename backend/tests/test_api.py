@@ -637,4 +637,330 @@ def test_push_token_registration_lifecycle() -> None:
     assert fake_tok not in push_service.list_user_tokens(uid)
 
 
+def test_end_study_session_tool_and_prompt_rules() -> None:
+    from app.models import QuizAttemptLog, SectionSessionReport, SessionMode, StudyDeck, StudySection, TutorVibe
+    from app.personas import build_system_instruction
+
+    decl_names = {d.name: d for d in (RECORD_ANSWER_TOOL.function_declarations or [])}
+    assert "end_study_session" in decl_names
+    end_decl = decl_names["end_study_session"]
+    assert end_decl.parameters is not None
+    assert "feedback_mode" in (end_decl.parameters.properties or {})
+    assert "feedback_mode" in (end_decl.parameters.required or [])
+
+    deck = StudyDeck(
+        deck_id="end-prompt-1",
+        filename="notes.pdf",
+        source_pages=2,
+        title="Neuro",
+        summary=["neurons"],
+        sections=[StudySection(title="Synapses", explanation="Signal transmission.")],
+    )
+    quiz_only_report = SectionSessionReport(
+        id="rep1",
+        deck_id=deck.deck_id,
+        section_index=1,
+        section_title="Synapses",
+        overview="",
+        quiz_log=[
+            QuizAttemptLog(
+                question_id="q1",
+                question="What crosses the synaptic cleft?",
+                student_answer="Neurotransmitters",
+                correct_answer="Neurotransmitters",
+                correct=True,
+                via="tap",
+            )
+        ],
+    )
+    prompt = build_system_instruction(
+        deck,
+        TutorVibe.CHILL,
+        SessionMode.STUDY,
+        past_sessions=[quiz_only_report],
+    )
+    assert "end_study_session" in prompt
+    assert "end this topic" in prompt
+    assert "confirm" in prompt.lower() or "clarifying" in prompt.lower()
+    assert 'feedback_mode="skip"' in prompt
+    assert "Saved quiz score 1/1" in prompt
+
+
+def test_save_session_activity_preserves_quiz_results_without_overwriting_coach() -> None:
+    import uuid
+    from app.models import QuizAttemptLog, TranscriptTurn
+    from app.store import section_session_store
+
+    uid = client.post("/api/auth/guest").json()["user"]["id"]
+    did = f"act-{uuid.uuid4().hex[:8]}"
+    q1 = QuizAttemptLog(
+        question_id="q1",
+        question="What is ATP?",
+        student_answer="Energy currency",
+        correct_answer="Energy currency",
+        correct=True,
+        via="tap",
+    )
+    q2 = QuizAttemptLog(
+        question_id="q2",
+        question="Where does glycolysis occur?",
+        student_answer="Nucleus",
+        correct_answer="Cytoplasm",
+        correct=False,
+        via="voice",
+    )
+
+    saved = section_session_store.save_session_activity(
+        user_id=uid,
+        deck_id=did,
+        section_index=1,
+        section_title="Bioenergetics",
+        vibe="chill",
+        duration_seconds=95,
+        transcript=[TranscriptTurn(role="user", text="ATP stores energy")],
+        quiz_log=[q1],
+    )
+    assert saved.overview == ""
+    assert len(saved.quiz_log) == 1
+    assert saved.quiz_log[0].question_id == "q1"
+
+    # Save a Coach Review, then persist additional quiz activity -> Coach Review stays intact
+    section_session_store.save_report(
+        user_id=uid,
+        deck_id=did,
+        section_index=1,
+        section_title="Bioenergetics",
+        vibe="chill",
+        duration_seconds=120,
+        overview="Solid grasp of ATP basics.",
+        what_went_right=["Defined ATP cleanly"],
+        what_went_wrong=["Mixed up glycolysis location"],
+        patterns_noticed=["Quick on recall"],
+        focus_next=["Review cell compartments"],
+        transcript=[],
+        quiz_log=[q1],
+    )
+    merged = section_session_store.save_session_activity(
+        user_id=uid,
+        deck_id=did,
+        section_index=1,
+        section_title="Bioenergetics",
+        vibe="chill",
+        duration_seconds=140,
+        quiz_log=[q1, q2],
+    )
+    assert merged.overview == "Solid grasp of ATP basics."
+    assert merged.what_went_right == ["Defined ATP cleanly"]
+    assert [q.question_id for q in merged.quiz_log] == ["q1", "q2"]
+
+
+def test_voice_session_ai_end_saves_progress_quiz_and_usage(monkeypatch) -> None:
+    import asyncio
+    import json
+    import types as pytypes
+    import uuid
+
+    from app.config import settings
+    from app.models import QuizAttemptLog, StudyDeck, StudySection, TutorVibe, UserEntitlement
+    from app.services import gemini_live as gl
+    from app.store import deck_store, section_session_store
+
+    async def _run_case(feedback_mode: str) -> None:
+        uid = client.post("/api/auth/guest").json()["user"]["id"]
+        did = f"live-{uuid.uuid4().hex[:8]}"
+        deck = StudyDeck(
+            deck_id=did,
+            user_id=uid,
+            filename="lecture.pdf",
+            source_pages=3,
+            title="Operating Systems",
+            summary=["Processes and threads"],
+            sections=[
+                StudySection(
+                    title="Processes",
+                    explanation="A process is a running program with its own memory space.",
+                    key_points=["Isolated address space", "PCB tracks state"],
+                )
+            ],
+            source_text="A process is a running program.",
+        )
+        deck_store.save(deck, user_id=uid)
+
+        sent_messages: list[dict] = []
+        coach_calls: list[dict] = []
+        usage_updates: list[dict] = []
+
+        class FakeWebSocket:
+            def __init__(self) -> None:
+                self._closed = asyncio.Event()
+
+            async def send_text(self, data: str) -> None:
+                sent_messages.append(json.loads(data))
+
+            async def send_bytes(self, data: bytes) -> None:
+                pass
+
+            async def receive(self) -> dict:
+                await self._closed.wait()
+                return {"type": "websocket.disconnect"}
+
+            async def close(self, code: int = 1000) -> None:
+                self._closed.set()
+
+        class FakeLiveSession:
+            def __init__(self) -> None:
+                self._queue: asyncio.Queue = asyncio.Queue()
+                self._closed = False
+
+            async def send_client_content(self, **kwargs) -> None:
+                # Immediately emit opening greeting completion, user utterance, then end_study_session tool call
+                if not hasattr(self, "_triggered"):
+                    self._triggered = True
+                    await self._queue.put(
+                        pytypes.SimpleNamespace(
+                            server_content=pytypes.SimpleNamespace(
+                                output_transcription=pytypes.SimpleNamespace(text="Hey, ready for Processes?"),
+                                turn_complete=True,
+                            )
+                        )
+                    )
+                    await self._queue.put(
+                        pytypes.SimpleNamespace(
+                            server_content=pytypes.SimpleNamespace(
+                                input_transcription=pytypes.SimpleNamespace(
+                                    text="Can we end the session, no feedback please?"
+                                    if feedback_mode == "skip"
+                                    else "Can we end the session? I need to go."
+                                )
+                            )
+                        )
+                    )
+                    await self._queue.put(
+                        pytypes.SimpleNamespace(
+                            tool_call=pytypes.SimpleNamespace(
+                                function_calls=[
+                                    pytypes.SimpleNamespace(
+                                        id="fc_end_1",
+                                        name="end_study_session",
+                                        args={"feedback_mode": feedback_mode, "reason": "student_requested"},
+                                    )
+                                ]
+                            )
+                        )
+                    )
+
+            async def send_tool_response(self, **kwargs) -> None:
+                await self._queue.put(
+                    pytypes.SimpleNamespace(
+                        server_content=pytypes.SimpleNamespace(
+                            output_transcription=pytypes.SimpleNamespace(text="Got you, catch you next time!"),
+                            turn_complete=True,
+                        )
+                    )
+                )
+
+            async def send_realtime_input(self, **kwargs) -> None:
+                pass
+
+            async def receive(self):
+                while not self._closed:
+                    try:
+                        item = await asyncio.wait_for(self._queue.get(), timeout=0.05)
+                    except asyncio.TimeoutError:
+                        continue
+                    if item is None:
+                        break
+                    yield item
+
+            async def close(self) -> None:
+                self._closed = True
+                await self._queue.put(None)
+
+        class FakeConnectCtx:
+            def __init__(self) -> None:
+                self.sess = FakeLiveSession()
+
+            async def __aenter__(self):
+                return self.sess
+
+            async def __aexit__(self, exc_type, exc, tb):
+                await self.sess.close()
+
+        class FakeGenAIClient:
+            def __init__(self, **kwargs) -> None:
+                self.aio = pytypes.SimpleNamespace(
+                    live=pytypes.SimpleNamespace(connect=lambda **kw: FakeConnectCtx())
+                )
+
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(delay: float):
+            await real_sleep(min(delay, 0.02))
+
+        async def fake_summarize(**kwargs):
+            coach_calls.append(kwargs)
+            raise AssertionError("Coach review should not run automatically on ai_ended/skip")
+
+        def fake_update_usage(usage_id: str, **kwargs):
+            usage_updates.append({"usage_id": usage_id, **kwargs})
+
+        monkeypatch.setattr(settings, "gemini_api_key", "test-key-12345")
+        monkeypatch.setattr(gl.genai, "Client", FakeGenAIClient)
+        monkeypatch.setattr(gl, "prefetch_section_mcqs", lambda *a, **kw: None)
+        monkeypatch.setattr(gl, "summarize_and_save_section_once", fake_summarize)
+        monkeypatch.setattr(gl.billing_service, "start_usage_session", lambda u, d: "usage-test-id")
+        monkeypatch.setattr(gl.billing_service, "update_usage_session", fake_update_usage)
+        monkeypatch.setattr(gl.asyncio, "sleep", fast_sleep)
+
+        # Seed a quiz attempt in the tracker so we verify quiz results persist even when feedback is skipped
+        tracker = gl.quiz_registry.get_or_create(uid, did)
+        tracker.record_attempt(
+            1,
+            QuizAttemptLog(
+                question_id="q_os_1",
+                question="What does a PCB store?",
+                student_answer="Process state",
+                correct_answer="Process state",
+                correct=True,
+                via="tap",
+            ),
+        )
+
+        ws = FakeWebSocket()
+        try:
+            await gl.run_voice_quiz_session(
+                websocket=ws,  # type: ignore[arg-type]
+                deck=deck,
+                vibe=TutorVibe.CHILL,
+                user_id=uid,
+                entitlement=UserEntitlement(entitled=True, can_start_voice=True, remaining_seconds=3600),
+            )
+            ended_events = [m for m in sent_messages if m.get("type") == "session_ended"]
+            assert len(ended_events) == 1
+            assert ended_events[0]["reason"] == "ai_ended"
+            assert ended_events[0]["feedback_mode"] == feedback_mode
+            assert coach_calls == []
+
+            # Progress, quiz results, and final usage seconds must all be persisted
+            prog = deck_store.get_progress(deck)
+            assert prog.current_section == 1
+            assert prog.sections[0].status.value == "in_progress"
+
+            reports = section_session_store.list_for_deck(uid, did)
+            assert len(reports) == 1
+            assert reports[0].overview == ""
+            assert [q.question_id for q in reports[0].quiz_log] == ["q_os_1"]
+
+            final_flushes = [u for u in usage_updates if u.get("ended") is True]
+            assert len(final_flushes) == 1
+            assert final_flushes[0]["end_reason"] == "user_voice"
+            assert final_flushes[0]["seconds_used"] >= 0
+        finally:
+            deck_store.delete(did, user_id=uid)
+
+    asyncio.run(_run_case("skip"))
+    asyncio.run(_run_case("ask"))
+
+
+
 

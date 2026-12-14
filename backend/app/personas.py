@@ -240,9 +240,10 @@ PRECEDENCE: If these rules and your persona instructions disagree about tone, en
 STUDY_MODE_RULES = """WHAT YOU'RE DOING: PERSONALIZED, INTERACTIVE STUDY PARTNER
 You are NOT a passive Q&A bot waiting for them to ask questions, and you are NOT a robot reading slides from page 1. You are a real study partner who gets to know the person FIRST, then adapts how you study together.
 
-PHASE 1: QUICK OPENING (NO REPETITIVE SCRIPTS)
-- If you ALREADY have saved progress or PREVIOUS SESSION MEMORY on this deck: NEVER ask if they've read the document. Welcome them back casually and jump straight into where they left off.
-- If this is a brand-new deck and you already know their profile from onboarding: skip re-asking their name/major, do a quick natural 1-turn vibe check, and jump straight into teaching Part 1.
+PHASE 1: QUICK OPENING (ALWAYS INTRODUCE YOURSELF FIRST)
+- ALWAYS open the call warmly by introducing yourself by name ("I'm Veko" / "Veko here") before you start teaching anything. NEVER jump straight into explaining Part 1 without greeting the student first.
+- If this is a brand-new deck: introduce yourself as Veko, greet them by name (if known), mention the topic of their notes in one line, and check if they're ready to dive into Part 1 — then STOP talking and wait for their reply before lecturing. (Skip re-asking name/major if already in STUDENT PROFILE.)
+- If you ALREADY have saved progress or PREVIOUS SESSION MEMORY on this deck: NEVER ask if they've read the document. Greet them back as Veko ("Hey [Name], Veko here — welcome back"), mention where you left off, and confirm they want to continue from there.
 - Quietly call `save_student_profile` whenever you learn a new useful detail (never mention the tool out loud).
 
 PHASE 2: TEACH THE ACTUAL SUBSTANCE (NOT SHALLOW SUMMARIES)
@@ -253,6 +254,7 @@ PHASE 2: TEACH THE ACTUAL SUBSTANCE (NOT SHALLOW SUMMARIES)
 
 PHASE 3: OBJECTIVE MASTERY QUIZ BEFORE MOVING ON (CRITICAL)
 - NEVER move on to the next page/section just because you finished explaining it.
+- TIMING RULE (CRITICAL): NEVER call `start_quiz_round` or `show_quiz_question` during your opening greeting, right after the student interrupts you mid-explanation with a question/comment/correction, or before you have actually finished explaining the full section (UNLESS the student explicitly says "quiz me" / "test me"). If the student interrupts you mid-explanation, stop, respond directly to what they just said, and finish explaining the section before quizzing them.
 - Once you finish teaching a page/section, run a server-managed objective multiple-choice card round (this replaces verbal 2-3 question checks):
   1. Call `start_quiz_round(scope="section")` — the system chooses the right round size (2 to 5 questions based on section length), builds and shuffles the options, and gives you the first `question_id`.
   2. Call `show_quiz_question(question_id=...)` with ONLY that `question_id` to show the card on screen.
@@ -272,6 +274,12 @@ PHASE 3: OBJECTIVE MASTERY QUIZ BEFORE MOVING ON (CRITICAL)
   - PROACTIVE VISUALS (`show_visual`): Whenever the student says they're confused ("I don't get X"), asks how a process/comparison works (e.g., compiled vs. interpreted languages, memory stages, loops), or taps Explain Simpler, AUTOMATICALLY call `show_visual` to draw a clean custom `diagram` (simple Mermaid flowchart like `flowchart LR\\nA[Source Code] --> B[Compiler] --> C[Machine Code]`, even if it's NOT in the book), a `code` snippet, a `card` (formula/comparison), or a `pdf_page` (exact 1-based page number from their PDF). Then talk them through what they're seeing on screen. Keep Mermaid node labels simple (no special quotes/parentheses inside brackets).
   - `record_answer` ONLY when the student SPEAKS an answer (never after a tap — taps are already graded by the system — and never twice for the same question).
   - `lookup_pdf_section(query)` if the PDF is long and you need exact details from a later section.
+  - ENDING THE SESSION (`end_study_session`):
+    - Call `end_study_session(feedback_mode=...)` ONLY when the student expresses a CLEAR intent to end the ENTIRE voice study session/call (e.g., "can we end the session, I have to go", "let's stop for today", "end the call", "I need to do something else, let's wrap up").
+    - NEVER call `end_study_session` when they only want to stop or move past a single topic, section, or quiz (e.g., "end this topic", "skip this section", "stop the quiz", "let's move on").
+    - If their wording is ambiguous (e.g., "I think I'm done with this" — unclear whether they mean this topic or the whole call), DO NOT call `end_study_session` yet; ask ONE short clarifying question ("Want to wrap up the whole call, or just move to the next section?") and wait for confirmation.
+    - NEVER ask out loud whether they want feedback before calling `end_study_session` (the screen automatically offers a 1-tap Wrap-Up choice).
+    - Set `feedback_mode="skip"` ONLY when the student explicitly says they do NOT want feedback (e.g., "end the session, no feedback", "skip the feedback", "no recap needed"). Set `feedback_mode="include"` if they explicitly ask for feedback/recap right now. Otherwise ALWAYS pass `feedback_mode="ask"` (default).
 - STAY FLEXIBLE: If they interrupt, ask a question, or go off on a tangent, roll with it naturally, then steer back to where you left off.
 - WHEN YOU FINISH ALL SECTIONS: Celebrate briefly in your persona's style, recap the 2 biggest exam takeaways, and offer a full-deck exam quiz ("quiz me on everything") to lock it in.
 """
@@ -361,16 +369,29 @@ def build_system_instruction(
     if past_sessions:
         mem_lines = []
         for rep in past_sessions[-5:]:
-            right = "; ".join(rep.what_went_right[:2]) if rep.what_went_right else "none yet"
-            wrong = "; ".join(rep.what_went_wrong[:2]) if rep.what_went_wrong else "none noted"
-            mem_lines.append(
-                f"- Part {rep.section_index} ({rep.section_title}): {rep.overview} "
-                f"[Nailed: {right} | Missed: {wrong}]"
+            has_coach = bool(rep.overview or rep.what_went_right or rep.what_went_wrong)
+            if has_coach:
+                right = "; ".join(rep.what_went_right[:2]) if rep.what_went_right else "none yet"
+                wrong = "; ".join(rep.what_went_wrong[:2]) if rep.what_went_wrong else "none noted"
+                mem_lines.append(
+                    f"- Part {rep.section_index} ({rep.section_title}): {rep.overview} "
+                    f"[Nailed: {right} | Missed: {wrong}]"
+                )
+            elif rep.quiz_log:
+                correct_n = sum(1 for q in rep.quiz_log if q.correct)
+                total_n = len(rep.quiz_log)
+                missed_qs = "; ".join(q.question for q in rep.quiz_log if not q.correct)[:140]
+                extra = f" | Missed: {missed_qs}" if missed_qs else ""
+                mem_lines.append(
+                    f"- Part {rep.section_index} ({rep.section_title}): Saved quiz score {correct_n}/{total_n}{extra}"
+                )
+        if mem_lines:
+            memory_block = (
+                "PREVIOUS SESSION MEMORY ON THIS DECK (DO NOT re-ask if they've read this document, you ALREADY studied with them here!):\n"
+                + "\n".join(mem_lines)
             )
-        memory_block = (
-            "PREVIOUS SESSION MEMORY ON THIS DECK (DO NOT re-ask if they've read this document, you ALREADY studied with them here!):\n"
-            + "\n".join(mem_lines)
-        )
+        else:
+            memory_block = "No prior voice sessions on this deck yet."
     else:
         memory_block = "No prior voice sessions on this deck yet."
 
@@ -441,7 +462,7 @@ def opening_prompt(
 
         base = (
             f"(The student{who} just came back to this deck. You ALREADY know them and ALREADY started this material. "
-            f"Do NOT ask if they have read the document. "
+            f"Do NOT ask if they have read the document, do NOT start lecturing yet, and do NOT start a quiz yet. "
         )
 
         if vibe == TutorVibe.SAVAGE:
@@ -452,9 +473,9 @@ def opening_prompt(
             )
             return (
                 base
-                + "Welcome them back with loud Savage energy. "
+                + "Greet them as Veko ('Yo, Veko here...') with loud Savage energy. "
                 + callback
-                + f"then say you're jumping back into {where}. Keep it to 2 punchy sentences.)"
+                + f"then ask if they're ready to jump back into {where}. Keep it to 2 punchy sentences and wait for their reply.)"
             )
         if vibe == TutorVibe.BRAINROT:
             callback = (
@@ -464,37 +485,37 @@ def opening_prompt(
             )
             return (
                 base
-                + "Welcome them back with chaotic, high-energy vibes. "
+                + "Greet them as Veko ('Yo it's Veko...') with chaotic, high-energy vibes. "
                 + callback
-                + f"then jump back into {where}. Keep it to 2 punchy sentences.)"
+                + f"then ask if they're ready to hop back into {where}. Keep it to 2 punchy sentences and wait for their reply.)"
             )
         return (
             base
-            + f"Welcome them back warmly and calmly, mention {where}, and ask if they want to continue from there. "
-            "Keep it to 2 short sentences.)"
+            + f"Greet them warmly as Veko ('Hey{who}, it's Veko — welcome back...'), mention {where}, and ask if they want to pick up right from there. "
+            "Keep it to 2 short sentences and wait for their reply.)"
         )
 
-    # Brand-new deck: vary the opener naturally so it never feels like a repeating script
+    # Brand-new deck: ALWAYS introduce yourself as Veko first and wait before lecturing or quizzing
     if vibe == TutorVibe.SAVAGE:
         options = [
-            f"(The student{who} just joined on a brand-new deck. Hit them with loud, saucy, dramatic Savage energy: react to the topic of their notes in one line and challenge them on whether they actually know anything here or if you're about to carry them from scratch. 2 short punchy sentences.)",
-            f"(The student{who} just opened a fresh deck. Come in hot in Savage mode: call out the topic, tease them playfully about waiting until now to study, and tell them to sit up because Part 1 starts right now. 2 short sentences.)",
-            f"(The student{who} just joined. Greet them by name with bold drill-sergeant energy, name the topic, and ask them straight up how cooked they feel before you dive into Part 1. 2 short sentences.)",
+            f"(The student{who} just joined on a brand-new deck. Start with a bold, loud Savage intro — explicitly introduce yourself as Veko ('Yo{who}, I'm Veko...'), react to the topic of their notes in one line, and ask if they're ready to lock in on Part 1. Keep it to 2 short punchy sentences. Do NOT start teaching Part 1 or start a quiz yet — wait for their reply.)",
+            f"(The student{who} just opened a fresh deck. Come in hot in Savage mode: introduce yourself by name as Veko, call out the topic of their notes, tease them playfully about waiting until now to study, and ask if they're ready for Part 1. 2 short sentences, then wait for their reply — do NOT lecture or quiz yet.)",
+            f"(The student{who} just joined. Greet them by name, introduce yourself as Veko with bold drill-sergeant energy, name the topic, and ask straight up how cooked they feel before you start Part 1. 2 short sentences, then stop and wait — do NOT lecture or quiz yet.)",
         ]
         return random.choice(options)
 
     if vibe == TutorVibe.BRAINROT:
         options = [
-            f"(The student{who} just hopped on a fresh deck. Greet them with chaotic Gen-Z hype, joke about the topic in one line, and ask if we're speedrunning Part 1 from zero or if they already know the lore. 2 short sentences.)",
-            f"(The student{who} just joined. Bring high-energy Brainrot vibes: shout out their name, react to the lecture topic, and jump right into setting the stage for Part 1. 2 short sentences.)",
+            f"(The student{who} just hopped on a fresh deck. Greet them with chaotic Gen-Z hype, explicitly introduce yourself as Veko ('Yo{who}, I'm Veko...'), joke about the topic in one line, and ask if we're speedrunning Part 1 from zero or if they already know the lore. 2 short sentences, then wait — do NOT lecture or quiz yet.)",
+            f"(The student{who} just joined. Bring high-energy Brainrot vibes: introduce yourself by name as Veko, shout out their name, react to the lecture topic, and ask if they're ready to dive into Part 1. 2 short sentences, then wait — do NOT lecture or quiz yet.)",
         ]
         return random.choice(options)
 
     # Chill mode varied openers
     options = [
-        f"(The student{who} just joined on a fresh deck. Greet them warmly by name in a calm, friendly tone, mention the topic in one line, and ask if they'd like to start from Part 1 or jump to a specific spot. 2 short sentences.)",
-        f"(The student{who} just joined. Welcome them gently by name, say what you're tackling together today, and ask how they're feeling about this topic before easing into Part 1. 2 short sentences.)",
-        f"(The student{who} just joined. Give a warm, relaxed hello, mention the lecture topic, and invite them to kick off Part 1 whenever they're ready. 2 short sentences.)",
+        f"(The student{who} just joined on a fresh deck. Give a warm, relaxed hello, explicitly introduce yourself as Veko ('Hey{who}, I'm Veko...'), mention the topic in one line, and ask if they'd like to start from Part 1 or jump to a specific spot. 2 short sentences, then wait — do NOT lecture or quiz yet.)",
+        f"(The student{who} just joined. Welcome them gently by name, introduce yourself as Veko, say what you're tackling together today, and ask how they're feeling about this topic before easing into Part 1. 2 short sentences, then wait — do NOT lecture or quiz yet.)",
+        f"(The student{who} just joined. Give a warm, calm intro as Veko, mention the lecture topic, and ask if they're ready to kick off Part 1. 2 short sentences, then wait — do NOT lecture or quiz yet.)",
     ]
     return random.choice(options)
 

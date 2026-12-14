@@ -9,6 +9,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -154,6 +155,8 @@ function formatReturnTime(iso: string | null): string {
 }
 
 type EndReason =
+  | 'wrap_up'
+  | 'feedback_skipped'
   | 'coach'
   | 'idle'
   | 'too_short'
@@ -162,6 +165,13 @@ type EndReason =
   | 'window_cooldown'
   | 'pool_exhausted'
   | null;
+
+interface WrapUpTarget {
+  secIdx: number;
+  turns: TranscriptTurn[];
+  quizLog: QuizAttemptLog[];
+  sectionSec: number;
+}
 
 interface ScoreState {
   answered: number;
@@ -179,6 +189,8 @@ export default function VoiceSessionScreen() {
   }>();
   const router = useRouter();
   const { colors } = useTheme();
+  const { height: screenHeight } = useWindowDimensions();
+  const isCompactScreen = screenHeight < 760;
   const { token } = useAuth();
   const { refreshEntitlement, plans } = useSubscription();
 
@@ -236,8 +248,14 @@ export default function VoiceSessionScreen() {
   const sectionStartedAtRef = useRef<number>(Date.now());
   const sessionStartedAtRef = useRef<number>(Date.now());
   const pendingVekoTurnRef = useRef<string>('');
+  const wrapUpTargetRef = useRef<WrapUpTarget | null>(null);
+  const deckRef = useRef<StudyDeck | null>(null);
   const refreshEntitlementRef = useRef(refreshEntitlement);
   const micLevel = useSharedValue(0);
+
+  useEffect(() => {
+    deckRef.current = deck;
+  }, [deck]);
 
   useEffect(() => {
     refreshEntitlementRef.current = refreshEntitlement;
@@ -317,6 +335,108 @@ export default function VoiceSessionScreen() {
     wsRef.current = null;
     await VekoAudio.stop().catch(() => {});
   }, []);
+
+  const runCoachFeedback = useCallback(
+    async (target: WrapUpTarget | null) => {
+      if (!target || !token || !id) {
+        setEndReason('unavailable');
+        return;
+      }
+      setEndReason('coach');
+      setSummarizing(true);
+      const secObj = deckRef.current?.sections?.[target.secIdx - 1];
+      try {
+        const report = await api.summarizeSectionSession(token, String(id), {
+          section_index: target.secIdx,
+          section_title: secObj?.title || `Section ${target.secIdx}`,
+          vibe,
+          duration_seconds: Math.max(60, target.sectionSec),
+          transcript: target.turns,
+          quiz_log: target.quizLog,
+        });
+        setCoachReport(report);
+      } catch {
+        setEndReason('unavailable');
+      } finally {
+        setSummarizing(false);
+      }
+    },
+    [id, token, vibe]
+  );
+
+  const finalizeSessionEnd = useCallback(
+    (feedbackMode: 'ask' | 'include' | 'skip') => {
+      // Flush any streaming Veko text into the active section transcript
+      if (pendingVekoTurnRef.current.trim()) {
+        appendTurn(activeSectionRef.current, 'veko', pendingVekoTurnRef.current);
+        pendingVekoTurnRef.current = '';
+      }
+
+      const currentSec = activeSectionRef.current;
+      const elapsedCurrent = Math.max(
+        0,
+        Math.round((Date.now() - sectionStartedAtRef.current) / 1000)
+      );
+      sectionDurationSecRef.current[currentSec] =
+        (sectionDurationSecRef.current[currentSec] || 0) + elapsedCurrent;
+
+      const totalSec = Math.round((Date.now() - sessionStartedAtRef.current) / 1000);
+
+      // Voice shortcut: user explicitly asked for no feedback
+      if (feedbackMode === 'skip') {
+        wrapUpTargetRef.current = null;
+        setEndReason('feedback_skipped');
+        return;
+      }
+
+      // Preserve tokens: skip Coach Review if call lasted under 60 seconds
+      if (totalSec < 60) {
+        wrapUpTargetRef.current = null;
+        setEndReason('too_short');
+        return;
+      }
+
+      // Earlier chapters were already reviewed quietly in the background by the backend on
+      // transition. For the end-of-call Coach Review screen, pick the active section if it had
+      // real study activity; otherwise fall back to the most recent studied chapter.
+      const hasActivity = (idx: number) =>
+        (transcriptBySectionRef.current[idx]?.length || 0) >= 2 ||
+        (quizLogBySectionRef.current[idx]?.length || 0) > 0;
+
+      let secIdx = currentSec;
+      if (!hasActivity(currentSec)) {
+        const recentStudied = [...studiedOrderRef.current]
+          .reverse()
+          .find((idx) => hasActivity(idx));
+        if (recentStudied) {
+          secIdx = recentStudied;
+          setActiveSectionIdx(recentStudied);
+        }
+      }
+
+      const turns = transcriptBySectionRef.current[secIdx] || [];
+      const quizLog = quizLogBySectionRef.current[secIdx] || [];
+      const sectionSec = sectionDurationSecRef.current[secIdx] || totalSec;
+
+      if (!token || !id || (turns.length === 0 && quizLog.length === 0)) {
+        wrapUpTargetRef.current = null;
+        setEndReason('unavailable');
+        return;
+      }
+
+      const target: WrapUpTarget = { secIdx, turns, quizLog, sectionSec };
+      wrapUpTargetRef.current = target;
+
+      if (feedbackMode === 'include') {
+        runCoachFeedback(target);
+        return;
+      }
+
+      // Default 1-tap Wrap-Up screen ("Get Coach Feedback" primary / "Skip & Save" secondary)
+      setEndReason('wrap_up');
+    },
+    [appendTurn, id, runCoachFeedback, token]
+  );
 
   // Restore connection & active quiz card automatically when returning from background
   // Only after the session has connected at least once so OS mic permission prompts
@@ -552,7 +672,7 @@ export default function VoiceSessionScreen() {
             });
             Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
           } else if (msg.type === 'session_ended') {
-            // Backend cleanly ended the call (idle / trial_exhausted / window_cooldown / pool_exhausted)
+            // Backend cleanly ended the call (ai_ended / idle / trial_exhausted / window_cooldown / pool_exhausted)
             intentionalCloseRef.current = true;
             setQuizCard(null);
             setUsageWarningSec(null);
@@ -561,7 +681,19 @@ export default function VoiceSessionScreen() {
             setStatus('ended');
             refreshEntitlement();
             const reason = String(msg.reason || 'idle');
-            if (reason === 'window_cooldown' || reason === 'pool_exhausted') {
+            if (reason === 'superseded') {
+              if (router.canGoBack()) {
+                router.back();
+              } else {
+                router.replace('/(tabs)');
+              }
+            } else if (reason === 'ai_ended') {
+              const fbMode =
+                msg.feedback_mode === 'skip' || msg.feedback_mode === 'include'
+                  ? msg.feedback_mode
+                  : 'ask';
+              finalizeSessionEnd(fbMode);
+            } else if (reason === 'window_cooldown' || reason === 'pool_exhausted') {
               setVoiceReturnsAt(msg.voice_returns_at || null);
               setEndReason(reason);
               scheduleVoiceReadyReminder({
@@ -738,7 +870,7 @@ export default function VoiceSessionScreen() {
       sub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, id, markSectionActivity, micLevel, rawTitle, recordQuizAttempt, router, sessionKey, token, vibe]);
+  }, [appendTurn, cleanup, finalizeSessionEnd, id, markSectionActivity, micLevel, rawTitle, recordQuizAttempt, router, sessionKey, token, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -792,71 +924,13 @@ export default function VoiceSessionScreen() {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     intentionalCloseRef.current = true;
     setQuizCard(null);
-    // Flush any streaming Veko text into the active section transcript
-    if (pendingVekoTurnRef.current.trim()) {
-      appendTurn(activeSectionRef.current, 'veko', pendingVekoTurnRef.current);
-      pendingVekoTurnRef.current = '';
-    }
+    setUsageWarningSec(null);
+    setQuotaWrappingUp(null);
     sendEvent({ type: 'end' });
     await cleanup();
-
-    const currentSec = activeSectionRef.current;
-    const elapsedCurrent = Math.max(0, Math.round((Date.now() - sectionStartedAtRef.current) / 1000));
-    sectionDurationSecRef.current[currentSec] =
-      (sectionDurationSecRef.current[currentSec] || 0) + elapsedCurrent;
-
-    const totalSec = Math.round((Date.now() - sessionStartedAtRef.current) / 1000);
-
-    // Preserve tokens: skip Coach Review if call lasted under 60 seconds
-    if (totalSec < 60) {
-      setEndReason('too_short');
-      return;
-    }
-
-    // Earlier chapters were already reviewed quietly in the background by the backend on
-    // transition. For the end-of-call Coach Review screen, show the active section if it had
-    // real study activity; otherwise fall back to the most recent studied chapter (e.g. Ch 1
-    // when the call ended seconds after moving to Ch 2).
-    const hasActivity = (idx: number) =>
-      (transcriptBySectionRef.current[idx]?.length || 0) >= 2 ||
-      (quizLogBySectionRef.current[idx]?.length || 0) > 0;
-
-    let secIdx = currentSec;
-    if (!hasActivity(currentSec)) {
-      const recentStudied = [...studiedOrderRef.current].reverse().find((idx) => hasActivity(idx));
-      if (recentStudied) {
-        secIdx = recentStudied;
-        setActiveSectionIdx(recentStudied);
-      }
-    }
-
-    const turns = transcriptBySectionRef.current[secIdx] || [];
-    const quizLog = quizLogBySectionRef.current[secIdx] || [];
-    const sectionSec = sectionDurationSecRef.current[secIdx] || totalSec;
-
-    if (!token || !id || (turns.length === 0 && quizLog.length === 0)) {
-      setEndReason('unavailable');
-      return;
-    }
-
-    setEndReason('coach');
-    setSummarizing(true);
-    const secObj = deck?.sections?.[secIdx - 1];
-    try {
-      const report = await api.summarizeSectionSession(token, String(id), {
-        section_index: secIdx,
-        section_title: secObj?.title || `Section ${secIdx}`,
-        vibe,
-        duration_seconds: Math.max(60, sectionSec),
-        transcript: turns,
-        quiz_log: quizLog,
-      });
-      setCoachReport(report);
-    } catch {
-      setEndReason('unavailable');
-    } finally {
-      setSummarizing(false);
-    }
+    setStatus('ended');
+    refreshEntitlement();
+    finalizeSessionEnd('ask');
   };
 
   const handleControl = (type: string) => {
@@ -902,9 +976,80 @@ export default function VoiceSessionScreen() {
     [activeSection?.key_points, vekoCaption]
   );
 
-  // Post-Session Screen: AI Coach Review OR Graceful Fallback (Idle / < 60s / Trial / Cooldown / Unavailable)
+  // Post-Session Screen: 1-Tap Wrap-Up Choice, AI Coach Review, OR Graceful Fallback
   if (endReason) {
+    if (endReason === 'wrap_up') {
+      const sectionLabel = activeSection?.title || `Section ${activeSectionIdx}`;
+      return (
+        <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
+          <ScrollView
+            contentContainerStyle={styles.fallbackWrap}
+            showsVerticalScrollIndicator={false}
+          >
+            <VekoCompanion mood={vibe as VekoMood} size={86} speaking={false} />
+            <Text style={[styles.verdictEyebrow, { color: colors.accent, marginTop: 14 }]}>
+              SECTION {activeSectionIdx} WRAPPED
+            </Text>
+            <Text style={[styles.fallbackTitle, { color: colors.ink }]}>
+              Want your Coach Feedback?
+            </Text>
+            <Text style={[styles.fallbackBody, { color: colors.inkSecondary }]}>
+              Your progress{score.answered > 0 ? ' and quiz results are' : ' is'} saved for{' '}
+              <Text style={{ color: colors.ink, fontWeight: '600' }}>{sectionLabel}</Text>. Get a
+              quick breakdown of what clicked and what to review next.
+            </Text>
+
+            {score.answered > 0 ? (
+              <GroupedCard style={styles.wrapUpScoreCard}>
+                <ProgressRing progress={score.readiness_pct} size={50} strokeWidth={4.5} />
+                <View style={styles.flex}>
+                  <Text style={[styles.returnEyebrow, { color: colors.inkTertiary }]}>
+                    QUIZ RESULTS SAVED
+                  </Text>
+                  <Text style={[styles.wrapUpScoreText, { color: colors.ink }]}>
+                    {score.correct}/{score.answered} right · {score.verdict}
+                  </Text>
+                </View>
+              </GroupedCard>
+            ) : null}
+          </ScrollView>
+
+          <View
+            style={[
+              styles.summaryFooter,
+              { backgroundColor: colors.bg, borderTopColor: colors.border, gap: 10 },
+            ]}
+          >
+            <SpringButton
+              label="Get Coach Feedback"
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+                runCoachFeedback(wrapUpTargetRef.current);
+              }}
+            />
+            <Pressable
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                router.back();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Skip and Save"
+              style={[
+                styles.secondaryFooterBtn,
+                { backgroundColor: colors.surfaceSubtle },
+              ]}
+            >
+              <Text style={[styles.secondaryFooterText, { color: colors.ink }]}>
+                Skip & Save
+              </Text>
+            </Pressable>
+          </View>
+        </SafeAreaView>
+      );
+    }
+
     if (
+      endReason === 'feedback_skipped' ||
       endReason === 'idle' ||
       endReason === 'too_short' ||
       endReason === 'unavailable' ||
@@ -918,7 +1063,17 @@ export default function VoiceSessionScreen() {
       const isSubscriberPause =
         endReason === 'window_cooldown' || endReason === 'pool_exhausted';
       const fallbackCopy =
-        endReason === 'trial_exhausted'
+        endReason === 'feedback_skipped'
+          ? {
+              eyebrow: 'SESSION WRAPPED',
+              title: 'Progress saved',
+              body: `Coach feedback skipped — your progress${
+                score.answered > 0 ? ` and ${score.correct}/${score.answered} quiz results are` : ' is'
+              } saved for ${activeSection?.title || `Section ${activeSectionIdx}`}.`,
+              primaryLabel: 'Back to Study Desk',
+              action: 'back' as const,
+            }
+          : endReason === 'trial_exhausted'
           ? {
               eyebrow: 'DAILY FREE VOICE COMPLETE',
               title: 'Your free voice session wrapped up',
@@ -1021,7 +1176,9 @@ export default function VoiceSessionScreen() {
           </ScrollView>
 
           <View style={[styles.summaryFooter, { backgroundColor: colors.bg, borderTopColor: colors.border, gap: 10 }]}>
-            {fallbackCopy.action === 'resume' ? (
+            {fallbackCopy.action === 'back' ? (
+              <SpringButton label={fallbackCopy.primaryLabel} onPress={() => router.back()} />
+            ) : fallbackCopy.action === 'resume' ? (
               <SpringButton label={fallbackCopy.primaryLabel} onPress={handleResumeSession} />
             ) : fallbackCopy.action === 'paywall' ? (
               <SpringButton
@@ -1040,22 +1197,24 @@ export default function VoiceSessionScreen() {
                 }}
               />
             ) : null}
-            <Pressable
-              onPress={() => {
-                if (trialNavTimerRef.current) clearTimeout(trialNavTimerRef.current);
-                router.back();
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Back to Study Desk"
-              style={[
-                styles.secondaryFooterBtn,
-                { backgroundColor: colors.surfaceSubtle },
-              ]}
-            >
-              <Text style={[styles.secondaryFooterText, { color: colors.ink }]}>
-                Back to Study Desk
-              </Text>
-            </Pressable>
+            {fallbackCopy.action !== 'back' ? (
+              <Pressable
+                onPress={() => {
+                  if (trialNavTimerRef.current) clearTimeout(trialNavTimerRef.current);
+                  router.back();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Back to Study Desk"
+                style={[
+                  styles.secondaryFooterBtn,
+                  { backgroundColor: colors.surfaceSubtle },
+                ]}
+              >
+                <Text style={[styles.secondaryFooterText, { color: colors.ink }]}>
+                  Back to Study Desk
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         </SafeAreaView>
       );
@@ -1178,6 +1337,35 @@ export default function VoiceSessionScreen() {
           <Text style={[styles.errorText, { color: colors.inkSecondary }]}>{statusNote}</Text>
           <SpringButton label="Go Back" onPress={() => router.back()} style={{ marginTop: 18 }} />
         </View>
+      ) : quizCard || visual ? (
+        <View style={styles.voiceCompactStrip}>
+          <View style={styles.compactOrbAnchor}>
+            <Animated.View
+              style={[
+                styles.compactMicRing,
+                { backgroundColor: colors.accent },
+                micRingStyle,
+              ]}
+            />
+            <VekoCompanion
+              mood={vibe as VekoMood}
+              size={isCompactScreen ? 44 : 50}
+              speaking={vekoSpeaking}
+            />
+          </View>
+          <View style={[styles.statePill, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+            <MiniWaveform active={status === 'live' && !muted} color={colors.accent} />
+            <Text style={[styles.liveState, { color: colors.accent }]}>
+              {status === 'live'
+                ? muted
+                  ? 'MUTED'
+                  : vekoSpeaking
+                  ? 'VEKO IS SPEAKING'
+                  : 'LISTENING'
+                : statusNote.toUpperCase()}
+            </Text>
+          </View>
+        </View>
       ) : (
         <View style={styles.voiceCenterStage}>
           <View style={styles.bigOrbAnchor}>
@@ -1190,7 +1378,7 @@ export default function VoiceSessionScreen() {
             />
             <VekoCompanion
               mood={vibe as VekoMood}
-              size={visual || quizCard || quotaWrappingUp ? 84 : 134}
+              size={quotaWrappingUp ? 84 : 134}
               speaking={vekoSpeaking}
             />
           </View>
@@ -1331,9 +1519,13 @@ export default function VoiceSessionScreen() {
           ) : null}
         </Animated.View>
       ) : quizCard ? (
-        <QuizCard card={quizCard} onSelectOption={handleSelectQuizOption} />
+        <View style={styles.quizStageWrap}>
+          <QuizCard card={quizCard} onSelectOption={handleSelectQuizOption} />
+        </View>
       ) : visual ? (
-        <VisualCard visual={visual} token={token} onDismiss={() => setVisual(null)} />
+        <View style={styles.quizStageWrap}>
+          <VisualCard visual={visual} token={token} onDismiss={() => setVisual(null)} />
+        </View>
       ) : null}
 
       {/* Quick In-Call Action Pills */}
@@ -1383,7 +1575,7 @@ export default function VoiceSessionScreen() {
       ) : null}
 
       {/* Bottom FaceTime-Style Liquid Glass Call Dock (Mute · Speaker/Earpiece · End · Sections) */}
-      <View style={styles.callDock}>
+      <View style={[styles.callDock, isCompactScreen && (quizCard || visual) ? styles.callDockCompact : null]}>
         <View style={styles.dockItem}>
           <Pressable
             onPress={handleToggleMute}
@@ -1681,6 +1873,32 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 26,
     gap: 16,
+  },
+  voiceCompactStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingTop: 6,
+    paddingBottom: 4,
+  },
+  compactOrbAnchor: {
+    width: 54,
+    height: 54,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  compactMicRing: {
+    position: 'absolute',
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+  },
+  quizStageWrap: {
+    flex: 1,
+    minHeight: 0,
+    justifyContent: 'center',
   },
   bigOrbAnchor: {
     width: 150,
@@ -1980,6 +2198,10 @@ const styles = StyleSheet.create({
     paddingBottom: 14,
     paddingHorizontal: 12,
   },
+  callDockCompact: {
+    paddingTop: 6,
+    paddingBottom: 6,
+  },
   dockItem: {
     alignItems: 'center',
     gap: 5,
@@ -2216,5 +2438,19 @@ const styles = StyleSheet.create({
   secondaryFooterText: {
     fontSize: 15.5,
     fontWeight: '600',
+  },
+  wrapUpScoreCard: {
+    width: '100%',
+    maxWidth: 340,
+    marginTop: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+  },
+  wrapUpScoreText: {
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+    marginTop: 2,
   },
 });
