@@ -10,6 +10,7 @@ public class VekoAudioModule: Module {
   private var configObserver: NSObjectProtocol?
   private var interruptionObserver: NSObjectProtocol?
   private var routeObserver: NSObjectProtocol?
+  private var pendingConfigWork: DispatchWorkItem?
 
   private var sessionGen: Int = 0
   private var isStarted = false
@@ -20,9 +21,17 @@ public class VekoAudioModule: Module {
   private var playedFirstChunk = false
   private var capturedFirstChunk = false
 
+  // Real physical speaker playback tracking (via .dataPlayedBack) for iOS loudspeaker echo shield
+  private var pendingPlayBuffers: Int = 0
+  private var playbackGen: Int = 0
+  private var lastPlaybackEndedAt: CFTimeInterval = 0
+  private var isReportingPlaying = false
+  private var usingLoudspeaker = true
+  private let speakerEchoTailSec: CFTimeInterval = 0.30
+
   public func definition() -> ModuleDefinition {
     Name("VekoAudio")
-    Events("onAudioChunk", "onAudioDebug")
+    Events("onAudioChunk", "onAudioDebug", "onPlaybackState")
 
     AsyncFunction("start") { (inputRate: Double, outputRate: Double) in
       try self.startEngine(inputRate: inputRate, outputRate: outputRate)
@@ -45,11 +54,7 @@ public class VekoAudioModule: Module {
         guard self.isStarted else { return }
         let session = AVAudioSession.sharedInstance()
         self.applySpeakerRoutingLocked(enabled, session: session)
-        // If iOS stopped the engine during the route override, rebuild cleanly
-        if let eng = self.engine, !eng.isRunning {
-          let gen = self.sessionGen
-          self.rebuildEngineLocked(expectedGen: gen, reason: "speaker_toggle")
-        }
+        self.scheduleEngineRecoveryLocked(expectedGen: self.sessionGen, reason: "speaker_toggle", delaySec: 0.15)
       }
     }
 
@@ -60,21 +65,17 @@ public class VekoAudioModule: Module {
       self.audioQueue.async { [weak self] in
         guard let self = self, self.isStarted else { return }
 
-        if self.engine == nil || self.playerNode == nil || self.outFormat == nil {
-          return
-        }
-
-        if let eng = self.engine, !eng.isRunning {
-          let gen = self.sessionGen
-          self.rebuildEngineLocked(expectedGen: gen, reason: "play_while_stopped")
-        }
-
         guard let eng = self.engine,
-              eng.isRunning,
               let fmt = self.outFormat,
-              let player = self.playerNode else {
-          self.emitDebug("play_dropped_engine_not_running")
-          return
+              let player = self.playerNode else { return }
+
+        if !eng.isRunning {
+          do {
+            try self.restartExistingEngineLocked(gen: self.sessionGen, reason: "play_while_stopped")
+          } catch {
+            self.emitDebug("play_restart_failed err=\(error.localizedDescription)")
+            return
+          }
         }
 
         let frameCount = AVAudioFrameCount(data.count / 2)
@@ -93,7 +94,24 @@ public class VekoAudioModule: Module {
           }
         }
 
-        player.scheduleBuffer(buf, completionHandler: nil)
+        let currentPlayGen = self.playbackGen
+        let currentSessionGen = self.sessionGen
+        self.pendingPlayBuffers += 1
+        self.updatePlayingStateLocked(true)
+
+        player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+          self?.audioQueue.async {
+            guard let self = self,
+                  self.sessionGen == currentSessionGen,
+                  self.playbackGen == currentPlayGen else { return }
+            self.pendingPlayBuffers = max(0, self.pendingPlayBuffers - 1)
+            if self.pendingPlayBuffers == 0 {
+              self.lastPlaybackEndedAt = CACurrentMediaTime()
+              self.updatePlayingStateLocked(false)
+            }
+          }
+        }
+
         if !player.isPlaying {
           player.play()
         }
@@ -114,13 +132,18 @@ public class VekoAudioModule: Module {
               self.isStarted,
               let eng = self.engine,
               let player = self.playerNode else { return }
+        // Advance playbackGen so any in-flight .dataPlayedBack callbacks from flushed buffers are ignored,
+        // and immediately clear the speaker echo shield so user speech streams through in <10ms.
+        self.playbackGen += 1
+        self.pendingPlayBuffers = 0
+        self.lastPlaybackEndedAt = 0
+        self.updatePlayingStateLocked(false)
+
         if eng.isRunning {
-          // player.stop() discards all scheduled buffers cleanly without resetting the AudioUnit graph
           player.stop()
           player.play()
         } else {
-          let gen = self.sessionGen
-          self.rebuildEngineLocked(expectedGen: gen, reason: "flush_while_stopped")
+          try? self.restartExistingEngineLocked(gen: self.sessionGen, reason: "flush_while_stopped")
         }
       }
     }
@@ -132,6 +155,12 @@ public class VekoAudioModule: Module {
 
   private func emitDebug(_ message: String) {
     self.sendEvent("onAudioDebug", ["message": message])
+  }
+
+  private func updatePlayingStateLocked(_ playing: Bool) {
+    guard self.isReportingPlaying != playing else { return }
+    self.isReportingPlaying = playing
+    self.sendEvent("onPlaybackState", ["playing": playing])
   }
 
   private func describeOutputs(_ session: AVAudioSession) -> String {
@@ -150,6 +179,10 @@ public class VekoAudioModule: Module {
     return session.currentRoute.outputs.contains { externalPorts.contains($0.portType) }
   }
 
+  private func refreshRouteFlagsLocked(_ session: AVAudioSession) {
+    self.usingLoudspeaker = session.currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+  }
+
   private func applySpeakerRoutingLocked(_ enabled: Bool, session: AVAudioSession) {
     do {
       if enabled && !hasExternalAudioOutput(session) {
@@ -160,6 +193,7 @@ public class VekoAudioModule: Module {
     } catch {
       emitDebug("speaker_route_err=\(error.localizedDescription)")
     }
+    refreshRouteFlagsLocked(session)
   }
 
   private func ensureMicPermission(_ session: AVAudioSession) throws {
@@ -193,6 +227,8 @@ public class VekoAudioModule: Module {
   }
 
   private func removeObserversLocked() {
+    pendingConfigWork?.cancel()
+    pendingConfigWork = nil
     if let obs = configObserver {
       NotificationCenter.default.removeObserver(obs)
       configObserver = nil
@@ -209,6 +245,10 @@ public class VekoAudioModule: Module {
 
   private func teardownEngineLocked(deactivateSession: Bool) {
     removeObserversLocked()
+    playbackGen += 1
+    pendingPlayBuffers = 0
+    lastPlaybackEndedAt = 0
+    updatePlayingStateLocked(false)
     if let eng = self.engine {
       eng.inputNode.removeTap(onBus: 0)
       self.playerNode?.stop()
@@ -223,44 +263,9 @@ public class VekoAudioModule: Module {
     }
   }
 
-  private func buildAndStartEngineLocked(inputRate: Double, outputRate: Double, gen: Int) throws {
-    let session = AVAudioSession.sharedInstance()
-
-    // Configure AVAudioSession & speaker route BEFORE starting AVAudioEngine
-    // so VoiceProcessingIO boots directly on the target output route without triggering a config-change stall.
-    try session.setCategory(
-      .playAndRecord,
-      mode: .voiceChat,
-      options: [.defaultToSpeaker, .allowBluetooth]
-    )
-    try? session.setPreferredIOBufferDuration(0.02)
-    try session.setActive(true)
-    applySpeakerRoutingLocked(self.speakerEnabled, session: session)
-
-    let eng = AVAudioEngine()
+  private func installInputTapLocked(eng: AVAudioEngine, inputRate: Double, gen: Int) throws -> AVAudioFormat {
     let input = eng.inputNode
-    let output = eng.outputNode
-    try? input.setVoiceProcessingEnabled(true)
-
-    guard let outFmt = AVAudioFormat(
-      commonFormat: .pcmFormatFloat32,
-      sampleRate: outputRate,
-      channels: 1,
-      interleaved: false
-    ) else {
-      throw NSError(
-        domain: "VekoAudio",
-        code: 2,
-        userInfo: [NSLocalizedDescriptionKey: "Could not create iOS output audio format."]
-      )
-    }
-
-    let player = AVAudioPlayerNode()
-    eng.attach(player)
-    eng.connect(player, to: eng.mainMixerNode, format: outFmt)
-    eng.connect(eng.mainMixerNode, to: output, format: nil)
-    eng.mainMixerNode.outputVolume = 1.0
-    player.volume = 1.0
+    input.removeTap(onBus: 0)
 
     var inFmt = input.outputFormat(forBus: 0)
     if inFmt.sampleRate <= 0 || inFmt.channelCount == 0 {
@@ -290,6 +295,21 @@ public class VekoAudioModule: Module {
 
     input.installTap(onBus: 0, bufferSize: 2048, format: inFmt) { [weak self] buffer, _ in
       guard let self = self, self.isStarted, self.sessionGen == gen, !self.muted else { return }
+
+      // iOS Loudspeaker Echo Shield: while Veko is physically playing audio through the iPhone
+      // built-in speaker (plus 300ms room-echo decay), gate upstream mic frames so Gemini Live
+      // never hears its own speaker echo and cuts itself off mid-sentence.
+      // Tapping/holding Veko calls flushPlayback() which resets pendingPlayBuffers=0 immediately.
+      // On AirPods/Headphones/Earpiece, this gate is inactive for full-duplex barge-in.
+      if self.usingLoudspeaker {
+        if self.pendingPlayBuffers > 0 {
+          return
+        }
+        if self.lastPlaybackEndedAt > 0 && (CACurrentMediaTime() - self.lastPlaybackEndedAt) < self.speakerEchoTailSec {
+          return
+        }
+      }
+
       let ratio = inputRate / inFmt.sampleRate
       let outCap = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
       guard outCap > 0,
@@ -329,15 +349,106 @@ public class VekoAudioModule: Module {
       }
     }
 
+    return inFmt
+  }
+
+  /// Restarts the EXISTING AVAudioEngine in place without calling session.setCategory()
+  /// or re-instantiating AVAudioEngine (prevents infinite AVAudioEngineConfigurationChange loops).
+  private func restartExistingEngineLocked(gen: Int, reason: String) throws {
+    guard isStarted, sessionGen == gen,
+          let eng = self.engine,
+          let player = self.playerNode,
+          let outFmt = self.outFormat else { return }
+
+    if eng.isRunning {
+      return
+    }
+
+    emitDebug("recovering_existing_engine reason=\(reason) gen=\(gen)")
+    eng.connect(player, to: eng.mainMixerNode, format: outFmt)
+    eng.connect(eng.mainMixerNode, to: eng.outputNode, format: nil)
+    let inFmt = try installInputTapLocked(eng: eng, inputRate: self.lastInputRate, gen: gen)
+
     eng.prepare()
     try eng.start()
     player.play()
+    refreshRouteFlagsLocked(AVAudioSession.sharedInstance())
+
+    let route = describeOutputs(AVAudioSession.sharedInstance())
+    emitDebug(
+      "recovered reason=\(reason) in=\(inFmt.sampleRate)Hz/\(inFmt.channelCount)ch route=\(route) running=\(eng.isRunning)"
+    )
+  }
+
+  private func scheduleEngineRecoveryLocked(expectedGen: Int, reason: String, delaySec: TimeInterval) {
+    pendingConfigWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self, self.isStarted, self.sessionGen == expectedGen else { return }
+      guard let eng = self.engine else { return }
+      if !eng.isRunning {
+        do {
+          try self.restartExistingEngineLocked(gen: expectedGen, reason: reason)
+        } catch {
+          self.emitDebug("recover_failed reason=\(reason) err=\(error.localizedDescription)")
+        }
+      }
+    }
+    pendingConfigWork = work
+    audioQueue.asyncAfter(deadline: .now() + delaySec, execute: work)
+  }
+
+  private func buildAndStartEngineLocked(inputRate: Double, outputRate: Double, gen: Int) throws {
+    let session = AVAudioSession.sharedInstance()
+
+    // Configure AVAudioSession ONCE per session start (defaultToSpeaker routes VPIO straight to speaker
+    // without needing overrideOutputAudioPort on initial startup, preventing spurious config-change loops).
+    let options: AVAudioSession.CategoryOptions = self.speakerEnabled
+      ? [.defaultToSpeaker, .allowBluetooth]
+      : [.allowBluetooth]
+    try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+    try? session.setPreferredIOBufferDuration(0.02)
+    try session.setActive(true)
+
+    let eng = AVAudioEngine()
+    let input = eng.inputNode
+    let output = eng.outputNode
+
+    // Enable hardware VoiceProcessingIO (AEC + NS + AGC) on BOTH input and output nodes
+    try? input.setVoiceProcessingEnabled(true)
+    try? output.setVoiceProcessingEnabled(true)
+
+    guard let outFmt = AVAudioFormat(
+      commonFormat: .pcmFormatFloat32,
+      sampleRate: outputRate,
+      channels: 1,
+      interleaved: false
+    ) else {
+      throw NSError(
+        domain: "VekoAudio",
+        code: 2,
+        userInfo: [NSLocalizedDescriptionKey: "Could not create iOS output audio format."]
+      )
+    }
+
+    let player = AVAudioPlayerNode()
+    eng.attach(player)
+    eng.connect(player, to: eng.mainMixerNode, format: outFmt)
+    eng.connect(eng.mainMixerNode, to: output, format: nil)
+    eng.mainMixerNode.outputVolume = 1.0
+    player.volume = 1.0
+
+    let inFmt = try installInputTapLocked(eng: eng, inputRate: inputRate, gen: gen)
+
+    eng.prepare()
+    try eng.start()
+    player.play()
+    refreshRouteFlagsLocked(session)
 
     self.engine = eng
     self.playerNode = player
     self.outFormat = outFmt
 
-    // Observe hardware config changes (e.g. AirPods / speaker route switches) and recover automatically
+    // Debounced in-place recovery if hardware configuration changes (e.g. AirPods plugged/unplugged)
     self.configObserver = NotificationCenter.default.addObserver(
       forName: .AVAudioEngineConfigurationChange,
       object: eng,
@@ -345,11 +456,11 @@ public class VekoAudioModule: Module {
     ) { [weak self] _ in
       self?.audioQueue.async {
         guard let self = self, self.isStarted, self.sessionGen == gen else { return }
-        self.rebuildEngineLocked(expectedGen: gen, reason: "config_change")
+        self.scheduleEngineRecoveryLocked(expectedGen: gen, reason: "config_change", delaySec: 0.25)
       }
     }
 
-    // Observe iOS audio interruptions (phone calls, Siri, alarms) and resume when ended
+    // Resume cleanly after iOS interruptions (calls, alarms, Siri)
     self.interruptionObserver = NotificationCenter.default.addObserver(
       forName: AVAudioSession.interruptionNotification,
       object: session,
@@ -361,12 +472,13 @@ public class VekoAudioModule: Module {
       self?.audioQueue.async {
         guard let self = self, self.isStarted, self.sessionGen == gen else { return }
         if type == .ended {
-          self.rebuildEngineLocked(expectedGen: gen, reason: "interruption_ended")
+          try? AVAudioSession.sharedInstance().setActive(true)
+          self.scheduleEngineRecoveryLocked(expectedGen: gen, reason: "interruption_ended", delaySec: 0.20)
         }
       }
     }
 
-    // Observe audio route changes (headphones plugged/unplugged)
+    // Respect headphones/AirPods plug & unplug
     self.routeObserver = NotificationCenter.default.addObserver(
       forName: AVAudioSession.routeChangeNotification,
       object: session,
@@ -379,9 +491,7 @@ public class VekoAudioModule: Module {
         guard let self = self, self.isStarted, self.sessionGen == gen else { return }
         if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
           self.applySpeakerRoutingLocked(self.speakerEnabled, session: AVAudioSession.sharedInstance())
-          if let currentEng = self.engine, !currentEng.isRunning {
-            self.rebuildEngineLocked(expectedGen: gen, reason: "route_change_\(reason.rawValue)")
-          }
+          self.scheduleEngineRecoveryLocked(expectedGen: gen, reason: "route_change", delaySec: 0.25)
         }
       }
     }
@@ -390,21 +500,6 @@ public class VekoAudioModule: Module {
     emitDebug(
       "started gen=\(gen) in=\(inFmt.sampleRate)Hz/\(inFmt.channelCount)ch out=\(outputRate)Hz route=\(route) running=\(eng.isRunning)"
     )
-  }
-
-  private func rebuildEngineLocked(expectedGen: Int, reason: String) {
-    guard isStarted, sessionGen == expectedGen else { return }
-    emitDebug("rebuilding reason=\(reason) gen=\(expectedGen)")
-    teardownEngineLocked(deactivateSession: false)
-    do {
-      try buildAndStartEngineLocked(
-        inputRate: self.lastInputRate,
-        outputRate: self.lastOutputRate,
-        gen: expectedGen
-      )
-    } catch {
-      emitDebug("rebuild_failed reason=\(reason) err=\(error.localizedDescription)")
-    }
   }
 
   private func startEngine(inputRate: Double, outputRate: Double) throws {

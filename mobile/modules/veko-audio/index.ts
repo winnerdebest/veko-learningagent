@@ -9,6 +9,10 @@ export interface AudioDebugEvent {
   message: string;
 }
 
+export interface AudioPlaybackStateEvent {
+  playing: boolean;
+}
+
 interface VekoAudioNativeModule {
   start(inputRate: number, outputRate: number): Promise<void>;
   stop(): Promise<void>;
@@ -23,6 +27,10 @@ interface VekoAudioNativeModule {
   addListener(
     eventName: 'onAudioDebug',
     listener: (event: AudioDebugEvent) => void
+  ): EventSubscription;
+  addListener(
+    eventName: 'onPlaybackState',
+    listener: (event: AudioPlaybackStateEvent) => void
   ): EventSubscription;
 }
 
@@ -68,6 +76,16 @@ export const VekoAudio = {
     if (!NativeModule) return null;
     try {
       return NativeModule.addListener('onAudioDebug', listener);
+    } catch {
+      return null;
+    }
+  },
+  addPlaybackStateListener: (
+    listener: (event: AudioPlaybackStateEvent) => void
+  ): EventSubscription | null => {
+    if (!NativeModule) return null;
+    try {
+      return NativeModule.addListener('onPlaybackState', listener);
     } catch {
       return null;
     }

@@ -492,7 +492,9 @@ async def run_voice_quiz_session(
             session_resumption=types.SessionResumptionConfig(handle=handle),
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
                     end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    prefix_padding_ms=200,
                     silence_duration_ms=1050,
                 )
             ),

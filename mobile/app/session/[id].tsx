@@ -468,9 +468,12 @@ export default function VoiceSessionScreen() {
   }, []);
 
   useEffect(() => {
+    let mountedRef = { current: true };
     let mounted = true;
     let sub: { remove: () => void } | null = null;
     let debugSub: { remove: () => void } | null = null;
+    let playbackSub: { remove: () => void } | null = null;
+    let nativePlaybackControlled = false;
 
     const startSession = async () => {
       if (!VekoAudio.isAvailable) {
@@ -543,6 +546,15 @@ export default function VoiceSessionScreen() {
             console.log('[VekoAudio]', ev.message);
           }
         });
+        playbackSub = VekoAudio.addPlaybackStateListener((ev) => {
+          if (!mountedRef.current) return;
+          nativePlaybackControlled = true;
+          if (speakTimerRef.current) {
+            clearTimeout(speakTimerRef.current);
+            speakTimerRef.current = null;
+          }
+          setVekoSpeaking(Boolean(ev.playing));
+        });
         VekoAudio.setSpeakerphone(speakerOnRef.current);
         await VekoAudio.start(16000, 24000);
         if (pttModeRef.current) {
@@ -591,8 +603,10 @@ export default function VoiceSessionScreen() {
           const b64 = uint8ToBase64(new Uint8Array(event.data));
           VekoAudio.playPcmBase64(b64);
           setVekoSpeaking(true);
-          if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
-          speakTimerRef.current = setTimeout(() => setVekoSpeaking(false), 600);
+          if (!nativePlaybackControlled) {
+            if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
+            speakTimerRef.current = setTimeout(() => setVekoSpeaking(false), 600);
+          }
           return;
         }
 
@@ -791,6 +805,7 @@ export default function VoiceSessionScreen() {
               appendTurn(activeSectionRef.current, 'user', msg.text);
             }
           } else if (msg.type === 'interrupted') {
+            if (__DEV__) console.log('[VekoVoice] server interrupted');
             VekoAudio.flushPlayback();
             setVekoSpeaking(false);
             if (pendingVekoTurnRef.current.trim()) {
@@ -886,8 +901,10 @@ export default function VoiceSessionScreen() {
 
     return () => {
       mounted = false;
+      mountedRef.current = false;
       sub?.remove();
       debugSub?.remove();
+      playbackSub?.remove();
       cleanup();
     };
   }, [appendTurn, cleanup, finalizeSessionEnd, id, markSectionActivity, micLevel, rawTitle, recordQuizAttempt, router, sessionKey, token, vibe]);
