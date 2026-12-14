@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import * as AppleAuthentication from 'expo-apple-authentication';
 import * as Linking from 'expo-linking';
 import * as WebBrowser from 'expo-web-browser';
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -238,7 +239,7 @@ export default function AuthScreen() {
     error?: string;
   }>();
   const { colors } = useTheme();
-  const { pendingOnboarding, login, register, loginWithToken } = useAuth();
+  const { pendingOnboarding, login, register, loginWithApple, loginWithToken } = useAuth();
 
   const [authMode, setAuthMode] = useState<'signup' | 'login'>(
     params.mode === 'login' ? 'login' : 'signup'
@@ -251,6 +252,7 @@ export default function AuthScreen() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [googleOpening, setGoogleOpening] = useState(false);
+  const [appleOpening, setAppleOpening] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
@@ -388,10 +390,52 @@ export default function AuthScreen() {
     }
   };
 
-  const handleApplePress = () => {
-    Haptics.selectionAsync().catch(() => {});
+  const handleApplePress = async () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setErrorMsg(null);
-    setInfoMsg('Apple Sign-In launches with our iOS App Store release. Use Google or Email for now.');
+    setInfoMsg(null);
+
+    if (Platform.OS !== 'ios') {
+      setInfoMsg('Sign in with Apple is available on iOS. Use Google or Email on Android.');
+      return;
+    }
+
+    setAppleOpening(true);
+    try {
+      const credential = await AppleAuthentication.signInAsync({
+        requestedScopes: [
+          AppleAuthentication.AppleAuthenticationScope.FULL_NAME,
+          AppleAuthentication.AppleAuthenticationScope.EMAIL,
+        ],
+      });
+
+      if (!credential.identityToken) {
+        setAppleOpening(false);
+        setErrorMsg('Apple did not return a sign-in token. Please try again.');
+        return;
+      }
+
+      const fullName = [credential.fullName?.givenName, credential.fullName?.familyName]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      setAppleOpening(false);
+      await runAnimatedHandoff(() =>
+        loginWithApple(credential.identityToken!, fullName || pendingOnboarding?.name || '')
+      );
+    } catch (err: unknown) {
+      setAppleOpening(false);
+      const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (code === 'ERR_REQUEST_CANCELED') {
+        return;
+      }
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Apple sign-in could not be completed. Please try again.'
+      );
+    }
   };
 
   const handleSubmitEmail = async () => {
@@ -588,41 +632,28 @@ export default function AuthScreen() {
                 </Text>
               </TactileButton>
 
-              <TactileButton
-                onPress={handleApplePress}
-                style={[
-                  styles.primarySocialBtn,
-                  {
-                    backgroundColor: isDark ? '#FFFFFF' : '#111111',
-                    borderColor: 'transparent',
-                    opacity: 0.72,
-                  },
-                ]}
-              >
-                <AppleLogo size={20} color={isDark ? '#000000' : '#FFFFFF'} />
-                <Text style={[styles.socialBtnText, { color: isDark ? '#000000' : '#FFFFFF' }]}>
-                  Continue with Apple
-                </Text>
-                <View
+              {Platform.OS === 'ios' ? (
+                <TactileButton
+                  onPress={handleApplePress}
+                  disabled={appleOpening || googleOpening}
                   style={[
-                    styles.soonPill,
+                    styles.primarySocialBtn,
                     {
-                      backgroundColor: isDark
-                        ? 'rgba(0, 0, 0, 0.1)'
-                        : 'rgba(255, 255, 255, 0.16)',
+                      backgroundColor: isDark ? '#FFFFFF' : '#111111',
+                      borderColor: 'transparent',
                     },
                   ]}
                 >
-                  <Text
-                    style={[
-                      styles.soonText,
-                      { color: isDark ? 'rgba(0, 0, 0, 0.65)' : 'rgba(255, 255, 255, 0.84)' },
-                    ]}
-                  >
-                    iOS Soon
+                  {appleOpening ? (
+                    <ActivityIndicator size="small" color={isDark ? '#000000' : '#FFFFFF'} />
+                  ) : (
+                    <AppleLogo size={20} color={isDark ? '#000000' : '#FFFFFF'} />
+                  )}
+                  <Text style={[styles.socialBtnText, { color: isDark ? '#000000' : '#FFFFFF' }]}>
+                    {appleOpening ? 'Signing in with Apple...' : 'Continue with Apple'}
                   </Text>
-                </View>
-              </TactileButton>
+                </TactileButton>
+              ) : null}
 
               <TactileButton
                 onPress={() => {

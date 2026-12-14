@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     backend_public_url: str = "https://veko-backend.onrender.com"
     mobile_auth_redirect_uri: str = "veko://auth"
 
+    # Apple Sign-In (native iOS identityToken verification)
+    apple_bundle_id: str = "com.veko.studyapp"
+    apple_extra_audiences: str = ""
+
     # Cloudflare R2 Object Storage (S3-compatible)
     r2_endpoint_url: str = ""
     r2_bucket_name: str = "veko-uploads"
@@ -93,6 +97,12 @@ class Settings(BaseSettings):
     @property
     def google_oauth_configured(self) -> bool:
         return bool(self.google_client_id.strip() and self.google_client_secret.strip())
+
+    @property
+    def apple_audiences(self) -> list[str]:
+        extra = [a.strip() for a in self.apple_extra_audiences.split(",") if a.strip()]
+        base = self.apple_bundle_id.strip() or "com.veko.studyapp"
+        return list(dict.fromkeys([base, *extra]))
 
 
 settings = Settings()

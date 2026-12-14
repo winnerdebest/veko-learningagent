@@ -179,6 +179,41 @@ class UserStore:
             db.refresh(row)
             return _row_to_user_out(row)
 
+    def upsert_apple_user(
+        self,
+        apple_sub: str,
+        email: str | None = None,
+        name: str = "",
+    ) -> UserOut:
+        clean_sub = apple_sub.strip()
+        clean_email = email.strip().lower() if email and email.strip() else None
+        clean_name = name.strip()
+        with self._session_factory() as db:
+            row = db.scalar(select(UserRow).where(UserRow.apple_sub == clean_sub))
+            if row is None and clean_email:
+                row = db.scalar(select(UserRow).where(UserRow.email == clean_email))
+                if row is not None:
+                    row.apple_sub = clean_sub
+            if row is None:
+                row = UserRow(
+                    id=uuid.uuid4().hex,
+                    email=clean_email or f"{clean_sub}@apple.veko.local",
+                    apple_sub=clean_sub,
+                    is_guest=False,
+                    name=clean_name,
+                )
+                db.add(row)
+            else:
+                row.is_guest = False
+                if clean_email and not (row.email or "").strip():
+                    row.email = clean_email
+                if clean_name and not (row.name or "").strip():
+                    row.name = clean_name
+            row.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(row)
+            return _row_to_user_out(row)
+
     def update_fields(self, user_id: str, **kwargs) -> UserOut:
         allowed = {
             "name",
@@ -616,6 +651,76 @@ class SectionSessionStore:
             row.focus_next_json = json.dumps(focus_next)
             row.transcript_json = json.dumps([t.model_dump() for t in transcript])
             row.quiz_log_json = json.dumps([q.model_dump() for q in (quiz_log or [])])
+            row.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(row)
+            return self._row_to_report(row)
+
+    def save_session_activity(
+        self,
+        *,
+        user_id: str,
+        deck_id: str,
+        section_index: int,
+        section_title: str,
+        vibe: str,
+        duration_seconds: int,
+        transcript: list[TranscriptTurn] | None = None,
+        quiz_log: list[QuizAttemptLog] | None = None,
+    ) -> SectionSessionReport:
+        """Persist raw quiz attempts & transcript without generating/overwriting Coach Review."""
+        incoming_quiz = list(quiz_log or [])
+        incoming_turns = list(transcript or [])
+        with self._session_factory() as db:
+            row = db.scalar(
+                select(SectionSessionRow).where(
+                    SectionSessionRow.user_id == user_id,
+                    SectionSessionRow.deck_id == deck_id,
+                    SectionSessionRow.section_index == section_index,
+                )
+            )
+            if row is None:
+                row = SectionSessionRow(
+                    id=uuid.uuid4().hex,
+                    user_id=user_id,
+                    deck_id=deck_id,
+                    section_index=section_index,
+                    overview="",
+                    what_went_right_json="[]",
+                    what_went_wrong_json="[]",
+                    patterns_noticed_json="[]",
+                    focus_next_json="[]",
+                )
+                db.add(row)
+                existing_quiz: list[dict] = []
+            else:
+                try:
+                    existing_quiz = json.loads(getattr(row, "quiz_log_json", "[]") or "[]")
+                except Exception:
+                    existing_quiz = []
+
+            # Merge quiz attempts while preserving existing order and deduplicating by question_id
+            seen_qids = {
+                str(item.get("question_id", ""))
+                for item in existing_quiz
+                if isinstance(item, dict) and item.get("question_id")
+            }
+            merged_quiz = list(existing_quiz)
+            for attempt in incoming_quiz:
+                dumped = attempt.model_dump()
+                qid = str(dumped.get("question_id", ""))
+                if qid and qid in seen_qids:
+                    continue
+                if qid:
+                    seen_qids.add(qid)
+                merged_quiz.append(dumped)
+
+            row.section_title = section_title or row.section_title
+            row.vibe = vibe or row.vibe
+            row.duration_seconds = max(row.duration_seconds or 0, max(0, duration_seconds))
+            if incoming_turns:
+                row.transcript_json = json.dumps([t.model_dump() for t in incoming_turns])
+            row.quiz_log_json = json.dumps(merged_quiz)
             row.updated_at = datetime.now(timezone.utc)
             db.commit()
             db.refresh(row)

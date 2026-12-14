@@ -536,6 +536,11 @@ export const api = {
       token,
       body: { email, password, name },
     }),
+  loginWithApple: (identityToken: string, fullName = '') =>
+    request<AuthResponse>('/api/auth/apple', {
+      method: 'POST',
+      body: { identity_token: identityToken, full_name: fullName },
+    }),
   getMe: (token: string) => request<UserProfile>('/api/me', { token }),
   updateOnboarding: (token: string, payload: OnboardingPayload) =>
     request<UserProfile>('/api/me/onboarding', {

@@ -18,6 +18,7 @@ interface AuthContextValue {
   saveOnboarding: (payload: OnboardingPayload) => Promise<UserProfile | null>;
   login: (email: string, password: string) => Promise<UserProfile>;
   register: (email: string, password: string, name?: string) => Promise<UserProfile>;
+  loginWithApple: (identityToken: string, fullName?: string) => Promise<UserProfile>;
   loginWithToken: (jwtToken: string) => Promise<UserProfile>;
   signOut: () => Promise<void>;
 }
@@ -252,6 +253,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [flushPendingOnboarding, persistSession, user?.name]
   );
 
+  const loginWithApple = useCallback(
+    async (identityToken: string, fullName = '') => {
+      sessionGenRef.current += 1;
+      const chosenName = fullName.trim() || pendingRef.current?.name || user?.name || '';
+      const res = await api.loginWithApple(identityToken, chosenName);
+      await persistSession(res.token, res.user);
+      return await flushPendingOnboarding(res.token, res.user);
+    },
+    [flushPendingOnboarding, persistSession, user?.name]
+  );
+
   const loginWithToken = useCallback(
     async (jwtToken: string) => {
       sessionGenRef.current += 1;
@@ -282,6 +294,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       saveOnboarding,
       login,
       register,
+      loginWithApple,
       loginWithToken,
       signOut,
     }),
@@ -296,6 +309,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       saveOnboarding,
       login,
       register,
+      loginWithApple,
       loginWithToken,
       signOut,
     ]

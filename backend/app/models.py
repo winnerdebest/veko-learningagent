@@ -165,6 +165,11 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
 
 
+class AppleAuthRequest(BaseModel):
+    identity_token: str = Field(..., min_length=10)
+    full_name: str = ""
+
+
 class OnboardingUpdateRequest(BaseModel):
     name: str | None = None
     country: str | None = None

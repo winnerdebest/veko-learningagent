@@ -18,6 +18,7 @@ class UserRow(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     email: Mapped[str | None] = mapped_column(String(255), unique=True, index=True, nullable=True)
+    apple_sub: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_guest: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
@@ -226,6 +227,14 @@ def init_db(target_engine=None) -> None:
                 conn.execute(
                     text("ALTER TABLE section_sessions ADD COLUMN quiz_log_json TEXT NOT NULL DEFAULT '[]'")
                 )
+    except Exception:
+        pass
+    try:
+        user_cols = {c["name"] for c in inspect(eng).get_columns("users")}
+        if "apple_sub" not in user_cols:
+            with eng.begin() as conn:
+                conn.execute(text("ALTER TABLE users ADD COLUMN apple_sub VARCHAR(128)"))
+                conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_apple_sub ON users (apple_sub)"))
     except Exception:
         pass
 

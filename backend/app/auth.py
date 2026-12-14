@@ -72,3 +72,45 @@ def get_current_user_id(
     if not user_id:
         raise HTTPException(status_code=401, detail="Invalid or expired auth token.")
     return user_id
+
+
+APPLE_JWKS_URL = "https://appleid.apple.com/auth/keys"
+APPLE_ISSUER = "https://appleid.apple.com"
+_apple_jwk_client: jwt.PyJWKClient | None = None
+
+
+def _get_apple_jwk_client() -> jwt.PyJWKClient:
+    global _apple_jwk_client
+    if _apple_jwk_client is None:
+        _apple_jwk_client = jwt.PyJWKClient(
+            APPLE_JWKS_URL,
+            cache_jwk_set=True,
+            lifespan=3600,
+        )
+    return _apple_jwk_client
+
+
+def verify_apple_identity_token(identity_token: str) -> dict[str, str | None]:
+    """Cryptographically verify a native iOS Sign in with Apple identityToken JWT."""
+    try:
+        signing_key = _get_apple_jwk_client().get_signing_key_from_jwt(identity_token)
+        claims = jwt.decode(
+            identity_token,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=settings.apple_audiences,
+            issuer=APPLE_ISSUER,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired Apple sign-in token.",
+        ) from exc
+
+    sub = str(claims.get("sub") or "").strip()
+    if not sub:
+        raise HTTPException(status_code=401, detail="Apple sign-in token is missing user subject.")
+
+    raw_email = claims.get("email")
+    email = str(raw_email).strip().lower() if raw_email else None
+    return {"sub": sub, "email": email}

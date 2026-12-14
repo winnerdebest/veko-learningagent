@@ -23,10 +23,12 @@ from app.auth import (
     get_current_user_id,
     get_optional_user_id,
     hash_password,
+    verify_apple_identity_token,
     verify_password,
 )
 from app.config import settings
 from app.models import (
+    AppleAuthRequest,
     AuthResponse,
     DeckProgress,
     DeckSummary,
@@ -135,6 +137,20 @@ async def login_account(payload: LoginRequest) -> AuthResponse:
     user = user_store.get(row.id)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+    token = create_access_token(user.id)
+    return AuthResponse(token=token, user=user)
+
+
+@app.post("/api/auth/apple", response_model=AuthResponse)
+async def apple_sign_in(payload: AppleAuthRequest) -> AuthResponse:
+    claims = await asyncio.to_thread(verify_apple_identity_token, payload.identity_token)
+    apple_sub = claims["sub"]
+    assert apple_sub is not None
+    user = user_store.upsert_apple_user(
+        apple_sub=apple_sub,
+        email=claims.get("email"),
+        name=payload.full_name,
+    )
     token = create_access_token(user.id)
     return AuthResponse(token=token, user=user)
 
