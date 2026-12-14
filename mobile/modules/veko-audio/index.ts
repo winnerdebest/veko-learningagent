@@ -5,6 +5,10 @@ export interface AudioChunkEvent {
   rms: number;
 }
 
+export interface AudioDebugEvent {
+  message: string;
+}
+
 interface VekoAudioNativeModule {
   start(inputRate: number, outputRate: number): Promise<void>;
   stop(): Promise<void>;
@@ -15,6 +19,10 @@ interface VekoAudioNativeModule {
   addListener(
     eventName: 'onAudioChunk',
     listener: (event: AudioChunkEvent) => void
+  ): EventSubscription;
+  addListener(
+    eventName: 'onAudioDebug',
+    listener: (event: AudioDebugEvent) => void
   ): EventSubscription;
 }
 
@@ -53,5 +61,15 @@ export const VekoAudio = {
   ): EventSubscription | null => {
     if (!NativeModule) return null;
     return NativeModule.addListener('onAudioChunk', listener);
+  },
+  addDebugListener: (
+    listener: (event: AudioDebugEvent) => void
+  ): EventSubscription | null => {
+    if (!NativeModule) return null;
+    try {
+      return NativeModule.addListener('onAudioDebug', listener);
+    } catch {
+      return null;
+    }
   },
 };

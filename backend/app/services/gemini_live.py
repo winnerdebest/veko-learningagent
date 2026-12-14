@@ -511,13 +511,15 @@ async def run_voice_quiz_session(
     greeting_started_at = 0.0
     mic_ready_at = 0.0
 
-    # Premature / post-interruption pop-quiz guards
+    # Premature / post-interruption pop-quiz guards + hold-to-talk / interrupt state
     last_interrupted_at = 0.0
     interrupted_since_last_complete = False
     last_user_quiz_request_at = 0.0
     section_veko_teaching_chars = 0
     section_veko_teaching_turns = 0
     veko_spoke_this_turn = False
+    ptt_active = False
+    suppress_veko_turn = False
 
     def _check_model_quiz_allowed(scope: str) -> dict | None:
         """Return a block response dict if Gemini tried to fire a premature pop quiz, else None."""
@@ -617,6 +619,7 @@ async def run_voice_quiz_session(
                 client_closed.is_set()
                 or tool_in_flight
                 or is_veko_speaking
+                or ptt_active
                 or quota_ending
                 or ai_ending
                 or active_session[0] is None
@@ -695,7 +698,9 @@ async def run_voice_quiz_session(
         )
 
     async def client_to_gemini() -> None:
-        nonlocal active_section_idx, verdict_sent_at, reaction_seen, client_explicit_end, skip_feedback_requested, last_user_quiz_request_at
+        nonlocal active_section_idx, verdict_sent_at, reaction_seen, client_explicit_end, skip_feedback_requested
+        nonlocal last_user_quiz_request_at, greeting_done, mic_ready_at, last_interrupted_at
+        nonlocal interrupted_since_last_complete, is_veko_speaking, ptt_active, suppress_veko_turn
         try:
             while not client_closed.is_set():
                 message = await websocket.receive()
@@ -733,6 +738,54 @@ async def run_voice_quiz_session(
                 event_type = event.get("type", "")
 
                 if event_type == "start":
+                    continue
+
+                if event_type == "ptt_start":
+                    reset_idle()
+                    ptt_active = True
+                    greeting_done = True
+                    mic_ready_at = 0.0
+                    if is_veko_speaking:
+                        suppress_veko_turn = True
+                    is_veko_speaking = False
+                    last_interrupted_at = time.monotonic()
+                    interrupted_since_last_complete = True
+                    _flush_veko_tx(active_section_idx)
+                    continue
+
+                if event_type == "ptt_end":
+                    reset_idle()
+                    ptt_active = False
+                    suppress_veko_turn = False
+                    # Stream 1.15s of digital silence (16kHz Int16 = 32KB/s) so Gemini's
+                    # 1050ms automatic VAD cleanly commits end-of-speech right when the finger lifts.
+                    if sess is not None and not tool_in_flight and not quota_ending and not ai_ending:
+                        try:
+                            silence_chunk = bytes(16000)  # 0.5s of 16kHz mono PCM16 silence
+                            await sess.send_realtime_input(
+                                audio=types.Blob(data=silence_chunk, mime_type="audio/pcm;rate=16000")
+                            )
+                            await sess.send_realtime_input(
+                                audio=types.Blob(data=silence_chunk, mime_type="audio/pcm;rate=16000")
+                            )
+                            await sess.send_realtime_input(
+                                audio=types.Blob(data=bytes(6400), mime_type="audio/pcm;rate=16000")
+                            )
+                        except Exception:
+                            pass
+                    continue
+
+                if event_type == "interrupt":
+                    reset_idle()
+                    ptt_active = False
+                    greeting_done = True
+                    mic_ready_at = 0.0
+                    if is_veko_speaking:
+                        suppress_veko_turn = True
+                    is_veko_speaking = False
+                    last_interrupted_at = time.monotonic()
+                    interrupted_since_last_complete = True
+                    _flush_veko_tx(active_section_idx)
                     continue
 
                 if event_type == "quiz_answer":
@@ -1574,6 +1627,7 @@ async def run_voice_quiz_session(
                             if getattr(server_content, "interrupted", False):
                                 is_veko_speaking = False
                                 veko_spoke_this_turn = False
+                                suppress_veko_turn = False
                                 last_interrupted_at = time.monotonic()
                                 interrupted_since_last_complete = True
                                 _flush_veko_tx(active_section_idx)
@@ -1597,36 +1651,41 @@ async def run_voice_quiz_session(
 
                             output_tx = getattr(server_content, "output_transcription", None)
                             if output_tx and getattr(output_tx, "text", None):
-                                is_veko_speaking = True
-                                veko_spoke_this_turn = True
-                                if quota_bye_sent:
-                                    quota_bye_audio_seen = True
-                                if ai_end_bye_sent:
-                                    ai_end_bye_audio_seen = True
-                                pending_veko_tx = f"{pending_veko_tx}{output_tx.text}"
-                                if greeting_done and not (tracker.active_round and not tracker.active_round.completed):
-                                    section_veko_teaching_chars += len(output_tx.text)
-                                if (
-                                    tracker.active_round
-                                    and tracker.active_round.pending_advance
-                                    and (time.monotonic() - verdict_sent_at) >= 0.15
-                                ):
-                                    reaction_seen = True
-                                if idle_stage < 2:
-                                    cancel_idle_timer()
-                                await _safe_send_json(
-                                    websocket,
-                                    {
-                                        "type": "ai_transcript",
-                                        "text": output_tx.text,
-                                    },
-                                )
+                                if ptt_active or suppress_veko_turn:
+                                    pass
+                                else:
+                                    is_veko_speaking = True
+                                    veko_spoke_this_turn = True
+                                    if quota_bye_sent:
+                                        quota_bye_audio_seen = True
+                                    if ai_end_bye_sent:
+                                        ai_end_bye_audio_seen = True
+                                    pending_veko_tx = f"{pending_veko_tx}{output_tx.text}"
+                                    if greeting_done and not (tracker.active_round and not tracker.active_round.completed):
+                                        section_veko_teaching_chars += len(output_tx.text)
+                                    if (
+                                        tracker.active_round
+                                        and tracker.active_round.pending_advance
+                                        and (time.monotonic() - verdict_sent_at) >= 0.15
+                                    ):
+                                        reaction_seen = True
+                                    if idle_stage < 2:
+                                        cancel_idle_timer()
+                                    await _safe_send_json(
+                                        websocket,
+                                        {
+                                            "type": "ai_transcript",
+                                            "text": output_tx.text,
+                                        },
+                                    )
 
                             model_turn = getattr(server_content, "model_turn", None)
                             if model_turn and getattr(model_turn, "parts", None):
                                 for part in model_turn.parts:
                                     inline_data = getattr(part, "inline_data", None)
                                     if inline_data and inline_data.data:
+                                        if ptt_active or suppress_veko_turn:
+                                            continue
                                         is_veko_speaking = True
                                         if quota_bye_sent:
                                             quota_bye_audio_seen = True
@@ -1644,6 +1703,7 @@ async def run_voice_quiz_session(
 
                             if getattr(server_content, "turn_complete", False):
                                 is_veko_speaking = False
+                                suppress_veko_turn = False
                                 _flush_veko_tx(active_section_idx)
                                 await _safe_send_json(websocket, {"type": "turn_complete"})
                                 cancel_idle_timer()
@@ -1652,8 +1712,9 @@ async def run_voice_quiz_session(
                                 if not greeting_done:
                                     greeting_done = True
                                     veko_spoke_this_turn = False
-                                    interrupted_since_last_complete = False
-                                    last_interrupted_at = 0.0
+                                    if not ptt_active:
+                                        interrupted_since_last_complete = False
+                                        last_interrupted_at = 0.0
                                     mic_ready_at = time.monotonic() + 1.0
                                     logger.info(
                                         "Opening greeting done in %.2fs; mic opens in 1.0s",
@@ -1665,8 +1726,9 @@ async def run_voice_quiz_session(
                                     ):
                                         section_veko_teaching_turns += 1
                                     veko_spoke_this_turn = False
-                                    interrupted_since_last_complete = False
-                                    last_interrupted_at = 0.0
+                                    if not ptt_active:
+                                        interrupted_since_last_complete = False
+                                        last_interrupted_at = 0.0
 
                                 if quota_bye_sent and quota_bye_audio_seen:
                                     t = quota_close_task[0]
