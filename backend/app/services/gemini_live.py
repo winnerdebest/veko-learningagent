@@ -564,7 +564,7 @@ async def run_voice_quiz_session(
         return None
 
     idle_task: list[asyncio.Task | None] = [None]
-    idle_stage = 0  # 0 = active, 1 = nudged, 2 = goodbye sent
+    idle_stage = 0  # 0 = active, 1 = check-in sent, 2 = end-call warning sent, 3 = goodbye sent
 
     def cancel_idle_timer() -> None:
         t = idle_task[0]
@@ -575,7 +575,7 @@ async def run_voice_quiz_session(
     def reset_idle() -> None:
         nonlocal idle_stage
         cancel_idle_timer()
-        if idle_stage < 2:
+        if idle_stage < 3:
             idle_stage = 0
 
     def _apply_score(question_id: str, correct: bool, confidence: str = "medium", note: str = "") -> AnswerRecord:
@@ -635,6 +635,11 @@ async def run_voice_quiz_session(
                     await send_text_turn(nudge)
             elif idle_stage == 1:
                 idle_stage = 2
+                warning = control_prompt("idle_warning", SessionMode.STUDY, vibe, has_active_quiz=has_card)
+                if warning:
+                    await send_text_turn(warning)
+            elif idle_stage == 2:
+                idle_stage = 3
                 goodbye = control_prompt("idle_goodbye", SessionMode.STUDY, vibe)
                 if goodbye:
                     await send_text_turn(goodbye)
@@ -693,6 +698,7 @@ async def run_voice_quiz_session(
             active_section_idx,
             scope=norm_scope,
             taught_transcript=taught_tx,
+            avoid_questions=tracker.asked_questions,
         )
         if not items:
             return ({"status": "error", "message": "Could not build quiz questions for this section."}, False)
@@ -874,6 +880,7 @@ async def run_voice_quiz_session(
                         active_section_idx,
                         scope="section",
                         taught_transcript=_get_section_taught_transcript(active_section_idx),
+                        avoid_questions=tracker.asked_questions,
                     )
                     if items:
                         rnd = tracker.start_round(
@@ -888,8 +895,9 @@ async def run_voice_quiz_session(
                             await send_text_turn(
                                 f"(The student tapped Quiz Me. Question 1 of {rnd.total} is now on their screen: "
                                 f'"{q.question}". '
-                                f"[Internal option match map — NEVER read A, B, C, or D aloud: {_format_match_map(q.options)}] "
-                                "Ask ONLY this question naturally in character and point them to the card, then stop talking and wait.)"
+                                f"[Options on card: {_format_match_map(q.options)}] "
+                                "By default, ask ONLY this question naturally in character and point them to the card "
+                                "(do NOT auto-read A, B, C, or D — only read the options aloud if the student asks), then stop talking and wait.)"
                             )
                     else:
                         await send_text_turn(control_prompt("quiz_me", SessionMode.STUDY, vibe) or "")
@@ -1181,9 +1189,9 @@ async def run_voice_quiz_session(
                             first_prompt = (
                                 f"(The student just reconnected to the call mid-quiz on Question "
                                 f"{rnd.current_index + 1} of {rnd.total}: \"{q.question}\". "
-                                f"[Internal option match map — NEVER read A, B, C, or D aloud: {_format_match_map(q.options)}] "
+                                f"[Options on card: {_format_match_map(q.options)}] "
                                 "Welcome them back in ONE short in-character sentence and tell them their quiz card "
-                                "is back up on screen whenever they're ready to pick. Never read A, B, C, or D.)"
+                                "is back up on screen whenever they're ready to pick. Don't auto-read A, B, C, or D unless they ask.)"
                             )
                         else:
                             first_prompt = opening_prompt(
@@ -1240,7 +1248,7 @@ async def run_voice_quiz_session(
                             if tool_call and getattr(tool_call, "function_calls", None):
                                 tool_in_flight = True
                                 is_veko_speaking = True
-                                if idle_stage < 2:
+                                if idle_stage < 3:
                                     cancel_idle_timer()
                                 try:
                                     fn_responses: list[types.FunctionResponse] = []
@@ -1248,6 +1256,44 @@ async def run_voice_quiz_session(
                                         if fc.name == "start_quiz_round":
                                             args = fc.args or {}
                                             scope = str(args.get("scope", "section")).strip().lower()
+                                            existing_rnd = tracker.active_round
+                                            if (
+                                                existing_rnd is not None
+                                                and not existing_rnd.completed
+                                                and scope != "deck"
+                                                and existing_rnd.current_question is not None
+                                            ):
+                                                cur_q = existing_rnd.current_question
+                                                logger.info(
+                                                    "Prevented duplicate start_quiz_round(scope=%s) mid-round %s (Q%d/%d)",
+                                                    scope,
+                                                    existing_rnd.round_id,
+                                                    existing_rnd.current_index + 1,
+                                                    existing_rnd.total,
+                                                )
+                                                fn_responses.append(
+                                                    types.FunctionResponse(
+                                                        id=fc.id,
+                                                        name=fc.name,
+                                                        response={
+                                                            "status": "round_already_active",
+                                                            "round_id": existing_rnd.round_id,
+                                                            "question_id": cur_q.question_id,
+                                                            "question_number": existing_rnd.current_index + 1,
+                                                            "total_in_round": existing_rnd.total,
+                                                            "question": cur_q.question,
+                                                            "options": {
+                                                                OPTION_LETTERS[i]: opt
+                                                                for i, opt in enumerate(cur_q.options[:4])
+                                                            },
+                                                            "instruction": (
+                                                                "A quiz round is ALREADY active — do NOT restart it. "
+                                                                "Continue with this current question on screen (and read options A-D aloud if the student asked)."
+                                                            ),
+                                                        },
+                                                    )
+                                                )
+                                                continue
                                             blocked = _check_model_quiz_allowed(scope)
                                             if blocked is not None:
                                                 logger.info(
@@ -1331,13 +1377,14 @@ async def run_voice_quiz_session(
                                                                 "question_number": rnd.current_index + 1,
                                                                 "total_in_round": rnd.total,
                                                                 "question": q.question,
-                                                                "options_for_matching_only": {
+                                                                "options": {
                                                                     OPTION_LETTERS[i]: opt
                                                                     for i, opt in enumerate(q.options[:4])
                                                                 },
                                                                 "speech_rule": (
-                                                                    "Ask ONLY the question naturally and point the student to the card. "
-                                                                    "NEVER read out options A, B, C, or D."
+                                                                    "By default, ask ONLY the question naturally and point the student to the card "
+                                                                    "(do NOT auto-read options A, B, C, or D). HOWEVER, if the student asks you to "
+                                                                    "read the options or choices aloud, gladly read A, B, C, and D clearly with short pauses."
                                                                 ),
                                                             },
                                                         )
@@ -1693,7 +1740,7 @@ async def run_voice_quiz_session(
                                         and (time.monotonic() - verdict_sent_at) >= 0.15
                                     ):
                                         reaction_seen = True
-                                    if idle_stage < 2:
+                                    if idle_stage < 3:
                                         cancel_idle_timer()
                                     await _safe_send_json(
                                         websocket,
@@ -1721,7 +1768,7 @@ async def run_voice_quiz_session(
                                             and (time.monotonic() - verdict_sent_at) >= 0.15
                                         ):
                                             reaction_seen = True
-                                        if idle_stage < 2:
+                                        if idle_stage < 3:
                                             cancel_idle_timer()
                                         await _safe_send_bytes(websocket, inline_data.data)
 
@@ -1770,7 +1817,7 @@ async def run_voice_quiz_session(
                                     )
                                     continue
 
-                                if idle_stage == 2:
+                                if idle_stage == 3:
                                     final_end_reason = "idle"
                                     idle_task[0] = asyncio.create_task(_finish_idle_close(3.5))
                                     continue
@@ -1791,9 +1838,9 @@ async def run_voice_quiz_session(
                                         await send_text_turn(
                                             f"(Question {rnd.current_index + 1} of {rnd.total} is now on the student's screen: "
                                             f'"{next_q.question}". '
-                                            f"[Internal option match map — NEVER read A, B, C, or D aloud: {_format_match_map(next_q.options)}] "
-                                            "Ask ONLY this question naturally in character and point them to the card. "
-                                            "NEVER read out A, B, C, or D, then stop talking and wait.)"
+                                            f"[Options on card: {_format_match_map(next_q.options)}] "
+                                            "By default, ask ONLY this question naturally in character and point them to the card "
+                                            "(do NOT auto-read A, B, C, or D — only read the options aloud if the student asks), then stop talking and wait.)"
                                         )
                                         continue
                                     if action == "finished":
@@ -1845,7 +1892,7 @@ async def run_voice_quiz_session(
                                             )
                                         continue
 
-                                wait_sec = 22.0 if idle_stage == 0 else 18.0
+                                wait_sec = 14.0 if idle_stage == 0 else (14.0 if idle_stage == 1 else 12.0)
                                 idle_task[0] = asyncio.create_task(_idle_timeout(wait_sec))
             except asyncio.CancelledError:
                 break

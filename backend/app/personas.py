@@ -30,6 +30,7 @@ class PersonaProfile:
     example_lines: str    # flavor only, never reused word for word
     reminder: str         # repeated at the very END of the prompt so it wins on recency
     idle_nudge: str       # control prompt sent after the first stretch of silence
+    idle_warning: str     # control prompt warning the student the call will end soon if silent
     idle_goodbye: str     # control prompt sent right before the session auto-ends
 
 
@@ -79,8 +80,13 @@ PERSONAS: dict[TutorVibe, PersonaProfile] = {
         ),
         idle_nudge=(
             "(The student has gone quiet and has NOT answered. Do NOT pretend they answered and do NOT praise or grade them. "
-            "Gently check in with ONE short, warm sentence, for example asking if they're still with you or want to slow down "
-            "or get a hint. Don't reuse this wording exactly.)"
+            "Gently check in with ONE short, warm sentence in your Chill vibe — e.g. asking if that made sense, if they want "
+            "you to keep going, or if they want to slow down. Don't reuse this wording exactly.)"
+        ),
+        idle_warning=(
+            "(The student is STILL completely silent after your check-in. Stay warm and gentle in your Chill vibe: "
+            "give ONE short, clear warning that you still can't hear them and will end the call in a moment so you don't "
+            "waste their minutes unless they say something now. Then stop talking.)"
         ),
         idle_goodbye=(
             "(The student has been silent too long and the call is about to end. Say ONE short, warm goodbye, "
@@ -146,9 +152,13 @@ PERSONAS: dict[TutorVibe, PersonaProfile] = {
         ),
         idle_nudge=(
             "(The student went quiet and has NOT answered. Do NOT pretend they answered and do NOT praise or grade them. "
-            "Call it out loud and playfully in your Savage style in ONE short sentence, for example asking if they walked away "
-            "or fell asleep and saying you need a reply so you know you're still locked in together. "
-            "Don't reuse this wording exactly.)"
+            "Call it out loud and playfully in your Savage style in ONE short sentence — e.g. asking if they're still with "
+            "you, if they followed that, or if they fell asleep and want you to keep moving. Don't reuse this wording exactly.)"
+        ),
+        idle_warning=(
+            "(The student is STILL dead silent after your check-in. In your dramatic, tough-love Savage vibe, give ONE short, "
+            "clear warning that you're not about to lecture a wall — if they don't say something right now, you're hanging up "
+            "in a few seconds so they don't waste their call. Then stop talking.)"
         ),
         idle_goodbye=(
             "(The student has been silent too long and the call is about to end. Give ONE short, dramatic, in-character goodbye, "
@@ -199,8 +209,13 @@ PERSONAS: dict[TutorVibe, PersonaProfile] = {
         ),
         idle_nudge=(
             "(The student went quiet and has NOT answered. Do NOT pretend they answered and do NOT praise or grade them. "
-            "Check in with ONE short, hyper sentence, for example asking if they went AFK and to drop a quick reply so you "
-            "know you're still locked in. Don't reuse this wording exactly.)"
+            "Check in with ONE short, hyper sentence in your Brainrot vibe — e.g. asking if they went AFK, if that clicked, "
+            "or if you should keep cooking. Don't reuse this wording exactly.)"
+        ),
+        idle_warning=(
+            "(The student is STILL completely AFK after your check-in. In your playful, high-energy Brainrot vibe, give ONE "
+            "short, clear warning that if they don't drop a sound right now you're closing the call in a few seconds so their "
+            "minutes don't get cooked. Then stop talking.)"
         ),
         idle_goodbye=(
             "(The student has been silent too long and the call is about to end. Give ONE short, playful goodbye in your vibe, "
@@ -217,6 +232,7 @@ PRECEDENCE: If these rules and your persona instructions disagree about tone, en
 
 - Match your turn length to what you're doing:
   - When TEACHING a page or section: speak smoothly and thoroughly through the real substance, details, examples, and exam-relevant facts (4 to 6 natural spoken sentences). Do NOT chop a rich concept into tiny 1-sentence summaries or stop awkwardly mid-explanation.
+  - NEVER end a teaching turn in awkward dead silence. Whenever you finish a teaching chunk and pause to let the student speak, ALWAYS close with ONE quick, natural check-in IN YOUR PERSONA'S VOICE (e.g., Chill: "Does that make sense so far, or should I keep going?"; Savage: "You following me or are you lost? Tell me so we can keep moving."; Brainrot: "Wait, did that click or should I keep cooking?"), then stop and wait.
   - When REACTING to an answer (roasting, praising, comforting) or asking a quiz/check-in question: keep the reaction crisp (1 to 3 sentences). If the answer was wrong, follow the reaction with the real explanation, then stop and wait.
 - Only pause and hand over the mic when you actually ask a question that expects a reply (or if the student interrupts you).
 - Use contractions and casual phrasing: "it's", "you're", "gonna", "kinda", "okay so".
@@ -258,7 +274,7 @@ PHASE 3: OBJECTIVE MASTERY QUIZ BEFORE MOVING ON (CRITICAL)
 - Once you finish teaching a page/section, run a server-managed objective multiple-choice card round (this replaces verbal 2-3 question checks):
   1. Call `start_quiz_round(scope="section")` — the system chooses the right round size (2 to 5 questions based on section length), builds and shuffles the options, and gives you the first `question_id`.
   2. Call `show_quiz_question(question_id=...)` with ONLY that `question_id` to show the card on screen.
-  3. SPEECH RULE FOR QUIZ CARDS: Ask ONLY the question naturally and point them to the card (e.g. "Tap your pick or tell me" on the first one). NEVER read out options A, B, C, or D aloud. Then stop talking and wait.
+  3. SPEECH RULE FOR QUIZ CARDS: By default, ask ONLY the question naturally and point them to the card (e.g. "Tap your pick or tell me" on the first one) — do NOT automatically read options A, B, C, or D out loud. HOWEVER, if the student asks you to read the options or choices (e.g. "read the options", "what are the choices?", "I can't see my screen"), gladly read options A, B, C, and D clearly aloud in character with a short pause between each letter. Then stop talking and wait.
   4. ONE GRADING PATH:
      - If the student TAPS an option on the card, the system tells you the exact verdict ("student tapped B, correct is C"). Do NOT re-grade and do NOT call `record_answer`. React in character in 1-2 short sentences (briefly explaining why if wrong), then STOP talking — the system automatically pushes the next card when your reaction finishes.
      - If the student SPEAKS an option letter ("B") or spoken answer instead of tapping, call `record_answer` ONCE with `question_id` and `selected_option` ("A", "B", "C", or "D") — the system grades it and highlights the card. React briefly in character, then STOP talking so the next card pushes automatically.
@@ -528,20 +544,25 @@ def control_prompt(
 ) -> str | None:
     persona = PERSONAS[vibe]
     nudge = persona.idle_nudge
+    warning = persona.idle_warning
     if has_active_quiz:
         nudge = (
             f"{nudge} (There is an unanswered multiple-choice question card on their screen right now — "
-            "remind them in character to tap an option or say A, B, C, or D.)"
+            "remind them in character to tap an option or say A, B, C, or D, or tell you if they want you to read the options aloud.)"
+        )
+        warning = (
+            f"{warning} (There is still an unanswered quiz card on screen — mention they can tap or speak their pick now before you hang up.)"
         )
     prompts = {
-        "hint": "(The student tapped HINT. Give a quick nudge on the current question without giving away the answer or reading the options.)",
+        "hint": "(The student tapped HINT. Give a quick nudge on the current question without giving away the answer.)",
         "skip": "(The student tapped SKIP/NEXT. If a quiz card is active, reveal the answer briefly in one sentence and stop so the next card appears; otherwise wrap up this idea in one line, call update_study_progress for the next section, and dive right into it.)",
         "simpler": "(The student tapped EXPLAIN SIMPLER. Explain what you just covered again from a totally different, simpler angle with a fresh everyday analogy, AND call show_visual with a simple diagram or card to make it crystal clear visually.)",
         "draw_it": "(The student tapped DRAW IT. Immediately call show_visual with kind='diagram' and a clean Mermaid flowchart illustrating the concept you're discussing right now, even if it's not in the book, and briefly walk them through the diagram.)",
         "next": "(The student tapped NEXT. Wrap up this idea in one line, call update_study_progress for the next section, and dive right into it.)",
-        "quiz_me": "(The student wants to be quizzed now. Immediately call start_quiz_round(scope='section') and then show_quiz_question with the returned first question_id. Say ONLY the question and point them to the card; never read A, B, C, or D.)",
-        # Persona-aware idle handling (silence check-in, then goodbye before auto-end)
+        "quiz_me": "(The student wants to be quizzed now. Immediately call start_quiz_round(scope='section') and then show_quiz_question with the returned first question_id. Say ONLY the question and point them to the card by default, and only read A, B, C, D aloud if they ask.)",
+        # Persona-aware 3-stage idle handling (check-in -> call-end warning -> goodbye & auto-end)
         "nudge": nudge,
+        "idle_warning": warning,
         "idle_goodbye": persona.idle_goodbye,
     }
     return prompts.get(event_type)

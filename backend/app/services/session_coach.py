@@ -132,13 +132,11 @@ SESSION TRANSCRIPT FOR SECTION {section_index}:
 """
 
     client = genai.Client(api_key=settings.gemini_api_key)
-    # Put stable gemini-2.5-flash first so preview-model 503 spikes don't delay/break reviews
+    # Use the active extraction model first, followed by configured fallbacks
     models_to_try = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
         settings.extraction_model,
     ] + [m.strip() for m in settings.extraction_fallback_models.split(",") if m.strip()]
-    models_to_try = list(dict.fromkeys(models_to_try))[:5]
+    models_to_try = list(dict.fromkeys(m for m in models_to_try if m))[:6]
 
     def _call(model_name: str) -> _CoachSummaryPayload:
         resp = client.models.generate_content(

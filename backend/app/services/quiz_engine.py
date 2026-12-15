@@ -216,17 +216,55 @@ def _section_keyword_set(deck: StudyDeck, section_index: int) -> set[str]:
     return {w for w in re.findall(r"[a-z]{4,}", blob)}
 
 
+def _normalize_dedup_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _mcq_model_chain() -> list[str]:
+    """Live Gemini models for MCQ generation, starting with the configured working model."""
+    raw = [
+        settings.extraction_model,
+        *(m.strip() for m in settings.extraction_fallback_models.split(",") if m.strip()),
+    ]
+    return list(dict.fromkeys(m for m in raw if m))
+
+
+_FALLBACK_SECTION_STEMS = (
+    "Which statement accurately describes a key point from '{title}'?",
+    "Based on '{title}', which of the following is true?",
+    "Which core takeaway is supported by '{title}'?",
+    "What does '{title}' highlight as an essential concept?",
+    "Which point correctly matches what '{title}' covers?",
+    "According to '{title}', which detail is accurate?",
+)
+
+
 def _build_local_fallback_mcqs(
     deck: StudyDeck,
     section_index: int,
     count: int,
     scope: str,
     rng: random.Random | None = None,
+    avoid_questions: list[str] | None = None,
 ) -> list[MCQItem]:
-    """Deterministic local MCQ builder when offline or if Gemini Flash fails."""
+    """Deterministic local MCQ builder when offline or if Gemini fails. Never emits duplicate stems."""
     items: list[MCQItem] = []
     prefix = f"s{section_index}" if scope == "section" else "exam"
     shuffler = rng if rng is not None else random.Random()
+    seen_q_keys: set[str] = {_normalize_dedup_key(q) for q in (avoid_questions or []) if q and q.strip()}
+    seen_ans_keys: set[str] = set()
+
+    def _try_append(mcq: MCQItem | None) -> None:
+        if mcq is None:
+            return
+        qk = _normalize_dedup_key(mcq.question)
+        ak = _normalize_dedup_key(mcq.correct_text)
+        if not qk or qk in seen_q_keys or (ak and ak in seen_ans_keys):
+            return
+        seen_q_keys.add(qk)
+        if ak:
+            seen_ans_keys.add(ak)
+        items.append(mcq)
 
     # 0. For section-scoped quizzes, prioritize the active section's own key points FIRST
     #    so we never leak later chapters' questions into Section 1.
@@ -252,17 +290,20 @@ def _build_local_fallback_mcqs(
             if len(items) >= count:
                 break
             shuffler.shuffle(all_other_points)
+            stem_tpl = _FALLBACK_SECTION_STEMS[(idx - 1) % len(_FALLBACK_SECTION_STEMS)]
+            stem = stem_tpl.format(title=sec.title)
+            if _normalize_dedup_key(stem) in seen_q_keys:
+                stem = f"In '{sec.title}' (concept {idx}), which statement is accurate?"
             mcq = build_shuffled_mcq(
                 question_id=f"{prefix}_kp{idx}",
                 section_index=section_index,
-                question=f"Which takeaway accurately reflects '{sec.title}'?",
+                question=stem,
                 correct_answer=pt,
                 distractors=(all_other_points + generic)[:3],
                 explanation=pt,
                 rng=shuffler,
             )
-            if mcq:
-                items.append(mcq)
+            _try_append(mcq)
 
     # 1. Reuse any deck.questions that already carry 4 options (re-shuffling in code!)
     #    When scope=='section', only pick questions whose topic/stem overlaps this section's vocabulary.
@@ -285,8 +326,7 @@ def _build_local_fallback_mcqs(
                 explanation=q.expected_answer or q.hint,
                 rng=shuffler,
             )
-            if mcq:
-                items.append(mcq)
+            _try_append(mcq)
 
     # 2. Build term-definition MCQs from deck.key_concepts
     concepts = [c for c in deck.key_concepts if c.term.strip() and c.definition.strip()]
@@ -294,6 +334,10 @@ def _build_local_fallback_mcqs(
         for idx, c in enumerate(concepts, start=1):
             if len(items) >= count:
                 break
+            if sec_keywords:
+                c_words = set(re.findall(r"[a-z]{4,}", f"{c.term} {c.definition}".lower()))
+                if not (c_words & sec_keywords):
+                    continue
             wrong_pool = [o.definition.strip() for o in concepts if o.term != c.term]
             shuffler.shuffle(wrong_pool)
             mcq = build_shuffled_mcq(
@@ -305,8 +349,7 @@ def _build_local_fallback_mcqs(
                 explanation=f"{c.term}: {c.definition.strip()}",
                 rng=shuffler,
             )
-            if mcq:
-                items.append(mcq)
+            _try_append(mcq)
 
     # 3. Build concept-check MCQs from deck.questions using other answers as distractors
     qs = [q for q in deck.questions if q.question.strip() and q.expected_answer.strip()]
@@ -319,6 +362,10 @@ def _build_local_fallback_mcqs(
         for idx, q in enumerate(qs, start=1):
             if len(items) >= count:
                 break
+            if sec_keywords:
+                q_words = set(re.findall(r"[a-z]{4,}", f"{q.topic} {q.question}".lower()))
+                if not (q_words & sec_keywords):
+                    continue
             other_answers = [o.expected_answer.strip() for o in qs if o.id != q.id]
             shuffler.shuffle(other_answers)
             distractors = (other_answers + generic_distractors)[:3]
@@ -331,8 +378,7 @@ def _build_local_fallback_mcqs(
                 explanation=q.expected_answer.strip(),
                 rng=shuffler,
             )
-            if mcq:
-                items.append(mcq)
+            _try_append(mcq)
 
     # 4. Last-resort section key-point MCQs if the deck has minimal structure
     if len(items) < count and deck.sections:
@@ -360,17 +406,20 @@ def _build_local_fallback_mcqs(
             if len(items) >= count:
                 break
             shuffler.shuffle(all_other_points)
+            stem_tpl = _FALLBACK_SECTION_STEMS[(idx - 1) % len(_FALLBACK_SECTION_STEMS)]
+            stem = stem_tpl.format(title=sec.title)
+            if _normalize_dedup_key(stem) in seen_q_keys:
+                stem = f"In '{sec.title}' (detail {idx}), which point is correct?"
             mcq = build_shuffled_mcq(
                 question_id=f"{prefix}_kp{idx}",
                 section_index=section_index,
-                question=f"Which takeaway accurately reflects '{sec.title}'?",
+                question=stem,
                 correct_answer=pt,
                 distractors=(all_other_points + generic)[:3],
                 explanation=pt,
                 rng=shuffler,
             )
-            if mcq:
-                items.append(mcq)
+            _try_append(mcq)
 
     return items[:count]
 
@@ -381,10 +430,13 @@ def _generate_mcqs_sync(
     count: int,
     scope: str,
     taught_transcript: str = "",
+    avoid_questions: list[str] | None = None,
 ) -> list[MCQItem]:
-    """Generate validated, Python-shuffled MCQs grounded strictly in what was taught & the notes."""
+    """Generate validated, Python-shuffled, deduplicated MCQs grounded strictly in what was taught & the notes."""
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
-        return _build_local_fallback_mcqs(deck, section_index, count, scope)
+        return _build_local_fallback_mcqs(
+            deck, section_index, count, scope, avoid_questions=avoid_questions
+        )
 
     clean_taught = (taught_transcript or "").strip()
     use_taught_grounding = scope == "section" and len(clean_taught) >= 120
@@ -444,29 +496,35 @@ def _generate_mcqs_sync(
         taught_block = ""
         taught_rule = ""
 
+    clean_avoid = [q.strip() for q in (avoid_questions or []) if q and q.strip()][-12:]
+    avoid_block = ""
+    if clean_avoid:
+        avoid_lines = "\n".join(f"- {q}" for q in clean_avoid)
+        avoid_block = (
+            "\nALREADY-ASKED QUESTIONS (DO NOT REPEAT OR REPHRASE THESE):\n"
+            f"{avoid_lines}\n"
+        )
+
     prompt = f"""{scope_directive}
 
 STRICT RULES:
-{taught_rule}- Every question and correct_answer MUST be 100% faithful to the student's notes below. Never invent facts not in the notes.
+{taught_rule}- UNIQUENESS (CRITICAL): Every question in this batch MUST test a DIFFERENT fact, concept, or scenario. NEVER repeat or rephrase the same question stem or test the exact same answer twice.
+- Every question and correct_answer MUST be 100% faithful to the student's notes below. Never invent facts not in the notes.
 - Each question needs 1 unambiguous correct_answer and 3 plausible distractors (wrong answers a student might confuse it with).
-- Keep each option concise (under ~16 words) so it fits cleanly on a mobile tap card.
+- Keep each option short and punchy (ideally under ~12 words) so it fits cleanly on a mobile tap card AND is effortless to read aloud if the student asks.
 - Do NOT put option letters (A, B, C, D) inside the question stem or option texts.
 - Never write "All of the above" or "None of the above".
 - Mix direct recall and short applied exam scenarios.
-{taught_block}
+{avoid_block}{taught_block}
 STUDENT MATERIAL (FACT-CHECK REFERENCE):
 {material_block}
 """
 
     client = genai.Client(api_key=settings.gemini_api_key)
-    # Prefer flash-lite first when generating live from taught transcript so cards appear snappily (~1s)
-    models_to_try = (
-        ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
-        if use_taught_grounding
-        else ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
-    )
+    models_to_try = _mcq_model_chain()
     prefix = f"s{section_index}" if scope == "section" else "exam"
     batch_tag = uuid.uuid4().hex[:4]
+    avoid_keys = {_normalize_dedup_key(q) for q in clean_avoid}
 
     for model_name in models_to_try:
         try:
@@ -481,6 +539,8 @@ STUDENT MATERIAL (FACT-CHECK REFERENCE):
             )
             parsed = _RawMCQBatch.model_validate_json(resp.text or "{}")
             validated: list[MCQItem] = []
+            seen_q: set[str] = set(avoid_keys)
+            seen_ans: set[str] = set()
             for idx, raw in enumerate(parsed.items, start=1):
                 mcq = build_shuffled_mcq(
                     question_id=f"{prefix}_{batch_tag}_q{idx}",
@@ -490,8 +550,16 @@ STUDENT MATERIAL (FACT-CHECK REFERENCE):
                     distractors=raw.distractors,
                     explanation=raw.explanation,
                 )
-                if mcq:
-                    validated.append(mcq)
+                if not mcq:
+                    continue
+                qk = _normalize_dedup_key(mcq.question)
+                ak = _normalize_dedup_key(mcq.correct_text)
+                if qk in seen_q or (ak and ak in seen_ans):
+                    continue
+                seen_q.add(qk)
+                if ak:
+                    seen_ans.add(ak)
+                validated.append(mcq)
                 if len(validated) >= count:
                     break
             if validated:
@@ -499,7 +567,15 @@ STUDENT MATERIAL (FACT-CHECK REFERENCE):
         except Exception as exc:
             logger.warning("MCQ generation failed on %s: %s", model_name, exc)
 
-    return _build_local_fallback_mcqs(deck, section_index, count, scope)
+    logger.warning(
+        "All Gemini MCQ models failed (%s); falling back to local MCQ builder for deck=%s section=%s",
+        ", ".join(models_to_try),
+        deck.deck_id,
+        section_index,
+    )
+    return _build_local_fallback_mcqs(
+        deck, section_index, count, scope, avoid_questions=clean_avoid
+    )
 
 
 # In-memory pool cache keyed by (deck_id, section_index, scope)
@@ -533,6 +609,7 @@ async def get_or_generate_mcqs(
     section_index: int,
     scope: str = "section",
     taught_transcript: str = "",
+    avoid_questions: list[str] | None = None,
 ) -> list[MCQItem]:
     """Return validated, freshly-shuffled MCQs grounded in what Veko taught (or section notes)."""
     count = (
@@ -541,6 +618,8 @@ async def get_or_generate_mcqs(
         else compute_deck_round_size(deck)
     )
     clean_taught = (taught_transcript or "").strip()
+    avoid_list = [q.strip() for q in (avoid_questions or []) if q and q.strip()]
+    avoid_keys = {_normalize_dedup_key(q) for q in avoid_list}
 
     # When Veko has actively taught this section in the live session, bypass the blind pre-session
     # cache and generate fresh MCQs strictly scoped to what Veko actually explained out loud.
@@ -552,6 +631,7 @@ async def get_or_generate_mcqs(
             count,
             scope,
             clean_taught,
+            avoid_list,
         )
         if items:
             return _reshuffle_clone(items[:count], section_index, scope)
@@ -560,11 +640,15 @@ async def get_or_generate_mcqs(
     now = time.monotonic()
 
     cached = _MCQ_POOL_CACHE.get(key)
-    if cached and (now - cached[0]) < CACHE_TTL_SECONDS and len(cached[1]) >= min(2, count):
-        return _reshuffle_clone(cached[1][:count], section_index, scope)
+    if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
+        fresh_cached = [
+            it for it in cached[1] if _normalize_dedup_key(it.question) not in avoid_keys
+        ]
+        if len(fresh_cached) >= min(2, count):
+            return _reshuffle_clone(fresh_cached[:count], section_index, scope)
 
     in_flight = _PREFETCH_TASKS.get(key)
-    if in_flight and not in_flight.done():
+    if in_flight and not in_flight.done() and not avoid_keys:
         try:
             items = await in_flight
             if items:
@@ -572,8 +656,10 @@ async def get_or_generate_mcqs(
         except Exception:
             pass
 
-    items = await asyncio.to_thread(_generate_mcqs_sync, deck, section_index, count, scope)
-    if items:
+    items = await asyncio.to_thread(
+        _generate_mcqs_sync, deck, section_index, count, scope, "", avoid_list
+    )
+    if items and not avoid_list:
         _MCQ_POOL_CACHE[key] = (time.monotonic(), items)
     return _reshuffle_clone(items[:count], section_index, scope)
 
@@ -782,6 +868,7 @@ class SessionQuizTracker:
     passed_sections: set[int] = field(default_factory=set)
     failed_sections: set[int] = field(default_factory=set)
     attempts_by_section: dict[int, list[QuizAttemptLog]] = field(default_factory=dict)
+    asked_questions: list[str] = field(default_factory=list)
     updated_at: float = field(default_factory=time.monotonic)
 
     def start_round(
@@ -797,6 +884,15 @@ class SessionQuizTracker:
             section_index=section_index,
             questions=questions,
         )
+        if scope != "missed":
+            seen = {_normalize_dedup_key(q) for q in self.asked_questions}
+            for item in questions:
+                k = _normalize_dedup_key(item.question)
+                if k and k not in seen:
+                    seen.add(k)
+                    self.asked_questions.append(item.question)
+            if len(self.asked_questions) > 40:
+                self.asked_questions = self.asked_questions[-40:]
         self.active_round = rnd
         self.updated_at = time.monotonic()
         return rnd

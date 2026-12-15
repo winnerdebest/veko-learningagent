@@ -94,7 +94,58 @@ def test_section_quiz_fallback_stays_scoped_to_active_section():
 
     mcqs = _build_local_fallback_mcqs(deck, section_index=1, count=2, scope="section")
     assert len(mcqs) == 2
+    stems = [m.question for m in mcqs]
+    assert len(set(stems)) == 2, f"Expected unique fallback stems, got: {stems}"
     for m in mcqs:
         assert "Krebs" not in m.question
         assert "Glycolysis" in m.question
+
+    # Passing already-asked stems avoids emitting the first stem again
+    mcqs_second = _build_local_fallback_mcqs(
+        deck, section_index=1, count=2, scope="section", avoid_questions=[stems[0]]
+    )
+    assert all(m.question != stems[0] for m in mcqs_second)
+
+
+def test_mcq_model_chain_excludes_retired_gemini_25_models():
+    from app.config import settings
+    from app.services.quiz_engine import _mcq_model_chain
+
+    chain = _mcq_model_chain()
+    assert chain[0] == settings.extraction_model
+    assert "gemini-2.5-flash" not in chain
+    assert "gemini-2.5-flash-lite" not in chain
+
+
+def test_persona_idle_warning_and_read_options_on_request():
+    from app.models import StudyDeck, StudySection
+    from app.personas import build_system_instruction, control_prompt
+
+    warnings = {}
+    for vibe in (TutorVibe.CHILL, TutorVibe.SAVAGE, TutorVibe.BRAINROT):
+        w = control_prompt("idle_warning", SessionMode.STUDY, vibe)
+        assert w and len(w) > 30
+        warnings[vibe] = w
+        w_quiz = control_prompt("idle_warning", SessionMode.STUDY, vibe, has_active_quiz=True)
+        assert w_quiz and "quiz card" in w_quiz.lower()
+
+        quiz_me = control_prompt("quiz_me", SessionMode.STUDY, vibe)
+        assert quiz_me and "if they ask" in quiz_me.lower()
+        assert "never read" not in quiz_me.lower()
+
+    # Each persona has its own distinct warning tone
+    assert len(set(warnings.values())) == 3
+
+    deck = StudyDeck(
+        deck_id="p1",
+        filename="notes.pdf",
+        source_pages=1,
+        title="Test",
+        summary=["s"],
+        sections=[StudySection(title="Part 1", explanation="Intro.")],
+    )
+    sys_prompt = build_system_instruction(deck, TutorVibe.SAVAGE, SessionMode.STUDY)
+    assert "read the options" in sys_prompt.lower()
+    assert "never end a teaching turn in awkward dead silence" in sys_prompt.lower()
+
 
