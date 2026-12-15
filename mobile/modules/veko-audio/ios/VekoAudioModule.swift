@@ -296,19 +296,12 @@ public class VekoAudioModule: Module {
     input.installTap(onBus: 0, bufferSize: 2048, format: inFmt) { [weak self] buffer, _ in
       guard let self = self, self.isStarted, self.sessionGen == gen, !self.muted else { return }
 
-      // iOS Loudspeaker Echo Shield: while Veko is physically playing audio through the iPhone
-      // built-in speaker (plus 300ms room-echo decay), gate upstream mic frames so Gemini Live
-      // never hears its own speaker echo and cuts itself off mid-sentence.
-      // Tapping/holding Veko calls flushPlayback() which resets pendingPlayBuffers=0 immediately.
-      // On AirPods/Headphones/Earpiece, this gate is inactive for full-duplex barge-in.
-      if self.usingLoudspeaker {
-        if self.pendingPlayBuffers > 0 {
-          return
-        }
-        if self.lastPlaybackEndedAt > 0 && (CACurrentMediaTime() - self.lastPlaybackEndedAt) < self.speakerEchoTailSec {
-          return
-        }
-      }
+      // Full-duplex hardware VPIO AEC (matching Android) so the student can interrupt naturally by voice.
+      // We also attach real physical playback state (isPlaying + loudspeaker) so JS can tune any
+      // optional loudspeaker echo handling live over Metro without native rebuilds.
+      let isPhysicallyPlaying =
+        self.pendingPlayBuffers > 0
+        || (self.lastPlaybackEndedAt > 0 && (CACurrentMediaTime() - self.lastPlaybackEndedAt) < self.speakerEchoTailSec)
 
       let ratio = inputRate / inFmt.sampleRate
       let outCap = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
@@ -345,7 +338,12 @@ public class VekoAudioModule: Module {
           self.capturedFirstChunk = true
           self.emitDebug("first_mic frames=\(count) inRate=\(inFmt.sampleRate) ch=\(inFmt.channelCount)")
         }
-        self.sendEvent("onAudioChunk", ["base64": data.base64EncodedString(), "rms": rms])
+        self.sendEvent("onAudioChunk", [
+          "base64": data.base64EncodedString(),
+          "rms": rms,
+          "isPlaying": isPhysicallyPlaying,
+          "loudspeaker": self.usingLoudspeaker,
+        ])
       }
     }
 

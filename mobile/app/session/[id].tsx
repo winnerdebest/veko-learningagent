@@ -58,6 +58,7 @@ import { ActiveQuizCard, QuizCard } from '@/components/session/QuizCard';
 import { SectionRecapContent } from '@/components/session/SectionRecapSheet';
 import { LiveVisual, VisualCard } from '@/components/session/VisualCard';
 import { GroupedCard } from '@/components/ui/GroupedCard';
+import { ConfettiBurst } from '@/components/ui/ConfettiBurst';
 import { ProgressRing } from '@/components/ui/ProgressRing';
 import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
@@ -200,8 +201,9 @@ export default function VoiceSessionScreen() {
   const [statusNote, setStatusNote] = useState('Connecting to Veko...');
   const [muted, setMuted] = useState(false);
   const [speakerOn, setSpeakerOn] = useState(true);
-  const [pttMode, setPttMode] = useState(false);
   const [isHoldingToTalk, setIsHoldingToTalk] = useState(false);
+  const [confettiKey, setConfettiKey] = useState(0);
+  const [chapterToast, setChapterToast] = useState<string | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [captionsOn, setCaptionsOn] = useState(false);
   const [vekoSpeaking, setVekoSpeaking] = useState(false);
@@ -237,10 +239,13 @@ export default function VoiceSessionScreen() {
   const trialNavTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pttReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pttModeRef = useRef<boolean>(false);
+  const suppressAudioTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chapterToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressIncomingAudioRef = useRef<boolean>(false);
   const holdingToTalkRef = useRef<boolean>(false);
   const holdStartedAtRef = useRef<number>(0);
   const mutedBeforeHoldRef = useRef<boolean>(false);
+  const celebratedSectionsRef = useRef<Set<number>>(new Set());
   const reconnectAttemptsRef = useRef<number>(0);
   const hasConnectedOnceRef = useRef<boolean>(false);
   const intentionalCloseRef = useRef<boolean>(false);
@@ -330,11 +335,30 @@ export default function VoiceSessionScreen() {
     }
   }, []);
 
+  const triggerChapterCelebration = useCallback((sectionIdx: number, subtitle?: string) => {
+    if (celebratedSectionsRef.current.has(sectionIdx)) return;
+    celebratedSectionsRef.current.add(sectionIdx);
+    setConfettiKey((k) => k + 1);
+    const label = subtitle ? `Chapter ${sectionIdx} Complete · ${subtitle}` : `Chapter ${sectionIdx} Complete!`;
+    setChapterToast(label);
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    setTimeout(() => {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    }, 180);
+    if (chapterToastTimerRef.current) clearTimeout(chapterToastTimerRef.current);
+    chapterToastTimerRef.current = setTimeout(() => {
+      setChapterToast(null);
+    }, 3600);
+  }, []);
+
   const cleanup = useCallback(async () => {
     if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     if (trialNavTimerRef.current) clearTimeout(trialNavTimerRef.current);
     if (pttReleaseTimerRef.current) clearTimeout(pttReleaseTimerRef.current);
+    if (suppressAudioTimerRef.current) clearTimeout(suppressAudioTimerRef.current);
+    if (chapterToastTimerRef.current) clearTimeout(chapterToastTimerRef.current);
+    suppressIncomingAudioRef.current = false;
     holdingToTalkRef.current = false;
     setIsHoldingToTalk(false);
     try {
@@ -557,9 +581,6 @@ export default function VoiceSessionScreen() {
         });
         VekoAudio.setSpeakerphone(speakerOnRef.current);
         await VekoAudio.start(16000, 24000);
-        if (pttModeRef.current) {
-          VekoAudio.setMuted(true);
-        }
       } catch (err) {
         if (!mounted) return;
         setStatus('error');
@@ -600,6 +621,10 @@ export default function VoiceSessionScreen() {
       ws.onmessage = (event) => {
         if (!mounted) return;
         if (event.data instanceof ArrayBuffer) {
+          // Drop any stale in-flight chunks from a canceled Veko turn while the user is holding to talk or interrupting
+          if (holdingToTalkRef.current || suppressIncomingAudioRef.current) {
+            return;
+          }
           const b64 = uint8ToBase64(new Uint8Array(event.data));
           VekoAudio.playPcmBase64(b64);
           setVekoSpeaking(true);
@@ -626,6 +651,12 @@ export default function VoiceSessionScreen() {
             }
             if (msg.progress) {
               setProgress(msg.progress);
+              // Seed already-completed chapters so confetti only celebrates newly finished chapters
+              (msg.progress.sections || []).forEach((s: { index: number; status: string }) => {
+                if (s.status === 'covered' || s.status === 'mastered') {
+                  celebratedSectionsRef.current.add(s.index);
+                }
+              });
               const cur = msg.progress.current_section || 1;
               activeSectionRef.current = cur;
               setActiveSectionIdx(cur);
@@ -684,7 +715,14 @@ export default function VoiceSessionScreen() {
                 );
               }
             }
-          } else if (msg.type === 'quiz_round_complete' || msg.type === 'quiz_clear') {
+          } else if (msg.type === 'quiz_round_complete') {
+            setQuizCard(null);
+            if (msg.passed) {
+              const secIdx = Number(msg.section_index) || activeSectionRef.current;
+              const pctLabel = typeof msg.pct === 'number' ? `${msg.pct}%` : undefined;
+              triggerChapterCelebration(secIdx, pctLabel);
+            }
+          } else if (msg.type === 'quiz_clear') {
             setQuizCard(null);
           } else if (msg.type === 'usage_warning') {
             if (typeof msg.remaining_seconds === 'number') {
@@ -775,6 +813,9 @@ export default function VoiceSessionScreen() {
             }
             appendTurn(activeSectionRef.current, 'user', msg.text);
           } else if (msg.type === 'turn_complete') {
+            if (!holdingToTalkRef.current) {
+              suppressIncomingAudioRef.current = false;
+            }
             if (pendingVekoTurnRef.current.trim()) {
               const full = pendingVekoTurnRef.current.trim();
               appendTurn(activeSectionRef.current, 'veko', full);
@@ -806,6 +847,9 @@ export default function VoiceSessionScreen() {
             }
           } else if (msg.type === 'interrupted') {
             if (__DEV__) console.log('[VekoVoice] server interrupted');
+            if (!holdingToTalkRef.current) {
+              suppressIncomingAudioRef.current = false;
+            }
             VekoAudio.flushPlayback();
             setVekoSpeaking(false);
             if (pendingVekoTurnRef.current.trim()) {
@@ -814,6 +858,15 @@ export default function VoiceSessionScreen() {
             }
           } else if (msg.type === 'deck_progress' && msg.progress) {
             setProgress(msg.progress);
+            // Celebrate if any section just transitioned to covered/mastered
+            (msg.progress.sections || []).forEach((s: { index: number; status: string }) => {
+              if (
+                (s.status === 'covered' || s.status === 'mastered') &&
+                !celebratedSectionsRef.current.has(s.index)
+              ) {
+                triggerChapterCelebration(s.index);
+              }
+            });
             const nextSec = msg.progress.current_section || 1;
             if (nextSec !== activeSectionRef.current) {
               const prevSec = activeSectionRef.current;
@@ -907,42 +960,15 @@ export default function VoiceSessionScreen() {
       playbackSub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, finalizeSessionEnd, id, markSectionActivity, micLevel, rawTitle, recordQuizAttempt, router, sessionKey, token, vibe]);
+  }, [appendTurn, cleanup, finalizeSessionEnd, id, markSectionActivity, micLevel, rawTitle, recordQuizAttempt, router, sessionKey, token, triggerChapterCelebration, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
-    if (pttModeRef.current) {
-      // Tapping Mic while in Hold-to-Talk mode switches back to open Hands-Free mic
-      pttModeRef.current = false;
-      setPttMode(false);
-      setMuted(false);
-      VekoAudio.setMuted(false);
-      return;
-    }
     setMuted((prev) => {
       const next = !prev;
       VekoAudio.setMuted(next);
       return next;
     });
-  };
-
-  const handleTogglePttMode = () => {
-    Haptics.selectionAsync().catch(() => {});
-    const next = !pttModeRef.current;
-    pttModeRef.current = next;
-    setPttMode(next);
-    if (pttReleaseTimerRef.current) {
-      clearTimeout(pttReleaseTimerRef.current);
-      pttReleaseTimerRef.current = null;
-    }
-    holdingToTalkRef.current = false;
-    setIsHoldingToTalk(false);
-    if (next) {
-      setMuted(false);
-      VekoAudio.setMuted(true);
-    } else {
-      VekoAudio.setMuted(false);
-    }
   };
 
   const handleTalkPressIn = () => {
@@ -951,8 +977,13 @@ export default function VoiceSessionScreen() {
       clearTimeout(pttReleaseTimerRef.current);
       pttReleaseTimerRef.current = null;
     }
+    if (suppressAudioTimerRef.current) {
+      clearTimeout(suppressAudioTimerRef.current);
+      suppressAudioTimerRef.current = null;
+    }
     if (holdingToTalkRef.current) return;
     holdingToTalkRef.current = true;
+    suppressIncomingAudioRef.current = true;
     holdStartedAtRef.current = Date.now();
     mutedBeforeHoldRef.current = muted;
     setIsHoldingToTalk(true);
@@ -970,22 +1001,30 @@ export default function VoiceSessionScreen() {
     const heldMs = Date.now() - holdStartedAtRef.current;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
-    // Quick tap in Hands-Free mode acts as Tap-to-Interrupt and keeps mic open
-    if (!pttModeRef.current && heldMs < 260) {
+    // Quick tap (< 260ms): Tap-to-Interrupt — stop Veko cleanly and keep mic open hands-free
+    if (heldMs < 260) {
       if (mutedBeforeHoldRef.current) {
         VekoAudio.setMuted(true);
       }
       sendEvent({ type: 'interrupt' });
+      // Keep dropping any trailing in-flight packets for 850ms so Render's suppress takes effect
+      suppressAudioTimerRef.current = setTimeout(() => {
+        suppressAudioTimerRef.current = null;
+        if (!holdingToTalkRef.current) {
+          suppressIncomingAudioRef.current = false;
+        }
+      }, 850);
       return;
     }
 
-    // Hold-to-Talk release: keep a 320ms tail so the final syllable isn't clipped, then commit turn
+    // Hold-to-Talk release: keep a 320ms tail so final word isn't clipped, then commit turn & allow reply
     pttReleaseTimerRef.current = setTimeout(() => {
       pttReleaseTimerRef.current = null;
       if (holdingToTalkRef.current) return;
-      if (pttModeRef.current || mutedBeforeHoldRef.current) {
+      if (mutedBeforeHoldRef.current) {
         VekoAudio.setMuted(true);
       }
+      suppressIncomingAudioRef.current = false;
       sendEvent({ type: 'ptt_end' });
     }, 320);
   };
@@ -1475,15 +1514,13 @@ export default function VoiceSessionScreen() {
               },
             ]}
           >
-            <MiniWaveform active={status === 'live' && (!muted && (!pttMode || isHoldingToTalk))} color={colors.accent} />
+            <MiniWaveform active={status === 'live' && (!muted || isHoldingToTalk)} color={colors.accent} />
             <Text style={[styles.liveState, { color: colors.accent }]}>
               {status === 'live'
                 ? isHoldingToTalk
                   ? 'TALKING · LIFT WHEN DONE'
                   : vekoSpeaking
                   ? 'VEKO IS SPEAKING'
-                  : pttMode
-                  ? 'HOLD TO TALK'
                   : muted
                   ? 'MUTED'
                   : 'LISTENING'
@@ -1524,7 +1561,7 @@ export default function VoiceSessionScreen() {
               },
             ]}
           >
-            <MiniWaveform active={status === 'live' && (!muted && (!pttMode || isHoldingToTalk))} color={colors.accent} />
+            <MiniWaveform active={status === 'live' && (!muted || isHoldingToTalk)} color={colors.accent} />
             <Text style={[styles.liveState, { color: colors.accent }]}>
               {status === 'live'
                 ? quotaWrappingUp
@@ -1533,8 +1570,6 @@ export default function VoiceSessionScreen() {
                   ? 'TALKING · LIFT WHEN DONE'
                   : vekoSpeaking
                   ? 'VEKO IS SPEAKING'
-                  : pttMode
-                  ? 'HOLD TO TALK'
                   : muted
                   ? 'MUTED'
                   : 'LISTENING'
@@ -1565,9 +1600,7 @@ export default function VoiceSessionScreen() {
                 {activeSection?.title || rawTitle || 'Live Study Session'}
               </Text>
               <Text style={[styles.topicHint, { color: colors.inkTertiary }]}>
-                {pttMode
-                  ? 'Press and hold below (or Veko) while talking, then release.'
-                  : 'Talk naturally — tap or hold Veko anytime to interrupt.'}
+                Speak naturally anytime — or press & hold below to cut in immediately.
               </Text>
             </View>
           ) : null}
@@ -1683,21 +1716,6 @@ export default function VoiceSessionScreen() {
           style={styles.quickScroll}
         >
           <Pressable
-            onPress={handleTogglePttMode}
-            style={[
-              styles.quickPill,
-              {
-                backgroundColor: pttMode ? colors.accentSoft : colors.surface,
-                borderColor: pttMode ? colors.accent : colors.border,
-              },
-            ]}
-          >
-            <Mic size={13} color={colors.accent} strokeWidth={2.1} />
-            <Text style={[styles.quickText, { color: pttMode ? colors.accent : colors.ink }]}>
-              {pttMode ? 'Hold-to-Talk On' : 'Hold to Talk'}
-            </Text>
-          </Pressable>
-          <Pressable
             onPress={() => handleControl('simpler')}
             style={[styles.quickPill, { backgroundColor: colors.surface, borderColor: colors.border }]}
           >
@@ -1735,8 +1753,8 @@ export default function VoiceSessionScreen() {
         </ScrollView>
       ) : null}
 
-      {/* Dedicated Hold-to-Talk Bar when Hold-to-Talk mode is active */}
-      {status === 'live' && pttMode && !quotaWrappingUp ? (
+      {/* Always-Ready Direct Hold-to-Talk / Interrupt Bar (outside ScrollView so holds never cancel) */}
+      {status === 'live' && !quotaWrappingUp && !(isCompactScreen && (quizCard || visual)) ? (
         <View style={styles.pttBarWrap}>
           <Pressable
             onPressIn={handleTalkPressIn}
@@ -1744,23 +1762,38 @@ export default function VoiceSessionScreen() {
             style={[
               styles.pttBarBtn,
               {
-                backgroundColor: isHoldingToTalk ? colors.accent : colors.surface,
-                borderColor: isHoldingToTalk ? colors.accent : colors.borderStrong,
+                backgroundColor: isHoldingToTalk
+                  ? colors.accent
+                  : vekoSpeaking
+                  ? colors.accentSoft
+                  : colors.surface,
+                borderColor:
+                  isHoldingToTalk || vekoSpeaking ? colors.accent : colors.borderStrong,
               },
             ]}
           >
             <Mic
-              size={18}
+              size={17}
               color={isHoldingToTalk ? colors.accentInk : colors.accent}
               strokeWidth={2.2}
             />
             <Text
               style={[
                 styles.pttBarText,
-                { color: isHoldingToTalk ? colors.accentInk : colors.ink },
+                {
+                  color: isHoldingToTalk
+                    ? colors.accentInk
+                    : vekoSpeaking
+                    ? colors.accent
+                    : colors.ink,
+                },
               ]}
             >
-              {isHoldingToTalk ? 'Listening… Lift Finger When Done' : 'Hold to Talk (Interrupt Veko)'}
+              {isHoldingToTalk
+                ? 'Listening… Lift Finger When Done'
+                : vekoSpeaking
+                ? 'Hold to Interrupt & Talk'
+                : 'Hold to Talk · or Speak Naturally'}
             </Text>
           </Pressable>
         </View>
@@ -1832,6 +1865,24 @@ export default function VoiceSessionScreen() {
           <Text style={[styles.dockLabel, { color: colors.inkSecondary }]}>Sections</Text>
         </View>
       </View>
+
+      {/* Chapter Completion Celebration Toast & 60fps Confetti */}
+      {chapterToast ? (
+        <Animated.View
+          entering={FadeInUp.duration(240)}
+          pointerEvents="none"
+          style={[
+            styles.chapterToastPill,
+            { backgroundColor: colors.accent, shadowColor: colors.accent },
+          ]}
+        >
+          <Check size={15} color={colors.accentInk} strokeWidth={3} />
+          <Text style={[styles.chapterToastText, { color: colors.accentInk }]}>
+            {chapterToast}
+          </Text>
+        </Animated.View>
+      ) : null}
+      <ConfettiBurst triggerKey={confettiKey} />
 
       {/* Sections Jump Sheet */}
       <Modal
@@ -2400,6 +2451,27 @@ const styles = StyleSheet.create({
     fontSize: 14.5,
     fontWeight: '700',
     letterSpacing: -0.2,
+  },
+  chapterToastPill: {
+    position: 'absolute',
+    top: 64,
+    alignSelf: 'center',
+    zIndex: 100,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: RADII.pill,
+    shadowOpacity: 0.28,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 6,
+  },
+  chapterToastText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    letterSpacing: -0.15,
   },
   callDock: {
     flexDirection: 'row',

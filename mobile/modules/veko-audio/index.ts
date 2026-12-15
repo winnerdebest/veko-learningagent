@@ -3,6 +3,8 @@ import { requireOptionalNativeModule, EventSubscription } from 'expo-modules-cor
 export interface AudioChunkEvent {
   base64: string;
   rms: number;
+  isPlaying?: boolean;
+  loudspeaker?: boolean;
 }
 
 export interface AudioDebugEvent {

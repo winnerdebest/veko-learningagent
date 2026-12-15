@@ -202,10 +202,18 @@ def _extract_section_notes(deck: StudyDeck, section_index: int) -> str:
                     matched.append(f"--- Page {chunk.strip()}")
         if matched:
             parts.append("Notes excerpt:\n" + "\n\n".join(matched)[:7000])
-    elif raw:
+    elif raw and len(deck.sections) <= 1:
         parts.append("Notes excerpt:\n" + raw[:6000])
 
     return "\n\n".join(parts)
+
+
+def _section_keyword_set(deck: StudyDeck, section_index: int) -> set[str]:
+    if not deck.sections or section_index < 1 or section_index > len(deck.sections):
+        return set()
+    sec = deck.sections[section_index - 1]
+    blob = " ".join([sec.title or "", sec.explanation or "", *(sec.key_points or [])]).lower()
+    return {w for w in re.findall(r"[a-z]{4,}", blob)}
 
 
 def _build_local_fallback_mcqs(
@@ -220,10 +228,51 @@ def _build_local_fallback_mcqs(
     prefix = f"s{section_index}" if scope == "section" else "exam"
     shuffler = rng if rng is not None else random.Random()
 
+    # 0. For section-scoped quizzes, prioritize the active section's own key points FIRST
+    #    so we never leak later chapters' questions into Section 1.
+    sec_keywords = _section_keyword_set(deck, section_index) if scope == "section" else set()
+    if scope == "section" and deck.sections and 1 <= section_index <= len(deck.sections):
+        sec = deck.sections[section_index - 1]
+        points = [p.strip() for p in (sec.key_points or []) if p.strip()]
+        if not points and sec.explanation.strip():
+            points = [sec.explanation.strip()]
+        all_other_points = [
+            p.strip()
+            for s in deck.sections
+            if s.title != sec.title
+            for p in (s.key_points or ([s.explanation] if s.explanation else []))
+            if p.strip()
+        ]
+        generic = [
+            "This concept is completely unrelated to this section's core argument.",
+            "The material explicitly rules this out as a common misconception.",
+            "This only occurs under the opposite condition from the notes.",
+        ]
+        for idx, pt in enumerate(points, start=1):
+            if len(items) >= count:
+                break
+            shuffler.shuffle(all_other_points)
+            mcq = build_shuffled_mcq(
+                question_id=f"{prefix}_kp{idx}",
+                section_index=section_index,
+                question=f"Which takeaway accurately reflects '{sec.title}'?",
+                correct_answer=pt,
+                distractors=(all_other_points + generic)[:3],
+                explanation=pt,
+                rng=shuffler,
+            )
+            if mcq:
+                items.append(mcq)
+
     # 1. Reuse any deck.questions that already carry 4 options (re-shuffling in code!)
+    #    When scope=='section', only pick questions whose topic/stem overlaps this section's vocabulary.
     for idx, q in enumerate(deck.questions, start=1):
         if len(items) >= count:
             break
+        if sec_keywords:
+            q_words = set(re.findall(r"[a-z]{4,}", f"{q.topic} {q.question}".lower()))
+            if not (q_words & sec_keywords):
+                continue
         if len(q.options) >= 4 and q.correct_index is not None and 0 <= q.correct_index < len(q.options):
             correct = q.options[q.correct_index]
             others = [o for i, o in enumerate(q.options) if i != q.correct_index][:3]
@@ -331,10 +380,19 @@ def _generate_mcqs_sync(
     section_index: int,
     count: int,
     scope: str,
+    taught_transcript: str = "",
 ) -> list[MCQItem]:
-    """Generate validated, Python-shuffled MCQs grounded strictly in the student's notes."""
+    """Generate validated, Python-shuffled MCQs grounded strictly in what was taught & the notes."""
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
         return _build_local_fallback_mcqs(deck, section_index, count, scope)
+
+    clean_taught = (taught_transcript or "").strip()
+    use_taught_grounding = scope == "section" and len(clean_taught) >= 120
+    if use_taught_grounding and len(clean_taught) < 480:
+        # Don't force 4-5 questions out of a brief explanation (prevents pulling untaught topics)
+        count = min(count, 2)
+    elif use_taught_grounding and len(clean_taught) < 900:
+        count = min(count, 3)
 
     if scope == "section":
         sec = (
@@ -344,10 +402,29 @@ def _generate_mcqs_sync(
         )
         sec_title = sec.title if sec else f"Section {section_index}"
         material_block = _extract_section_notes(deck, section_index)
-        scope_directive = (
-            f"Create EXACTLY {count} multiple-choice exam questions strictly about Section {section_index}: "
-            f'"{sec_title}" from "{deck.title}".'
-        )
+        if use_taught_grounding:
+            scope_directive = (
+                f"Create EXACTLY {count} multiple-choice check questions strictly testing ONLY the concepts "
+                f"that Veko ACTUALLY taught out loud in the transcript below for Section {section_index}: "
+                f'"{sec_title}" from "{deck.title}".'
+            )
+            taught_block = (
+                "\nWHAT VEKO ACTUALLY TAUGHT OUT LOUD IN THIS SESSION (STRICT BOUNDARY — ONLY QUIZ THIS):\n"
+                f"{clean_taught[-5000:]}\n"
+            )
+            taught_rule = (
+                "- UNBREAKABLE RULE: ONLY ask about concepts, definitions, mechanisms, or examples that Veko "
+                "ACTUALLY explained in 'WHAT VEKO ACTUALLY TAUGHT OUT LOUD IN THIS SESSION' below. "
+                "NEVER ask about any subtopic, term, formula, or later page from STUDENT MATERIAL that Veko "
+                "has NOT yet explained to the student! Use STUDENT MATERIAL solely to verify factual accuracy.\n"
+            )
+        else:
+            scope_directive = (
+                f"Create EXACTLY {count} multiple-choice exam questions strictly about Section {section_index}: "
+                f'"{sec_title}" from "{deck.title}".'
+            )
+            taught_block = ""
+            taught_rule = ""
     else:
         outline = "\n".join(
             f"{i}. {s.title}: {s.explanation}" for i, s in enumerate(deck.sections, start=1)
@@ -364,23 +441,30 @@ def _generate_mcqs_sync(
             f'Create EXACTLY {count} multiple-choice exam questions spanning the full deck "{deck.title}", '
             "ordered from easier recall to deeper applied exam scenarios."
         )
+        taught_block = ""
+        taught_rule = ""
 
     prompt = f"""{scope_directive}
 
 STRICT RULES:
-- Every question and correct_answer MUST be 100% faithful to the student's notes below. Never invent facts not in the notes.
+{taught_rule}- Every question and correct_answer MUST be 100% faithful to the student's notes below. Never invent facts not in the notes.
 - Each question needs 1 unambiguous correct_answer and 3 plausible distractors (wrong answers a student might confuse it with).
 - Keep each option concise (under ~16 words) so it fits cleanly on a mobile tap card.
 - Do NOT put option letters (A, B, C, D) inside the question stem or option texts.
 - Never write "All of the above" or "None of the above".
 - Mix direct recall and short applied exam scenarios.
-
-STUDENT MATERIAL:
+{taught_block}
+STUDENT MATERIAL (FACT-CHECK REFERENCE):
 {material_block}
 """
 
     client = genai.Client(api_key=settings.gemini_api_key)
-    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    # Prefer flash-lite first when generating live from taught transcript so cards appear snappily (~1s)
+    models_to_try = (
+        ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+        if use_taught_grounding
+        else ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    )
     prefix = f"s{section_index}" if scope == "section" else "exam"
     batch_tag = uuid.uuid4().hex[:4]
 
@@ -448,13 +532,30 @@ async def get_or_generate_mcqs(
     deck: StudyDeck,
     section_index: int,
     scope: str = "section",
+    taught_transcript: str = "",
 ) -> list[MCQItem]:
-    """Return validated, freshly-shuffled MCQs for a section or full deck."""
+    """Return validated, freshly-shuffled MCQs grounded in what Veko taught (or section notes)."""
     count = (
         compute_section_round_size(deck, section_index)
         if scope == "section"
         else compute_deck_round_size(deck)
     )
+    clean_taught = (taught_transcript or "").strip()
+
+    # When Veko has actively taught this section in the live session, bypass the blind pre-session
+    # cache and generate fresh MCQs strictly scoped to what Veko actually explained out loud.
+    if scope == "section" and len(clean_taught) >= 120:
+        items = await asyncio.to_thread(
+            _generate_mcqs_sync,
+            deck,
+            section_index,
+            count,
+            scope,
+            clean_taught,
+        )
+        if items:
+            return _reshuffle_clone(items[:count], section_index, scope)
+
     key = (deck.deck_id, section_index if scope == "section" else 0, scope)
     now = time.monotonic()
 

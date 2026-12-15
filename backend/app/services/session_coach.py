@@ -17,26 +17,26 @@ logger = logging.getLogger("veko")
 class _CoachSummaryPayload(BaseModel):
     overview: str = Field(
         ...,
-        description="A crisp 2-sentence overview strictly about how the student handled THIS specific section.",
+        description="ONE crisp, human sentence (<= 22 words) summarizing how the student handled THIS section.",
     )
     what_went_right: list[str] = Field(
         default_factory=list,
-        description="2-4 specific concepts, answers, or moments the student got right in this section.",
+        description="1-2 ultra-concise phrases (<= 14 words each) naming specific concepts the student got right.",
     )
     what_went_wrong: list[str] = Field(
         default_factory=list,
-        description="2-4 specific mistakes, wrong guesses, or gaps in this section.",
+        description="1-2 ultra-concise phrases (<= 14 words each) naming specific mistakes or gaps in this section.",
     )
     patterns_noticed: list[str] = Field(
         default_factory=list,
         description=(
-            "1-3 candid, helpful behavioral/study-habit observations noticed from the conversation "
-            "(e.g. getting distracted, rushing answers, hesitating on definitions, clicking fast with analogies)."
+            "1 sharp, candid study-habit observation (<= 16 words) noticed from the conversation "
+            "(e.g. rushing guesses, hesitating on definitions, clicking fast with analogies)."
         ),
     )
     focus_next: list[str] = Field(
         default_factory=list,
-        description="2-3 concrete, high-yield things to focus on next for THIS exact section.",
+        description="1 concrete, high-yield next action (<= 15 words) to lock in THIS section.",
     )
 
 
@@ -116,7 +116,9 @@ CRITICAL RULES:
 - Do NOT repeat everything Veko said. Give a sharp, honest, human coaching analysis.
 - Be specific about what the student actually got RIGHT and what they actually got WRONG or struggled with (use both the quiz card log and spoken transcript).
 - In `patterns_noticed`, call out real study habits/behaviors you observed (for example: rushing guesses in <3s, hesitating long on definitions, tapping wrong distractors, sounding distracted, or clicking fast with analogies). Keep it honest, constructive, and human.
-- Keep each bullet short (1 sentence max).
+- Keep it SCANNABLE and punchy — NO walls of text and NO repeating the same point across multiple sections!
+- Max 14 words per bullet, max 2 items in `what_went_right`, max 2 in `what_went_wrong`, max 1 in `patterns_noticed`, max 1 in `focus_next`.
+- `overview` must be ONE crisp sentence (<= 22 words).
 - Tutor vibe during this session was: {vibe}.
 
 SECTION REFERENCE NOTES:

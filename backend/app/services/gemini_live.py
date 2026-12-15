@@ -652,6 +652,17 @@ async def run_voice_quiz_session(
                 turn_complete=True,
             )
 
+    def _get_section_taught_transcript(sec_idx: int) -> str:
+        """Collect everything Veko has actually spoken/taught so far in this section."""
+        veko_parts = [
+            t.text.strip()
+            for t in section_transcripts.get(sec_idx, [])
+            if t.role == "veko" and t.text.strip()
+        ]
+        if sec_idx == active_section_idx and pending_veko_tx.strip():
+            veko_parts.append(pending_veko_tx.strip())
+        return "\n".join(veko_parts)
+
     async def _start_round_for_scope(scope: str) -> tuple[dict, bool]:
         """Build a validated backend round for 'section', 'deck', or 'missed'."""
         norm_scope = scope if scope in ("section", "deck", "missed") else "section"
@@ -676,7 +687,13 @@ async def run_voice_quiz_session(
                 )
             norm_scope = "section"
 
-        items = await get_or_generate_mcqs(deck, active_section_idx, scope=norm_scope)
+        taught_tx = _get_section_taught_transcript(active_section_idx) if norm_scope == "section" else ""
+        items = await get_or_generate_mcqs(
+            deck,
+            active_section_idx,
+            scope=norm_scope,
+            taught_transcript=taught_tx,
+        )
         if not items:
             return ({"status": "error", "message": "Could not build quiz questions for this section."}, False)
         rnd = tracker.start_round(
@@ -852,7 +869,12 @@ async def run_voice_quiz_session(
                         if payload:
                             await _safe_send_json(websocket, payload)
                         continue
-                    items = await get_or_generate_mcqs(deck, active_section_idx, scope="section")
+                    items = await get_or_generate_mcqs(
+                        deck,
+                        active_section_idx,
+                        scope="section",
+                        taught_transcript=_get_section_taught_transcript(active_section_idx),
+                    )
                     if items:
                         rnd = tracker.start_round(
                             scope="section",
