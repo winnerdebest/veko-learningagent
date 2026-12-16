@@ -565,12 +565,21 @@ async def run_voice_quiz_session(
 
     idle_task: list[asyncio.Task | None] = [None]
     idle_stage = 0  # 0 = active, 1 = check-in sent, 2 = end-call warning sent, 3 = goodbye sent
+    quiz_advance_task: list[asyncio.Task | None] = [None]
+    mic_pause_until = 0.0
+    last_user_speech_at = 0.0
 
     def cancel_idle_timer() -> None:
         t = idle_task[0]
         if t and not t.done():
             t.cancel()
         idle_task[0] = None
+
+    def cancel_quiz_advance_watchdog() -> None:
+        t = quiz_advance_task[0]
+        if t and not t.done() and t is not asyncio.current_task():
+            t.cancel()
+        quiz_advance_task[0] = None
 
     def reset_idle() -> None:
         nonlocal idle_stage
@@ -657,6 +666,128 @@ async def run_voice_quiz_session(
                 turn_complete=True,
             )
 
+    async def _advance_pending_quiz_round(*, reason: str = "turn_complete") -> bool:
+        """Idempotently advance a graded quiz card once Veko finishes (or recovers from an interrupt)."""
+        nonlocal reaction_seen
+        cancel_quiz_advance_watchdog()
+        rnd = tracker.active_round
+        if rnd is None or not rnd.pending_advance:
+            return False
+        reaction_seen = False
+        action, next_q = rnd.advance_on_turn_complete()
+        if reason != "turn_complete":
+            logger.info(
+                "Recovered pending quiz advance via %s (round=%s action=%s)",
+                reason,
+                rnd.round_id,
+                action,
+            )
+        if action == "next" and next_q is not None:
+            payload = rnd.card_payload(next_q)
+            if payload:
+                await _safe_send_json(websocket, payload)
+            await send_text_turn(
+                f"(Question {rnd.current_index + 1} of {rnd.total} is now on the student's screen: "
+                f'"{next_q.question}". '
+                f"[Options on card: {_format_match_map(next_q.options)}] "
+                "By default, ask ONLY this question naturally in character and point them to the card "
+                "(do NOT auto-read A, B, C, or D — only read the options aloud if the student asks), then stop talking and wait.)"
+            )
+            return True
+        if action == "finished":
+            scope = rnd.scope
+            sec_idx = rnd.section_index or active_section_idx
+            passed, correct, total, missed = tracker.finalize_active_round()
+            pct = round((correct / total) * 100) if total else 0
+            await _safe_send_json(
+                websocket,
+                {
+                    "type": "quiz_round_complete",
+                    "scope": scope,
+                    "section_index": sec_idx,
+                    "correct": correct,
+                    "total": total,
+                    "pct": pct,
+                    "passed": passed,
+                },
+            )
+            if scope in ("section", "missed") and passed:
+                mark_status = "mastered" if pct >= 85 else "covered"
+                next_sec = (
+                    sec_idx + 1
+                    if deck.sections and sec_idx < len(deck.sections)
+                    else sec_idx
+                )
+                await send_text_turn(
+                    f"(Quiz round COMPLETE — PASSED with {correct}/{total} ({pct}% >= 60%). "
+                    f"React briefly in character, call update_study_progress with "
+                    f"mark_section_index={sec_idx}, mark_status='{mark_status}', "
+                    f"current_section_index={next_sec}, and ask if they're ready to move on.)"
+                )
+            elif scope in ("section", "missed"):
+                missed_notes = "; ".join(
+                    f"{m.question} -> {m.correct_text}" for m in missed
+                )
+                await send_text_turn(
+                    f"(Quiz round COMPLETE — NOT PASSED ({correct}/{total}, {pct}% < 60%). "
+                    "Do NOT call update_study_progress. React briefly in character, "
+                    f"re-explain these missed points from a totally fresh angle ({missed_notes}), "
+                    "and once they follow, call start_quiz_round(scope='missed') to re-quiz ONLY the missed questions.)"
+                )
+            else:
+                missed_notes = "; ".join(m.question for m in missed[:3]) or "none"
+                await send_text_turn(
+                    f"(Full-deck exam quiz COMPLETE: {correct}/{total} ({pct}%). "
+                    f"Give a punchy in-character verdict, call out weak spots ({missed_notes}), "
+                    "and ask which section they want to tighten up next.)"
+                )
+            return True
+        return False
+
+    def _schedule_quiz_advance_watchdog(
+        round_id: str,
+        question_id: str,
+        *,
+        delay_sec: float = 4.5,
+        reason: str = "watchdog",
+    ) -> None:
+        """Safety net: if Gemini drops turn_complete after an interrupt/tap, advance once both sides are quiet."""
+        cancel_quiz_advance_watchdog()
+
+        async def _watch() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                for _ in range(8):
+                    if client_closed.is_set() or quota_ending or ai_ending or active_session[0] is None:
+                        return
+                    rnd = tracker.active_round
+                    cur = rnd.current_question if rnd else None
+                    if (
+                        rnd is None
+                        or rnd.round_id != round_id
+                        or not rnd.pending_advance
+                        or cur is None
+                        or cur.question_id != question_id
+                    ):
+                        return
+                    # Never interrupt Veko while explaining or the student while asking a follow-up
+                    if (
+                        is_veko_speaking
+                        or tool_in_flight
+                        or ptt_active
+                        or (last_user_speech_at > 0 and (time.monotonic() - last_user_speech_at) < 2.5)
+                    ):
+                        await asyncio.sleep(2.0)
+                        continue
+                    await _advance_pending_quiz_round(reason=reason)
+                    return
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("Quiz advance watchdog error: %s", exc)
+
+        quiz_advance_task[0] = asyncio.create_task(_watch())
+
     def _get_section_taught_transcript(sec_idx: int) -> str:
         """Collect everything Veko has actually spoken/taught so far in this section."""
         veko_parts = [
@@ -726,6 +857,7 @@ async def run_voice_quiz_session(
         nonlocal active_section_idx, verdict_sent_at, reaction_seen, client_explicit_end, skip_feedback_requested
         nonlocal last_user_quiz_request_at, greeting_done, mic_ready_at, last_interrupted_at
         nonlocal interrupted_since_last_complete, is_veko_speaking, ptt_active, suppress_veko_turn
+        nonlocal mic_pause_until, last_user_speech_at
         try:
             while not client_closed.is_set():
                 message = await websocket.receive()
@@ -742,7 +874,15 @@ async def run_voice_quiz_session(
                     mic_unlocked = (greeting_done and now >= mic_ready_at) or (
                         greeting_started_at > 0 and now >= greeting_started_at + 16.0
                     )
-                    if sess is not None and not tool_in_flight and mic_unlocked and not quota_ending and not ai_ending:
+                    tap_shield_clear = ptt_active or now >= mic_pause_until
+                    if (
+                        sess is not None
+                        and not tool_in_flight
+                        and mic_unlocked
+                        and tap_shield_clear
+                        and not quota_ending
+                        and not ai_ending
+                    ):
                         await sess.send_realtime_input(
                             audio=types.Blob(
                                 data=audio_bytes,
@@ -770,6 +910,8 @@ async def run_voice_quiz_session(
                     ptt_active = True
                     greeting_done = True
                     mic_ready_at = 0.0
+                    mic_pause_until = 0.0
+                    last_user_speech_at = time.monotonic()
                     if is_veko_speaking:
                         suppress_veko_turn = True
                     is_veko_speaking = False
@@ -782,6 +924,7 @@ async def run_voice_quiz_session(
                     reset_idle()
                     ptt_active = False
                     suppress_veko_turn = False
+                    last_user_speech_at = time.monotonic()
                     # Stream 1.15s of digital silence (16kHz Int16 = 32KB/s) so Gemini's
                     # 1050ms automatic VAD cleanly commits end-of-speech right when the finger lifts.
                     if sess is not None and not tool_in_flight and not quota_ending and not ai_ending:
@@ -805,6 +948,8 @@ async def run_voice_quiz_session(
                     ptt_active = False
                     greeting_done = True
                     mic_ready_at = 0.0
+                    mic_pause_until = 0.0
+                    last_user_speech_at = time.monotonic()
                     if is_veko_speaking:
                         suppress_veko_turn = True
                     is_veko_speaking = False
@@ -864,7 +1009,16 @@ async def run_voice_quiz_session(
                         )
                     verdict_sent_at = time.monotonic()
                     reaction_seen = False
+                    # Brief 450ms shield so tap sound / realtime PCM stream doesn't collide with verdict_prompt
+                    if not ptt_active:
+                        mic_pause_until = time.monotonic() + 0.45
                     await send_text_turn(verdict_prompt)
+                    _schedule_quiz_advance_watchdog(
+                        rnd.round_id,
+                        attempt.question_id,
+                        delay_sec=4.5,
+                        reason="tap_watchdog",
+                    )
                     continue
 
                 if event_type in ("quiz_me", "quiz_now"):
@@ -929,11 +1083,19 @@ async def run_voice_quiz_session(
                             )
                             verdict_sent_at = time.monotonic()
                             reaction_seen = False
+                            if not ptt_active:
+                                mic_pause_until = time.monotonic() + 0.45
                             await send_text_turn(
                                 f"(The student skipped Question {reveal['question_number']} of {reveal['total_in_round']}. "
                                 f"The correct answer is {attempt.correct_answer}. Why: {reveal['explanation']} "
                                 "Do NOT call record_answer and do NOT ask the next question yet. "
                                 "Give the right answer in 1 brief sentence in character, then stop talking.)"
+                            )
+                            _schedule_quiz_advance_watchdog(
+                                rnd.round_id,
+                                attempt.question_id,
+                                delay_sec=4.5,
+                                reason="skip_watchdog",
                             )
                             continue
                     await send_text_turn(control_prompt("skip", SessionMode.STUDY, vibe) or "")
@@ -944,6 +1106,7 @@ async def run_voice_quiz_session(
                     idx = int(event.get("section_index", 1))
                     # Clear any active section quiz when student explicitly switches chapters
                     if tracker.active_round and tracker.active_round.scope != "deck":
+                        cancel_quiz_advance_watchdog()
                         tracker.active_round = None
                         await _safe_send_json(websocket, {"type": "quiz_clear"})
                     _transition_section(idx)
@@ -1442,6 +1605,12 @@ async def run_voice_quiz_session(
                                                     )
                                                     verdict_sent_at = time.monotonic()
                                                     reaction_seen = False
+                                                    _schedule_quiz_advance_watchdog(
+                                                        rnd.round_id,
+                                                        attempt.question_id,
+                                                        delay_sec=5.0,
+                                                        reason="voice_watchdog",
+                                                    )
                                                     fn_responses.append(
                                                         types.FunctionResponse(
                                                             id=fc.id,
@@ -1663,6 +1832,7 @@ async def run_voice_quiz_session(
                                             ai_end_bye_sent = True
                                             ai_end_bye_audio_seen = False
                                             cancel_idle_timer()
+                                            cancel_quiz_advance_watchdog()
                                             if tracker.active_round:
                                                 tracker.active_round = None
                                                 await _safe_send_json(websocket, {"type": "quiz_clear"})
@@ -1704,9 +1874,27 @@ async def run_voice_quiz_session(
                                 _flush_veko_tx(active_section_idx)
                                 reset_idle()
                                 await _safe_send_json(websocket, {"type": "interrupted"})
+                                # Gemini Live often skips turn_complete after an interrupted turn.
+                                # Restart the idle check-in timer so a false interrupt never leaves Veko dead silent,
+                                # and arm a gentle 2.5s recovery for any graded quiz card waiting to advance.
+                                if not quota_ending and not ai_ending and idle_stage < 3:
+                                    idle_task[0] = asyncio.create_task(_idle_timeout(18.0))
+                                rnd_int = tracker.active_round
+                                if (
+                                    rnd_int
+                                    and rnd_int.pending_advance
+                                    and rnd_int.current_question is not None
+                                ):
+                                    _schedule_quiz_advance_watchdog(
+                                        rnd_int.round_id,
+                                        rnd_int.current_question.question_id,
+                                        delay_sec=2.5,
+                                        reason="interrupted_recovery",
+                                    )
 
                             input_tx = getattr(server_content, "input_transcription", None)
                             if input_tx and getattr(input_tx, "text", None):
+                                last_user_speech_at = time.monotonic()
                                 _flush_veko_tx(active_section_idx)
                                 _append_section_turn(active_section_idx, "user", input_tx.text)
                                 if _text_requests_quiz(input_tx.text):
@@ -1829,67 +2017,7 @@ async def run_voice_quiz_session(
                                     and rnd.pending_advance
                                     and (reaction_seen or (time.monotonic() - verdict_sent_at) >= 1.5)
                                 ):
-                                    reaction_seen = False
-                                    action, next_q = rnd.advance_on_turn_complete()
-                                    if action == "next" and next_q is not None:
-                                        payload = rnd.card_payload(next_q)
-                                        if payload:
-                                            await _safe_send_json(websocket, payload)
-                                        await send_text_turn(
-                                            f"(Question {rnd.current_index + 1} of {rnd.total} is now on the student's screen: "
-                                            f'"{next_q.question}". '
-                                            f"[Options on card: {_format_match_map(next_q.options)}] "
-                                            "By default, ask ONLY this question naturally in character and point them to the card "
-                                            "(do NOT auto-read A, B, C, or D — only read the options aloud if the student asks), then stop talking and wait.)"
-                                        )
-                                        continue
-                                    if action == "finished":
-                                        scope = rnd.scope
-                                        sec_idx = rnd.section_index or active_section_idx
-                                        passed, correct, total, missed = tracker.finalize_active_round()
-                                        pct = round((correct / total) * 100) if total else 0
-                                        await _safe_send_json(
-                                            websocket,
-                                            {
-                                                "type": "quiz_round_complete",
-                                                "scope": scope,
-                                                "section_index": sec_idx,
-                                                "correct": correct,
-                                                "total": total,
-                                                "pct": pct,
-                                                "passed": passed,
-                                            },
-                                        )
-                                        if scope in ("section", "missed") and passed:
-                                            mark_status = "mastered" if pct >= 85 else "covered"
-                                            next_sec = (
-                                                sec_idx + 1
-                                                if deck.sections and sec_idx < len(deck.sections)
-                                                else sec_idx
-                                            )
-                                            await send_text_turn(
-                                                f"(Quiz round COMPLETE — PASSED with {correct}/{total} ({pct}% >= 60%). "
-                                                f"React briefly in character, call update_study_progress with "
-                                                f"mark_section_index={sec_idx}, mark_status='{mark_status}', "
-                                                f"current_section_index={next_sec}, and ask if they're ready to move on.)"
-                                            )
-                                        elif scope in ("section", "missed"):
-                                            missed_notes = "; ".join(
-                                                f"{m.question} -> {m.correct_text}" for m in missed
-                                            )
-                                            await send_text_turn(
-                                                f"(Quiz round COMPLETE — NOT PASSED ({correct}/{total}, {pct}% < 60%). "
-                                                "Do NOT call update_study_progress. React briefly in character, "
-                                                f"re-explain these missed points from a totally fresh angle ({missed_notes}), "
-                                                "and once they follow, call start_quiz_round(scope='missed') to re-quiz ONLY the missed questions.)"
-                                            )
-                                        else:
-                                            missed_notes = "; ".join(m.question for m in missed[:3]) or "none"
-                                            await send_text_turn(
-                                                f"(Full-deck exam quiz COMPLETE: {correct}/{total} ({pct}%). "
-                                                f"Give a punchy in-character verdict, call out weak spots ({missed_notes}), "
-                                                "and ask which section they want to tighten up next.)"
-                                            )
+                                    if await _advance_pending_quiz_round(reason="turn_complete"):
                                         continue
 
                                 wait_sec = 14.0 if idle_stage == 0 else (14.0 if idle_stage == 1 else 12.0)
@@ -1974,6 +2102,7 @@ async def run_voice_quiz_session(
             _schedule_bg_section_review(sec_k, require_session_min=True)
 
         cancel_idle_timer()
+        cancel_quiz_advance_watchdog()
         qt = quota_close_task[0]
         if qt and not qt.done():
             qt.cancel()

@@ -149,3 +149,25 @@ def test_persona_idle_warning_and_read_options_on_request():
     assert "never end a teaching turn in awkward dead silence" in sys_prompt.lower()
 
 
+def test_quiz_advance_is_strictly_idempotent_on_double_call():
+    from app.services.quiz_engine import MCQItem, SessionQuizTracker
+
+    q1 = MCQItem("q1", 1, "Q1?", ["A", "B", "C", "D"], 0, "A is right")
+    q2 = MCQItem("q2", 1, "Q2?", ["W", "X", "Y", "Z"], 1, "X is right")
+    tracker = SessionQuizTracker()
+    rnd = tracker.start_round(scope="section", section_index=1, questions=[q1, q2])
+    rnd.mark_card_shown("q1")
+
+    graded = rnd.grade("q1", 2, via="tap")  # wrong answer
+    assert graded is not None
+    assert rnd.pending_advance is True
+
+    # First advance moves to Q2; a concurrent second advance must be a safe noop
+    act1, next1 = rnd.advance_on_turn_complete()
+    act2, next2 = rnd.advance_on_turn_complete()
+    assert act1 == "next" and next1 is not None and next1.question_id == "q2"
+    assert act2 == "noop" and next2 is None
+    assert rnd.current_index == 1
+
+
+
