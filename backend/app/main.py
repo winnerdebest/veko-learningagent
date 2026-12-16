@@ -575,17 +575,26 @@ IMAGE_EXT_MIME = {
 }
 
 
+def _build_and_upload_stored_file(file_key: str, file_bytes_or_fn, file_mime: str) -> None:
+    try:
+        raw = file_bytes_or_fn() if callable(file_bytes_or_fn) else file_bytes_or_fn
+        if raw:
+            deck_store.upload_stored_file(file_key, raw, file_mime)
+    except Exception as exc:
+        logger.warning("Background stored-file build/upload failed for %s: %s", file_key, exc)
+
+
 def _schedule_file_upload(
     background_tasks: BackgroundTasks,
     saved_deck: StudyDeck,
-    file_bytes: bytes,
+    file_bytes_or_fn,
     file_mime: str,
 ) -> None:
-    if saved_deck.file_key and file_bytes:
+    if saved_deck.file_key and file_bytes_or_fn:
         background_tasks.add_task(
-            deck_store.upload_stored_file,
+            _build_and_upload_stored_file,
             saved_deck.file_key,
-            file_bytes,
+            file_bytes_or_fn,
             file_mime,
         )
 
@@ -614,20 +623,20 @@ def _stream_deck_extraction(
 
             deck = task.result()
             yield json.dumps({"type": "progress", "stage": "saving", "pct": 92}) + "\n"
-            raw_to_store = await asyncio.to_thread(file_bytes_fn) if callable(file_bytes_fn) else file_bytes_fn
             saved = deck_store.save(
                 deck,
                 user_id=user_id,
-                file_bytes=raw_to_store,
+                file_bytes=None if callable(file_bytes_fn) else file_bytes_fn,
                 file_mime=file_mime,
                 defer_storage_upload=True,
+                has_stored_file=bool(file_bytes_fn),
             )
-            if saved.file_key and raw_to_store:
+            if saved.file_key and file_bytes_fn:
                 asyncio.create_task(
                     asyncio.to_thread(
-                        deck_store.upload_stored_file,
+                        _build_and_upload_stored_file,
                         saved.file_key,
-                        raw_to_store,
+                        file_bytes_fn,
                         file_mime,
                     )
                 )
@@ -772,15 +781,16 @@ async def upload_images(
 
     try:
         deck = await build_study_deck_from_images(images, label=label)
-        raw_to_store = combine_images_to_pdf(images) if len(images) > 1 else images[0][0]
+        builder = (lambda: combine_images_to_pdf(images)) if len(images) > 1 else images[0][0]
         saved = deck_store.save(
             deck,
             user_id=user_id,
-            file_bytes=raw_to_store,
+            file_bytes=None if callable(builder) else builder,
             file_mime=out_mime,
             defer_storage_upload=True,
+            has_stored_file=True,
         )
-        _schedule_file_upload(background_tasks, saved, raw_to_store, out_mime)
+        _schedule_file_upload(background_tasks, saved, builder, out_mime)
         return saved
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

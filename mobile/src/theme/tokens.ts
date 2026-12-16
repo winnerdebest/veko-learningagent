@@ -92,14 +92,43 @@ export type PersonaVibeKey = 'chill' | 'savage' | 'brainrot';
 export interface PersonaPalette {
   /** Primary badge / button fill color */
   solid: string;
+  /** Darker bottom edge (4px tactile lip) for primary buttons */
+  edge: string;
   /** High-contrast foreground text/icon on top of `solid` (>= 4.5:1) */
   onSolid: string;
   /** High-contrast accent text on `surface` and `bg` (>= 4.5:1) */
   text: string;
-  /** Subtle translucent surface tint for active cards & pills */
+  /** Subtle translucent surface tint (~10%) for active cards & pills */
   softBg: string;
   /** Border color for active cards */
   border: string;
+}
+
+/**
+ * Brand accent palette used across onboarding BEFORE the student chooses a tutor persona.
+ * Uses Veko's signature emerald-mint tuned for WCAG 2.1 AA contrast (>= 4.5:1) in both modes.
+ */
+export const ONBOARDING_BRAND_ACCENT: Record<ThemeMode, PersonaPalette> = {
+  paper: {
+    solid: '#057A55',
+    edge: '#03543A',
+    onSolid: '#FFFFFF',
+    text: '#057A55',
+    softBg: 'rgba(5, 122, 85, 0.10)',
+    border: '#057A55',
+  },
+  dark: {
+    solid: '#18C78B',
+    edge: '#0E8F63',
+    onSolid: '#061A12',
+    text: '#34D399',
+    softBg: 'rgba(24, 199, 139, 0.11)',
+    border: '#18C78B',
+  },
+};
+
+export function getBrandAccent(mode: ThemeMode): PersonaPalette {
+  return ONBOARDING_BRAND_ACCENT[mode];
 }
 
 /**
@@ -111,13 +140,15 @@ export const PERSONA_THEMES: Record<ThemeMode, Record<PersonaVibeKey, PersonaPal
   paper: {
     chill: {
       solid: '#065F46',
+      edge: '#033F2E',
       onSolid: '#FFFFFF',
       text: '#065F46',
-      softBg: 'rgba(15, 169, 116, 0.11)',
+      softBg: 'rgba(15, 169, 116, 0.10)',
       border: '#065F46',
     },
     savage: {
       solid: '#C81E1E',
+      edge: '#8E1414',
       onSolid: '#FFFFFF',
       text: '#B91C1C',
       softBg: 'rgba(239, 68, 68, 0.10)',
@@ -125,32 +156,36 @@ export const PERSONA_THEMES: Record<ThemeMode, Record<PersonaVibeKey, PersonaPal
     },
     brainrot: {
       solid: '#F59E0B',
+      edge: '#B45309',
       onSolid: '#1E1404',
       text: '#92400E',
-      softBg: 'rgba(245, 158, 11, 0.14)',
+      softBg: 'rgba(245, 158, 11, 0.11)',
       border: '#B45309',
     },
   },
   dark: {
     chill: {
       solid: '#18C78B',
+      edge: '#0E8F63',
       onSolid: '#061A12',
       text: '#34D399',
-      softBg: 'rgba(24, 199, 139, 0.16)',
+      softBg: 'rgba(24, 199, 139, 0.11)',
       border: '#18C78B',
     },
     savage: {
       solid: '#F87171',
+      edge: '#B91C1C',
       onSolid: '#1F0A0A',
       text: '#FCA5A5',
-      softBg: 'rgba(239, 68, 68, 0.18)',
+      softBg: 'rgba(239, 68, 68, 0.12)',
       border: '#F87171',
     },
     brainrot: {
       solid: '#F59E0B',
+      edge: '#B45309',
       onSolid: '#1E1404',
       text: '#FCD34D',
-      softBg: 'rgba(245, 158, 11, 0.18)',
+      softBg: 'rgba(245, 158, 11, 0.12)',
       border: '#F59E0B',
     },
   },

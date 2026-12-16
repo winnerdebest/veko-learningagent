@@ -185,7 +185,7 @@ function unstudiedDeckCopy(title: string, vibe: TutorVibe): { title: string; bod
   }
   return {
     title: 'Ready when you are',
-    body: `You uploaded “${shortTitle}” earlier — want a calm 5-minute voice walk-through?`,
+    body: `You uploaded “${shortTitle}” earlier. Want a calm 5-minute voice walk-through?`,
   };
 }
 
@@ -203,19 +203,19 @@ function voiceReadyCopy(
   }
   if (vibe === 'savage') {
     return {
-      title: 'Break’s over — voice is back',
+      title: 'Break is over, voice is back',
       body: `Your live voice window just reopened${deckSuffix}. Let’s finish what you started.`,
     };
   }
   if (vibe === 'brainrot') {
     return {
-      title: 'Cooldown cleared — lock back in',
+      title: 'Cooldown cleared, lock back in',
       body: `Live voice is back online${deckSuffix}. Ready for the next chapter?`,
     };
   }
   return {
     title: 'Live voice is open again',
-    body: `Your study break wrapped up — pick right back up${deckSuffix} whenever you’re ready.`,
+    body: `Your study break wrapped up. Pick right back up${deckSuffix} whenever you’re ready.`,
   };
 }
 
@@ -223,7 +223,7 @@ function dailyReminderCopy(vibe: TutorVibe): { title: string; body: string } {
   if (vibe === 'savage') {
     return {
       title: '5-minute recall check',
-      body: 'Quick voice drill before you call it a night — future you on exam day will thank you.',
+      body: 'Quick voice drill before you call it a night. Future you on exam day will thank you.',
     };
   }
   if (vibe === 'brainrot') {
@@ -234,7 +234,7 @@ function dailyReminderCopy(vibe: TutorVibe): { title: string; body: string } {
   }
   return {
     title: 'Time for a quick study check-in',
-    body: 'Talk through one chapter out loud with Veko — 5 minutes is all it takes.',
+    body: 'Talk through one chapter out loud with Veko. 5 minutes is all it takes.',
   };
 }
 

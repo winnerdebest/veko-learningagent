@@ -1,6 +1,13 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import Animated, { FadeInDown, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
+import Animated, {
+  FadeInDown,
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import { Check } from 'lucide-react-native';
 
@@ -17,12 +24,16 @@ interface OptionRowProps {
   onPress: () => void;
   icon: React.ReactNode;
   index?: number;
-  accentColor?: string;
-  accentInk?: string;
-  accentSoft?: string;
+  accentColor: string;
+  accentInk: string;
+  accentSoft: string;
   trailing?: React.ReactNode;
 }
 
+/**
+ * Spacious selectable onboarding row:
+ * - Selected state: 2px accent border, ~10% accent tint, small spring bounce, light haptic
+ */
 export function OptionRow({
   title,
   subtitle,
@@ -39,9 +50,15 @@ export function OptionRow({
   const reducedMotion = useReducedMotion();
   const scale = useSharedValue(1);
 
-  const activeColor = accentColor || colors.accent;
-  const activeInk = accentInk || colors.accentInk;
-  const activeBg = selected ? accentSoft || colors.surface : colors.surfaceSubtle;
+  useEffect(() => {
+    if (selected && !reducedMotion) {
+      scale.value = withSequence(
+        withTiming(0.97, { duration: 60 }),
+        withSpring(1.018, { damping: 12, stiffness: 320 }),
+        withSpring(1, SPRING_CONFIG)
+      );
+    }
+  }, [selected, reducedMotion, scale]);
 
   const animatedStyle = useAnimatedStyle(() => ({
     transform: [{ scale: reducedMotion ? 1 : scale.value }],
@@ -54,14 +71,14 @@ export function OptionRow({
 
   return (
     <Animated.View
-      entering={reducedMotion ? undefined : FadeInDown.delay(index * 40).duration(220)}
+      entering={reducedMotion ? undefined : FadeInDown.delay(index * 35).duration(200)}
     >
       <AnimatedPressable
         accessibilityRole="radio"
         accessibilityState={{ selected }}
         onPress={handlePress}
         onPressIn={() => {
-          if (!reducedMotion) scale.value = withSpring(0.975, SPRING_CONFIG);
+          if (!reducedMotion) scale.value = withTiming(0.975, { duration: 60 });
         }}
         onPressOut={() => {
           if (!reducedMotion) scale.value = withSpring(1, SPRING_CONFIG);
@@ -69,14 +86,9 @@ export function OptionRow({
         style={[
           styles.card,
           {
-            backgroundColor: activeBg,
-            borderColor: selected ? activeColor : 'transparent',
-            borderWidth: 2,
-            shadowColor: colors.ink,
-            shadowOpacity: selected ? 0.08 : 0,
-            shadowRadius: selected ? 12 : 0,
-            shadowOffset: { width: 0, height: 4 },
-            elevation: selected ? 3 : 0,
+            backgroundColor: selected ? accentSoft : colors.surface,
+            borderColor: selected ? accentColor : colors.borderStrong,
+            borderWidth: selected ? 2 : 1.5,
           },
           animatedStyle,
         ]}
@@ -84,7 +96,7 @@ export function OptionRow({
         <View
           style={[
             styles.iconBadge,
-            { backgroundColor: selected ? activeColor : colors.surface },
+            { backgroundColor: selected ? accentColor : colors.surfaceSubtle },
           ]}
         >
           {icon}
@@ -92,14 +104,14 @@ export function OptionRow({
 
         <View style={styles.textWrap}>
           <Text
-            maxFontSizeMultiplier={1.45}
+            maxFontSizeMultiplier={1.4}
             style={[styles.title, { color: colors.ink, fontWeight: selected ? '700' : '600' }]}
           >
             {title}
           </Text>
           {subtitle ? (
             <Text
-              maxFontSizeMultiplier={1.4}
+              maxFontSizeMultiplier={1.35}
               style={[styles.subtitle, { color: colors.inkSecondary }]}
             >
               {subtitle}
@@ -113,12 +125,12 @@ export function OptionRow({
           style={[
             styles.radio,
             {
-              backgroundColor: selected ? activeColor : colors.surface,
-              borderColor: selected ? activeColor : colors.borderStrong,
+              backgroundColor: selected ? accentColor : colors.surface,
+              borderColor: selected ? accentColor : colors.borderStrong,
             },
           ]}
         >
-          {selected ? <Check size={13} color={activeInk} strokeWidth={2.8} /> : null}
+          {selected ? <Check size={13} color={accentInk} strokeWidth={2.8} /> : null}
         </View>
       </AnimatedPressable>
     </Animated.View>
@@ -129,16 +141,16 @@ const styles = StyleSheet.create({
   card: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 68,
-    paddingHorizontal: 15,
-    paddingVertical: 13,
+    minHeight: 72,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
     borderRadius: RADII.lg,
-    gap: 12,
+    gap: 14,
   },
   iconBadge: {
-    width: 40,
-    height: 40,
-    borderRadius: 13,
+    width: 42,
+    height: 42,
+    borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
   },

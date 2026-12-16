@@ -324,20 +324,21 @@ class DeckStore:
         file_bytes: bytes | None = None,
         file_mime: str | None = None,
         defer_storage_upload: bool = False,
+        has_stored_file: bool = False,
     ) -> StudyDeck:
         owner_id = user_id or deck.user_id or DEFAULT_DEV_USER_ID
         raw_bytes = file_bytes if file_bytes is not None else pdf_bytes
         mime = file_mime or ("application/pdf" if pdf_bytes is not None else None)
         file_key = deck.file_key
 
-        if raw_bytes:
+        if raw_bytes or has_stored_file:
             ext = Path(deck.filename).suffix.lower()
             if not ext and mime:
                 ext = mimetypes.guess_extension(mime) or ""
             if not ext:
                 ext = ".pdf" if mime == "application/pdf" else ".bin"
             file_key = f"uploads/{owner_id}/{deck.deck_id}{ext}"
-            if not defer_storage_upload:
+            if raw_bytes and not defer_storage_upload:
                 self._storage.upload_bytes(file_key, raw_bytes, content_type=mime or "application/octet-stream")
 
         with self._session_factory() as db:

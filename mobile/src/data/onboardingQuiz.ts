@@ -1,24 +1,19 @@
 import type { TutorVibe } from '@/api/client';
 
-export interface SubjectOption {
-  id: string;
-  label: string;
-  shortLabel: string;
-}
+export type RealSubjectId =
+  | 'Biology'
+  | 'Computer Science'
+  | 'Medicine / Nursing'
+  | 'Law'
+  | 'Business / Econ'
+  | 'Engineering'
+  | 'Psychology';
 
-export const SUBJECT_CHIPS: SubjectOption[] = [
-  { id: 'Biology', label: 'Biology', shortLabel: 'Bio' },
-  { id: 'Computer Science', label: 'Computer Science', shortLabel: 'CS' },
-  { id: 'Medicine / Nursing', label: 'Medicine / Nursing', shortLabel: 'Med' },
-  { id: 'Law', label: 'Law', shortLabel: 'Law' },
-  { id: 'Business / Econ', label: 'Business / Econ', shortLabel: 'Biz' },
-  { id: 'Engineering', label: 'Engineering', shortLabel: 'Eng' },
-  { id: 'Psychology', label: 'Psychology', shortLabel: 'Psych' },
-  { id: 'General Studies', label: 'General / Other', shortLabel: 'General' },
-];
+export type SubjectChipId = RealSubjectId | 'Other';
 
 export interface MiniQuizItem {
-  subjectId: string;
+  id: string;
+  subjectId: RealSubjectId;
   topicTag: string;
   question: string;
   options: [string, string, string, string];
@@ -26,71 +21,151 @@ export interface MiniQuizItem {
   explanation: string;
 }
 
-export const MINI_QUIZ_BANK: Record<string, MiniQuizItem> = {
-  Biology: {
-    subjectId: 'Biology',
-    topicTag: 'Cell Bio · 5-sec check',
-    question: 'Where inside the cell does glycolysis actually happen?',
-    options: ['Cytoplasm', 'Mitochondrial matrix', 'Nucleus', 'Golgi apparatus'],
-    correctIndex: 0,
-    explanation: 'Glycolysis happens in the cytoplasm without needing oxygen — before pyruvate enters the mitochondria.',
-  },
-  'Computer Science': {
-    subjectId: 'Computer Science',
-    topicTag: 'Algorithms · 5-sec check',
-    question: 'What is the time complexity of binary search on a sorted list?',
-    options: ['O(n)', 'O(log n)', 'O(n log n)', 'O(1)'],
-    correctIndex: 1,
-    explanation: 'Each step cuts the remaining search space in half, giving O(log n).',
-  },
-  'Medicine / Nursing': {
-    subjectId: 'Medicine / Nursing',
-    topicTag: 'Cardiology · 5-sec check',
-    question: 'Which structure acts as the heart’s natural primary pacemaker?',
-    options: ['AV node', 'SA node', 'Purkinje fibers', 'Bundle of His'],
-    correctIndex: 1,
-    explanation: 'The sinoatrial (SA) node in the right atrium initiates each normal heartbeat.',
-  },
-  Law: {
-    subjectId: 'Law',
-    topicTag: 'Contracts · 5-sec check',
-    question: 'Which element means something of value is exchanged by both parties?',
-    options: ['Jurisdiction', 'Consideration', 'Tortious intent', 'Precedent'],
-    correctIndex: 1,
-    explanation: 'Consideration is the bargained-for exchange of value required to form a binding contract.',
-  },
-  'Business / Econ': {
-    subjectId: 'Business / Econ',
-    topicTag: 'Microeconomics · 5-sec check',
-    question: 'What do economists call the value of the next best choice you gave up?',
-    options: ['Sunk cost', 'Opportunity cost', 'Fixed overhead', 'Marginal revenue'],
-    correctIndex: 1,
-    explanation: 'Opportunity cost measures the benefit you forego by picking one option over the next best alternative.',
-  },
-  Engineering: {
-    subjectId: 'Engineering',
-    topicTag: 'Circuits · 5-sec check',
-    question: 'By Ohm’s Law, if voltage stays fixed and resistance doubles, current will…',
-    options: ['Double', 'Stay the same', 'Cut in half', 'Drop to zero'],
-    correctIndex: 2,
-    explanation: 'Since I = V / R, doubling resistance R while keeping V constant cuts current I in half.',
-  },
-  Psychology: {
-    subjectId: 'Psychology',
-    topicTag: 'Cognitive Psych · 5-sec check',
-    question: 'Which study technique beats passive re-reading for long-term exam recall?',
-    options: ['Highlighting twice', 'Active retrieval practice', 'Reading silently late', 'Copying slides word-for-word'],
-    correctIndex: 1,
-    explanation: 'Actively pulling answers from memory strengthens recall pathways far more than re-reading.',
-  },
-  'General Studies': {
-    subjectId: 'General Studies',
-    topicTag: 'Exam Science · 5-sec check',
-    question: 'What is the fastest way to spot gaps before an exam?',
-    options: ['Re-reading Chapter 1', 'Explaining it out loud + quick quizzes', 'Color-coding notes', 'Skimming headings'],
-    correctIndex: 1,
-    explanation: 'Teaching a concept back out loud and testing yourself reveals weak spots immediately.',
-  },
+/**
+ * Pre-written subject-specific questions (2 per real subject chip) testing genuine domain knowledge.
+ * Custom subjects entered via "Other" skip the quiz completely so starting level is never fabricated.
+ */
+export const SUBJECT_QUIZ_BANK: Record<RealSubjectId, [MiniQuizItem, MiniQuizItem]> = {
+  Biology: [
+    {
+      id: 'bio-1',
+      subjectId: 'Biology',
+      topicTag: 'Cell Biology',
+      question: 'Where inside the cell does glycolysis happen?',
+      options: ['Cytoplasm', 'Mitochondrial matrix', 'Nucleus', 'Golgi apparatus'],
+      correctIndex: 0,
+      explanation: 'Glycolysis happens in the cytoplasm without needing oxygen.',
+    },
+    {
+      id: 'bio-2',
+      subjectId: 'Biology',
+      topicTag: 'Genetics',
+      question: 'Which enzyme synthesizes mRNA from a DNA template during transcription?',
+      options: ['DNA ligase', 'RNA polymerase', 'Helicase', 'Ribosome'],
+      correctIndex: 1,
+      explanation: 'RNA polymerase reads the DNA template strand to build complementary mRNA.',
+    },
+  ],
+  'Computer Science': [
+    {
+      id: 'cs-1',
+      subjectId: 'Computer Science',
+      topicTag: 'Algorithms',
+      question: 'What is the worst-case time complexity of binary search on a sorted array?',
+      options: ['O(n)', 'O(log n)', 'O(n log n)', 'O(1)'],
+      correctIndex: 1,
+      explanation: 'Each comparison cuts the remaining search range in half, giving O(log n).',
+    },
+    {
+      id: 'cs-2',
+      subjectId: 'Computer Science',
+      topicTag: 'Data Structures',
+      question: 'Which data structure removes items in Last-In, First-Out (LIFO) order?',
+      options: ['Queue', 'Hash table', 'Stack', 'Linked list'],
+      correctIndex: 2,
+      explanation: 'A stack pushes and pops from the same top end, following LIFO order.',
+    },
+  ],
+  'Medicine / Nursing': [
+    {
+      id: 'med-1',
+      subjectId: 'Medicine / Nursing',
+      topicTag: 'Cardiology',
+      question: 'Which structure serves as the heart’s natural primary pacemaker?',
+      options: ['AV node', 'SA node', 'Purkinje fibers', 'Bundle of His'],
+      correctIndex: 1,
+      explanation: 'The sinoatrial (SA) node in the right atrium initiates each normal heartbeat.',
+    },
+    {
+      id: 'med-2',
+      subjectId: 'Medicine / Nursing',
+      topicTag: 'Respiratory',
+      question: 'In the lungs, where does gas exchange between air and blood occur?',
+      options: ['Trachea', 'Bronchi', 'Alveoli', 'Larynx'],
+      correctIndex: 2,
+      explanation: 'Thin-walled alveoli are surrounded by capillaries where oxygen and CO2 diffuse.',
+    },
+  ],
+  Law: [
+    {
+      id: 'law-1',
+      subjectId: 'Law',
+      topicTag: 'Contracts',
+      question: 'Which contract element requires something of value exchanged by both parties?',
+      options: ['Jurisdiction', 'Consideration', 'Precedent', 'Strict liability'],
+      correctIndex: 1,
+      explanation: 'Consideration is the bargained-for exchange of value needed for a binding contract.',
+    },
+    {
+      id: 'law-2',
+      subjectId: 'Law',
+      topicTag: 'Torts',
+      question: 'Which element of negligence asks whether the defendant owed a standard of care?',
+      options: ['Duty of care', 'Damages', 'Affirmative defense', 'Jurisdiction'],
+      correctIndex: 0,
+      explanation: 'Negligence starts by establishing that the defendant owed a legal duty of care.',
+    },
+  ],
+  'Business / Econ': [
+    {
+      id: 'biz-1',
+      subjectId: 'Business / Econ',
+      topicTag: 'Microeconomics',
+      question: 'What do economists call the value of the next best alternative you give up?',
+      options: ['Sunk cost', 'Opportunity cost', 'Fixed overhead', 'Marginal revenue'],
+      correctIndex: 1,
+      explanation: 'Opportunity cost is the benefit given up by choosing one option over the next best.',
+    },
+    {
+      id: 'biz-2',
+      subjectId: 'Business / Econ',
+      topicTag: 'Accounting',
+      question: 'On a balance sheet, Assets always equal Liabilities plus what?',
+      options: ['Net revenue', 'Operating cash', 'Shareholders’ equity', 'Gross margin'],
+      correctIndex: 2,
+      explanation: 'The core accounting equation is Assets = Liabilities + Shareholders’ Equity.',
+    },
+  ],
+  Engineering: [
+    {
+      id: 'eng-1',
+      subjectId: 'Engineering',
+      topicTag: 'Circuits',
+      question: 'By Ohm’s Law, if voltage stays constant and resistance doubles, what happens to current?',
+      options: ['It doubles', 'It stays the same', 'It cuts in half', 'It drops to zero'],
+      correctIndex: 2,
+      explanation: 'Since I = V / R, doubling resistance at constant voltage halves the current.',
+    },
+    {
+      id: 'eng-2',
+      subjectId: 'Engineering',
+      topicTag: 'Mechanics',
+      question: 'Which SI unit measures mechanical work and energy?',
+      options: ['Watt', 'Newton', 'Joule', 'Pascal'],
+      correctIndex: 2,
+      explanation: 'One joule equals one newton of force applied over one meter of distance.',
+    },
+  ],
+  Psychology: [
+    {
+      id: 'psych-1',
+      subjectId: 'Psychology',
+      topicTag: 'Neuroscience',
+      question: 'Which brain region plays the primary role in forming new long-term declarative memories?',
+      options: ['Cerebellum', 'Hippocampus', 'Medulla', 'Occipital lobe'],
+      correctIndex: 1,
+      explanation: 'The hippocampus consolidates new facts and events into long-term memory.',
+    },
+    {
+      id: 'psych-2',
+      subjectId: 'Psychology',
+      topicTag: 'Learning',
+      question: 'In Pavlov’s experiment, a bell repeatedly paired with food becomes what?',
+      options: ['Conditioned stimulus', 'Unconditioned response', 'Positive punisher', 'Sensory adaptation'],
+      correctIndex: 0,
+      explanation: 'Through classical conditioning, a neutral bell becomes a conditioned stimulus.',
+    },
+  ],
 };
 
 export interface PersonaReactionSet {
@@ -98,71 +173,65 @@ export interface PersonaReactionSet {
   wrong: string;
 }
 
+/**
+ * Concise single-line persona reactions (no em dashes, never calls a wrong answer a guess).
+ */
 export const PERSONA_QUIZ_REACTIONS: Record<TutorVibe, PersonaReactionSet> = {
   chill: {
-    right: 'Ohh yes, nailed it! See? You already have solid instincts — we’re gonna make your notes feel this smooth.',
-    wrong: 'Ooh close one! No stress at all — that’s literally why quick back-and-forth checks make it stick before exam day.',
+    right: 'Nice work, that clicked right away.',
+    wrong: 'Good catch to review before exam day.',
   },
   savage: {
-    right: 'Okay, okay — I wasn’t expecting you to lock in that fast! Don’t get comfortable, wait till we load your actual slides.',
-    wrong: 'Nah, that was a pure vibes guess — I can hear it from here! Good thing we caught that now instead of on exam day.',
+    right: 'Sharp answer. Let’s keep that pace up.',
+    wrong: 'Not that one. Lock this in now.',
   },
   brainrot: {
-    right: 'Wait no cap, instant +1000 exam aura! You actually speedran that question.',
-    wrong: 'Lowkey cooked on that one, not gonna lie — but now your brain will never forget the right answer.',
+    right: 'Instant +1000 aura. Clean answer.',
+    wrong: 'Plot twist on that one. Now it sticks.',
   },
 };
 
-export function getMiniQuizForSubject(subject: string): MiniQuizItem {
-  if (subject && MINI_QUIZ_BANK[subject]) {
-    return MINI_QUIZ_BANK[subject];
-  }
-  const low = (subject || '').toLowerCase();
-  if (low.includes('bio') || low.includes('chem') || low.includes('life')) return MINI_QUIZ_BANK.Biology;
-  if (low.includes('comp') || low.includes('cs') || low.includes('soft') || low.includes('data')) {
-    return MINI_QUIZ_BANK['Computer Science'];
-  }
-  if (low.includes('med') || low.includes('nurs') || low.includes('pharm') || low.includes('anat')) {
-    return MINI_QUIZ_BANK['Medicine / Nursing'];
-  }
-  if (low.includes('law') || low.includes('legal')) return MINI_QUIZ_BANK.Law;
-  if (low.includes('bus') || low.includes('econ') || low.includes('fin') || low.includes('acct')) {
-    return MINI_QUIZ_BANK['Business / Econ'];
-  }
-  if (low.includes('eng') || low.includes('phys') || low.includes('elec') || low.includes('mech')) {
-    return MINI_QUIZ_BANK.Engineering;
-  }
-  if (low.includes('psych') || low.includes('neuro') || low.includes('soc')) return MINI_QUIZ_BANK.Psychology;
-  return MINI_QUIZ_BANK['General Studies'];
+export function isRealSubjectChip(subjectId: string): subjectId is RealSubjectId {
+  return Object.prototype.hasOwnProperty.call(SUBJECT_QUIZ_BANK, subjectId);
 }
 
 /**
- * Neutral age verification helper. Returns true if the student is strictly under 13
- * based on birth year and month (1..12). Uses conservative month-level cutoff.
+ * Returns the 2 pre-written subject questions for real subject chips, or [] for "Other".
  */
-export function isUnder13(birthYear: number, birthMonth: number, now: Date = new Date()): boolean {
-  const curYear = now.getFullYear();
-  const curMonth = now.getMonth() + 1;
-  let age = curYear - birthYear;
-  if (birthMonth > curMonth) {
-    age -= 1;
+export function getQuizQuestionsForSubject(subjectChipId: string): MiniQuizItem[] {
+  if (isRealSubjectChip(subjectChipId)) {
+    return SUBJECT_QUIZ_BANK[subjectChipId];
   }
-  return age < 13;
+  return [];
+}
+
+/**
+ * Sets starting level strictly from real subject questions answered (never from "Other" or skip).
+ */
+export function deriveStartingLevel(
+  correctCount: number,
+  totalAnswered: number
+): 'Exam-Ready' | 'Intermediate' | 'Fundamentals' | null {
+  if (totalAnswered <= 0) return null;
+  if (correctCount >= totalAnswered) return 'Exam-Ready';
+  if (correctCount > 0) return 'Intermediate';
+  return 'Fundamentals';
+}
+
+export function isAgeUnder13(age: number): boolean {
+  return !Number.isFinite(age) || age < 13;
 }
 
 export interface StudyPlanStep {
   stepNumber: number;
   title: string;
-  detail: string;
 }
 
 export interface PersonalizedStudyPlan {
   headline: string;
   tutorName: string;
   focusLine: string;
-  scheduleLine: string;
-  quizNote: string;
-  steps: StudyPlanStep[];
+  steps: [StudyPlanStep, StudyPlanStep, StudyPlanStep];
 }
 
 const VIBE_DISPLAY: Record<TutorVibe, string> = {
@@ -171,66 +240,32 @@ const VIBE_DISPLAY: Record<TutorVibe, string> = {
   brainrot: 'Brainrot / ELI5',
 };
 
-const VIBE_STYLE_VERB: Record<TutorVibe, string> = {
-  chill: 'calm, step-by-step voice walk-through',
-  savage: 'sharp, no-excuses voice grill',
-  brainrot: 'fast, unforgettable analogy breakdown',
-};
-
+/**
+ * Builds the concise single-card Plan Reveal data:
+ * - Exactly 3 rows: Tutor, Focus (student's exact subject), First session (3 steps, max 5 words each)
+ * - No "10-minute voice rounds", no "General Studies" filler, and no quiz claims unless real subject quiz answered
+ */
 export function buildPersonalizedPlan(input: {
   name: string;
   subject: string;
-  educationLevel: string;
   vibe: TutorVibe;
-  country?: string;
-  examDate?: string;
-  miniQuizRight: boolean | null;
+  startingLevel: 'Exam-Ready' | 'Intermediate' | 'Fundamentals' | null;
 }): PersonalizedStudyPlan {
-  const cleanName = input.name.trim() || 'Student';
-  const cleanSubject = input.subject.trim() || 'your courses';
-  const cleanLevel = input.educationLevel.trim() || 'Study';
-  const tutorName = VIBE_DISPLAY[input.vibe];
-  const examTrim = (input.examDate || '').trim();
-  const countryTrim = (input.country || '').trim();
-
-  const focusParts = [cleanSubject, cleanLevel];
-  if (countryTrim) focusParts.push(countryTrim);
-
-  const scheduleLine = examTrim
-    ? `Target exam date: ${examTrim}`
-    : 'Self-paced · 10-minute voice rounds';
-
-  const quizNote =
-    input.miniQuizRight === true
-      ? `Warm-up check passed — Veko will start at ${cleanLevel.toLowerCase()} depth and hit exam traps early.`
-      : input.miniQuizRight === false
-        ? `Warm-up check flagged a quick review — Veko will anchor fundamentals first before quizzing.`
-        : `Ready to adapt live to your ${cleanSubject} notes.`;
+  const cleanName = input.name.trim() || 'Your';
+  const headline = cleanName === 'Your' ? 'Your Study Plan' : `${cleanName}’s Study Plan`;
+  const cleanSubject = input.subject.trim() || 'Your subject';
+  const focusLine = input.startingLevel
+    ? `${cleanSubject} · ${input.startingLevel}`
+    : cleanSubject;
 
   return {
-    headline: `${cleanName}’s Study Plan`,
-    tutorName,
-    focusLine: focusParts.join(' · '),
-    scheduleLine,
-    quizNote,
+    headline,
+    tutorName: VIBE_DISPLAY[input.vibe],
+    focusLine,
     steps: [
-      {
-        stepNumber: 1,
-        title: `Upload your ${cleanSubject} notes`,
-        detail: 'PDF slides or lecture photos — Veko turns them into bite-sized chapters.',
-      },
-      {
-        stepNumber: 2,
-        title: `Run a ${VIBE_STYLE_VERB[input.vibe]}`,
-        detail: `Talk back out loud or interrupt ${tutorName} anytime something feels unclear.`,
-      },
-      {
-        stepNumber: 3,
-        title: 'Lock it in with chapter recall checks',
-        detail: examTrim
-          ? `Pass quick voice + tap checks to stay ahead of ${examTrim}.`
-          : 'Pass quick 2–5 question recall checks before moving to the next chapter.',
-      },
+      { stepNumber: 1, title: 'Upload your slides or notes' },
+      { stepNumber: 2, title: 'Talk through key concepts' },
+      { stepNumber: 3, title: 'Pass quick voice recall checks' },
     ],
   };
 }

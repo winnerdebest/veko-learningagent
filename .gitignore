@@ -10,6 +10,7 @@ backend/.data/
 mobile/node_modules/
 mobile/.expo/
 mobile/.env
+mobile/Screenplans/
 
 # OS
 .DS_Store

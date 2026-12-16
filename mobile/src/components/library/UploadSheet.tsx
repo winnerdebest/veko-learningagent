@@ -39,6 +39,7 @@ import { useAuth } from '@/context/AuthContext';
 import { scheduleUnstudiedDeckReminder } from '@/services/notifications';
 import { useTheme } from '@/theme/ThemeProvider';
 import { RADII, SPRING_CONFIG } from '@/theme/tokens';
+import { optimizePhotoForUpload } from '@/utils/imageResize';
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
@@ -278,14 +279,14 @@ export function UploadSheet({
     });
     if (result.canceled || !result.assets?.[0]) return;
     const asset = result.assets[0];
-    setPhotos((prev) => [
-      ...prev,
-      {
-        uri: asset.uri,
-        name: asset.fileName || `note_page_${prev.length + 1}.jpg`,
-        mimeType: asset.mimeType || 'image/jpeg',
-      },
-    ]);
+    const optimized = await optimizePhotoForUpload({
+      uri: asset.uri,
+      name: asset.fileName || `note_page_${Date.now()}.jpg`,
+      mimeType: asset.mimeType || 'image/jpeg',
+      width: asset.width,
+      height: asset.height,
+    });
+    setPhotos((prev) => [...prev, optimized]);
   };
 
   const pickPhotos = async () => {
@@ -300,14 +301,20 @@ export function UploadSheet({
       mediaTypes: ['images'],
       allowsMultipleSelection: true,
       selectionLimit: 15,
-      quality: 0.65,
+      quality: 0.72,
     });
     if (result.canceled || !result.assets?.length) return;
-    const added = result.assets.map((asset, idx) => ({
-      uri: asset.uri,
-      name: asset.fileName || `note_page_${Date.now()}_${idx + 1}.jpg`,
-      mimeType: asset.mimeType || 'image/jpeg',
-    }));
+    const added = await Promise.all(
+      result.assets.map((asset, idx) =>
+        optimizePhotoForUpload({
+          uri: asset.uri,
+          name: asset.fileName || `note_page_${Date.now()}_${idx + 1}.jpg`,
+          mimeType: asset.mimeType || 'image/jpeg',
+          width: asset.width,
+          height: asset.height,
+        })
+      )
+    );
     setPhotos((prev) => [...prev, ...added].slice(0, 15));
   };
 

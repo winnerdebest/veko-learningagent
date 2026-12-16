@@ -484,7 +484,7 @@ export default function PaywallScreen() {
           </Text>
           <Text style={[styles.outcomeBody, { color: colors.inkSecondary }]}>
             Your purchase is waiting for store approval (such as Ask to Buy). Once approved, Veko
-            Pro unlocks automatically — you can keep browsing your decks and notes right now.
+            Pro unlocks automatically. You can keep browsing your decks and notes right now.
           </Text>
           <SpringButton
             label="Back to Study Desk"

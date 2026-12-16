@@ -1223,7 +1223,7 @@ export default function VoiceSessionScreen() {
             Veko uses your microphone so you can talk back, interrupt anytime, and answer quizzes out loud.
           </Text>
           <Text maxFontSizeMultiplier={1.45} style={[styles.micGateNote, { color: colors.inkSecondary }]}>
-            Your mic is only active during a live study session — never in the background.
+            Your mic is only active during a live study session, never in the background.
           </Text>
 
           <View style={styles.micGateActions}>
@@ -1355,7 +1355,7 @@ export default function VoiceSessionScreen() {
           ? {
               eyebrow: 'SESSION WRAPPED',
               title: 'Progress saved',
-              body: `Coach feedback skipped — your progress${
+              body: `Coach feedback skipped. Your progress${
                 score.answered > 0 ? ` and ${score.correct}/${score.answered} quiz results are` : ' is'
               } saved for ${activeSection?.title || `Section ${activeSectionIdx}`}.`,
               primaryLabel: 'Back to Study Desk',
@@ -1373,7 +1373,7 @@ export default function VoiceSessionScreen() {
           ? {
               eyebrow: 'SHORT VOICE BREAK',
               title: 'Great work this session',
-              body: 'You’ve reached your current study window limit. Take a breather — your progress is saved.',
+              body: 'You’ve reached your current study window limit. Take a breather, your progress is saved.',
               primaryLabel: '',
               action: 'none' as const,
             }
@@ -1740,7 +1740,7 @@ export default function VoiceSessionScreen() {
                 {activeSection?.title || rawTitle || 'Live Study Session'}
               </Text>
               <Text style={[styles.topicHint, { color: colors.inkTertiary }]}>
-                Speak naturally anytime — or press & hold below to cut in immediately.
+                Speak naturally anytime, or press and hold below to cut in immediately.
               </Text>
             </View>
           ) : null}

@@ -25,6 +25,7 @@ import {
   Moon,
   Pencil,
   ShieldCheck,
+  Sparkles,
   Target,
   Zap,
 } from 'lucide-react-native';
@@ -514,6 +515,29 @@ export default function ProfileScreen() {
               <Text style={[styles.settingTitle, { color: colors.ink }]}>Edit Study Profile</Text>
               <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
             </Pressable>
+
+            {__DEV__ ? (
+              <>
+                <View style={[styles.divider, { backgroundColor: colors.border }]} />
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    router.push('/onboarding?preview=1');
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Preview New Onboarding"
+                  style={styles.settingRow}
+                >
+                  <View style={[styles.iosIcon, { backgroundColor: colors.ink }]}>
+                    <Sparkles size={14} color={colors.bg} strokeWidth={2.2} />
+                  </View>
+                  <Text style={[styles.settingTitle, { color: colors.ink }]}>
+                    Preview Onboarding
+                  </Text>
+                  <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
+                </Pressable>
+              </>
+            ) : null}
 
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
             <Pressable onPress={handleSignOut} style={styles.settingRow}>

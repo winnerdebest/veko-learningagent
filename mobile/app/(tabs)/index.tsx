@@ -55,7 +55,7 @@ const VIBES: { id: TutorVibe; label: string; icon: typeof Coffee; quotes: string
     icon: Coffee,
     quotes: [
       '“Drop a lecture and we’ll walk through it.”',
-      '“No rush — we can start right from page 1.”',
+      '“No rush. We can start right from page 1.”',
       '“Let’s turn those slides into easy points.”',
     ],
   },
@@ -66,7 +66,7 @@ const VIBES: { id: TutorVibe; label: string; icon: typeof Coffee; quotes: string
     quotes: [
       '“Drop the slides. Let’s see what you actually know.”',
       '“Staring at a blank desk won’t pass this exam.”',
-      '“Upload your notes — I’m not letting you fail.”',
+      '“Upload your notes. I’m not letting you fail.”',
     ],
   },
   {
@@ -76,7 +76,7 @@ const VIBES: { id: TutorVibe; label: string; icon: typeof Coffee; quotes: string
     quotes: [
       '“Drop the PDF before you’re lowkey cooked.”',
       '“Let’s lock in and farm exam aura right now.”',
-      '“Slide the notes over — no cap, we got this.”',
+      '“Slide the notes over. No cap, we got this.”',
     ],
   },
 ];
