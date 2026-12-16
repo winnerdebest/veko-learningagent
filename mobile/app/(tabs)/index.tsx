@@ -35,6 +35,7 @@ import {
 } from 'lucide-react-native';
 
 import { api, DeckProgress, DeckSummary, StudyDeck, TutorVibe } from '@/api/client';
+import { RenameDeckModal } from '@/components/library/RenameDeckModal';
 import { UploadSheet } from '@/components/library/UploadSheet';
 import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
 import { GroupedCard } from '@/components/ui/GroupedCard';
@@ -192,6 +193,7 @@ export default function LibraryScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [firstUploadFlow, setFirstUploadFlow] = useState(false);
+  const [renamingDeck, setRenamingDeck] = useState<DeckSummary | null>(null);
   const [pendingPdf, setPendingPdf] = useState<{ uri: string; name: string; mimeType: string } | null>(null);
   const [showVibeBar, setShowVibeBar] = useState(false);
   const [quoteIdx, setQuoteIdx] = useState(0);
@@ -317,6 +319,30 @@ export default function LibraryScreen() {
         },
       },
     ]);
+  };
+
+  const openDeckActions = (deck: DeckSummary) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    Alert.alert(deck.title, 'Choose an action for this study deck.', [
+      {
+        text: 'Rename',
+        onPress: () => setRenamingDeck(deck),
+      },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => confirmDelete(deck),
+      },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  };
+
+  const handleRenameDeck = async (newTitle: string) => {
+    if (!token || !renamingDeck) return;
+    const updated = await api.renameDeck(token, renamingDeck.deck_id, newTitle);
+    setDecks((prev) =>
+      prev.map((d) => (d.deck_id === updated.deck_id ? { ...d, title: updated.title } : d))
+    );
   };
 
   const filteredDecks = useMemo(() => {
@@ -518,6 +544,7 @@ export default function LibraryScreen() {
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
                     router.push({ pathname: '/deck/[id]', params: { id: latestDeck.deck_id } });
                   }}
+                  onLongPress={() => openDeckActions(latestDeck)}
                   onPressIn={() => {
                     upNextScale.value = withSpring(0.975, SPRING_CONFIG);
                   }}
@@ -601,7 +628,7 @@ export default function LibraryScreen() {
                             Haptics.selectionAsync().catch(() => {});
                             router.push({ pathname: '/deck/[id]', params: { id: deck.deck_id } });
                           }}
-                          onLongPress={() => confirmDelete(deck)}
+                          onLongPress={() => openDeckActions(deck)}
                         />
                         {idx < filteredDecks.length - 1 ? (
                           <View style={[styles.insetDivider, { backgroundColor: colors.border }]} />
@@ -613,12 +640,19 @@ export default function LibraryScreen() {
               )}
 
               <Text style={[styles.listFootnote, { color: colors.inkTertiary }]}>
-                Long-press any lecture to remove it.
+                Long-press any lecture to rename or delete it.
               </Text>
             </Animated.View>
           </>
         )}
       </ScrollView>
+
+      <RenameDeckModal
+        visible={Boolean(renamingDeck)}
+        initialTitle={renamingDeck?.title || ''}
+        onClose={() => setRenamingDeck(null)}
+        onSave={handleRenameDeck}
+      />
 
       <UploadSheet
         visible={sheetOpen}

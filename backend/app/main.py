@@ -32,6 +32,7 @@ from app.models import (
     AuthResponse,
     DeckProgress,
     DeckSummary,
+    DeckUpdateRequest,
     LoginRequest,
     OnboardingUpdateRequest,
     PaywallEventIn,
@@ -855,6 +856,21 @@ async def reset_deck_progress(deck_id: str, user_id: str = Depends(get_current_u
     if not deck:
         raise HTTPException(status_code=404, detail="Study deck not found.")
     return deck_store.reset_progress(deck)
+
+
+@app.patch("/api/decks/{deck_id}", response_model=StudyDeck)
+async def rename_deck(
+    deck_id: str,
+    payload: DeckUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+) -> StudyDeck:
+    cleaned = payload.title.strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Deck title cannot be empty.")
+    updated = deck_store.rename(deck_id, cleaned, user_id=user_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Study deck not found.")
+    return updated
 
 
 @app.delete("/api/decks/{deck_id}")

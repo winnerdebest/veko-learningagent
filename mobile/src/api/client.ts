@@ -558,6 +558,12 @@ export const api = {
       method: 'DELETE',
       token,
     }),
+  renameDeck: (token: string, deckId: string, title: string) =>
+    request<StudyDeck>(`/api/decks/${deckId}`, {
+      method: 'PATCH',
+      token,
+      body: { title },
+    }),
   deleteDeck: (token: string, deckId: string) =>
     request<{ deleted: string }>(`/api/decks/${deckId}`, {
       method: 'DELETE',

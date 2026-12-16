@@ -23,12 +23,14 @@ import {
   Coffee,
   Flame,
   Mic,
+  Pencil,
   RotateCcw,
   X,
   Zap,
 } from 'lucide-react-native';
 
 import { api, DeckProgress, SectionSessionReport, StudyDeck, TutorVibe } from '@/api/client';
+import { RenameDeckModal } from '@/components/library/RenameDeckModal';
 import { SectionRecapContent } from '@/components/session/SectionRecapSheet';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { SpringButton } from '@/components/ui/SpringButton';
@@ -53,6 +55,7 @@ export default function DeckDetailScreen() {
   const [progress, setProgress] = useState<DeckProgress | null>(null);
   const [reports, setReports] = useState<SectionSessionReport[]>([]);
   const [selectedReport, setSelectedReport] = useState<SectionSessionReport | null>(null);
+  const [renameOpen, setRenameOpen] = useState(false);
   const [vibe, setVibe] = useState<TutorVibe>(user?.default_vibe || 'chill');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -93,6 +96,12 @@ export default function DeckDetailScreen() {
     }
   };
 
+  const handleRenameDeck = async (newTitle: string) => {
+    if (!token || !id) return;
+    const updated = await api.renameDeck(token, id, newTitle);
+    setDeck(updated);
+  };
+
   const handleStartSession = () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     if (!id) return;
@@ -102,14 +111,17 @@ export default function DeckDetailScreen() {
     });
   };
 
+  const hasCoachReview = (r: SectionSessionReport) =>
+    Boolean(r.overview || r.what_went_right.length > 0 || r.what_went_wrong.length > 0);
+  const coachReports = reports.filter(hasCoachReview);
   const statusByIndex = new Map(
     (progress?.sections || []).map((s) => [s.index, s.status])
   );
   const reportBySection = new Map(reports.map((r) => [r.section_index, r]));
-  const latestReport = reports.length > 0 ? reports[reports.length - 1] : null;
-  const topStrength = reports.flatMap((r) => r.what_went_right)[0] || null;
-  const topWeakSpot = reports.flatMap((r) => r.what_went_wrong)[0] || null;
-  const topPattern = reports.flatMap((r) => r.patterns_noticed)[0] || null;
+  const latestReport = coachReports.length > 0 ? coachReports[coachReports.length - 1] : null;
+  const topStrength = coachReports.flatMap((r) => r.what_went_right)[0] || null;
+  const topWeakSpot = coachReports.flatMap((r) => r.what_went_wrong)[0] || null;
+  const topPattern = coachReports.flatMap((r) => r.patterns_noticed)[0] || null;
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
@@ -165,9 +177,22 @@ export default function DeckDetailScreen() {
                     {deck.source_pages} {deck.source_pages === 1 ? 'PAGE' : 'PAGES'} ·{' '}
                     {deck.sections.length} SECTIONS
                   </Text>
-                  <Text style={[styles.deckHeadline, { color: colors.ink }]}>
-                    {deck.title}
-                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Rename study deck"
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setRenameOpen(true);
+                    }}
+                    style={styles.headlineRow}
+                  >
+                    <Text style={[styles.deckHeadline, styles.flex, { color: colors.ink }]}>
+                      {deck.title}
+                    </Text>
+                    <View style={[styles.editTitleBtn, { backgroundColor: colors.surfaceSubtle }]}>
+                      <Pencil size={14} color={colors.inkSecondary} strokeWidth={2.2} />
+                    </View>
+                  </Pressable>
                 </View>
               </View>
 
@@ -372,7 +397,7 @@ export default function DeckDetailScreen() {
                         <Text style={[styles.secExplain, { color: colors.inkSecondary }]}>
                           {sec.explanation}
                         </Text>
-                        {secReport ? (
+                        {secReport && (hasCoachReview(secReport) || (secReport.quiz_log?.length || 0) > 0) ? (
                           <Pressable
                             onPress={() => {
                               Haptics.selectionAsync().catch(() => {});
@@ -388,21 +413,33 @@ export default function DeckDetailScreen() {
                           >
                             <View style={styles.sectionCoachLeft}>
                               <Text style={[styles.sectionCoachTitle, { color: colors.ink }]}>
-                                Coach Review
+                                {hasCoachReview(secReport) ? 'Coach Review' : 'Quiz Results'}
                               </Text>
                               <View style={styles.sectionCoachStats}>
-                                <View style={[styles.miniDot, { backgroundColor: colors.accent }]} />
-                                <Text style={[styles.sectionCoachStatText, { color: colors.inkSecondary }]}>
-                                  {secReport.what_went_right.length} nailed
-                                </Text>
-                                {secReport.what_went_wrong.length > 0 ? (
+                                {hasCoachReview(secReport) ? (
                                   <>
-                                    <View style={[styles.miniDot, { backgroundColor: colors.warning }]} />
-                                    <Text style={[styles.sectionCoachStatText, { color: colors.warning }]}>
-                                      {secReport.what_went_wrong.length} needs work
+                                    <View style={[styles.miniDot, { backgroundColor: colors.accent }]} />
+                                    <Text style={[styles.sectionCoachStatText, { color: colors.inkSecondary }]}>
+                                      {secReport.what_went_right.length} nailed
+                                    </Text>
+                                    {secReport.what_went_wrong.length > 0 ? (
+                                      <>
+                                        <View style={[styles.miniDot, { backgroundColor: colors.warning }]} />
+                                        <Text style={[styles.sectionCoachStatText, { color: colors.warning }]}>
+                                          {secReport.what_went_wrong.length} needs work
+                                        </Text>
+                                      </>
+                                    ) : null}
+                                  </>
+                                ) : (
+                                  <>
+                                    <View style={[styles.miniDot, { backgroundColor: colors.accent }]} />
+                                    <Text style={[styles.sectionCoachStatText, { color: colors.inkSecondary }]}>
+                                      {(secReport.quiz_log || []).filter((q) => q.correct).length}/
+                                      {(secReport.quiz_log || []).length} right
                                     </Text>
                                   </>
-                                ) : null}
+                                )}
                               </View>
                             </View>
                             <ChevronRight size={16} color={colors.inkTertiary} strokeWidth={2.2} />
@@ -455,6 +492,13 @@ export default function DeckDetailScreen() {
           </View>
         </>
       )}
+
+      <RenameDeckModal
+        visible={renameOpen}
+        initialTitle={deck?.title || ''}
+        onClose={() => setRenameOpen(false)}
+        onSave={handleRenameDeck}
+      />
 
       {/* Section-Scoped AI Coach Report & Manuscript Sheet */}
       <Modal
@@ -558,6 +602,18 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: -0.45,
     lineHeight: 25,
+  },
+  headlineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  editTitleBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   progressRow: {
     flexDirection: 'row',

@@ -413,6 +413,21 @@ class DeckStore:
         with self._session_factory() as db:
             return len(db.scalars(select(DeckRow.id)).all())
 
+    def rename(self, deck_id: str, title: str, user_id: str | None = None) -> StudyDeck | None:
+        cleaned = title.strip()[:160]
+        if not cleaned:
+            return None
+        with self._session_factory() as db:
+            row = db.get(DeckRow, deck_id)
+            if row is None:
+                return None
+            if user_id and row.user_id != user_id:
+                return None
+            row.title = cleaned
+            db.commit()
+            db.refresh(row)
+            return _row_to_deck(row)
+
     def delete(self, deck_id: str, user_id: str | None = None) -> bool:
         with self._session_factory() as db:
             row = db.get(DeckRow, deck_id)

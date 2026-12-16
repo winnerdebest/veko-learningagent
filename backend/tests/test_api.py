@@ -962,5 +962,53 @@ def test_voice_session_ai_end_saves_progress_quiz_and_usage(monkeypatch) -> None
     asyncio.run(_run_case("ask"))
 
 
+def test_rename_deck_endpoint_and_user_isolation() -> None:
+    from app.auth import create_access_token
+    from app.models import StudyDeck, StudySection
+    from app.store import deck_store
+
+    owner_id = "rename_owner_1"
+    other_id = "rename_other_2"
+    did = "rename_deck_test_1"
+    deck_store.save(
+        StudyDeck(
+            deck_id=did,
+            filename="lecture.pdf",
+            source_pages=2,
+            title="Original Title",
+            summary=["s1"],
+            sections=[StudySection(title="Intro", explanation="Basics.")],
+        ),
+        user_id=owner_id,
+    )
+    owner_headers = {"Authorization": f"Bearer {create_access_token(owner_id)}"}
+    other_headers = {"Authorization": f"Bearer {create_access_token(other_id)}"}
+
+    try:
+        # Reject blank title
+        blank_resp = client.patch(f"/api/decks/{did}", json={"title": "   "}, headers=owner_headers)
+        assert blank_resp.status_code == 400
+
+        # Reject other user
+        other_resp = client.patch(f"/api/decks/{did}", json={"title": "Hijack"}, headers=other_headers)
+        assert other_resp.status_code == 404
+
+        # Owner rename persists
+        ok_resp = client.patch(
+            f"/api/decks/{did}",
+            json={"title": "  BIO 201 Midterm Notes  "},
+            headers=owner_headers,
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["title"] == "BIO 201 Midterm Notes"
+
+        fetched = client.get(f"/api/decks/{did}", headers=owner_headers)
+        assert fetched.status_code == 200
+        assert fetched.json()["title"] == "BIO 201 Midterm Notes"
+    finally:
+        deck_store.delete(did, user_id=owner_id)
+
+
+
 
 

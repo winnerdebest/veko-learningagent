@@ -109,6 +109,10 @@ class DeckSummary(BaseModel):
     created_at: datetime
 
 
+class DeckUpdateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=160)
+
+
 class AnswerRecord(BaseModel):
     question_id: str
     correct: bool
