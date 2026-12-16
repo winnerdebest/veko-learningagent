@@ -25,7 +25,6 @@ import {
   Moon,
   Pencil,
   ShieldCheck,
-  Sparkles,
   Target,
   Zap,
 } from 'lucide-react-native';
@@ -109,6 +108,16 @@ export default function ProfileScreen() {
     Linking.openURL(url).catch(() => {});
   };
 
+  const GOAL_DISPLAY: Record<string, string> = {
+    'Cramming last minute': 'Ace an upcoming exam',
+    'Zoning out reading PDFs': 'Stop zoning out on PDFs',
+    'Blanking during exams': 'Stop blanking on tests',
+    'Dense complex concepts': 'Make hard topics click',
+  };
+  const focusDisplay =
+    (user?.study_struggle && GOAL_DISPLAY[user.study_struggle]) ||
+    user?.study_struggle ||
+    'Active Recall';
   const activeVibe: TutorVibe = user?.default_vibe || 'chill';
   const activeVibeObj = VIBES.find((v) => v.id === activeVibe) || VIBES[0];
 
@@ -227,7 +236,12 @@ export default function ProfileScreen() {
           </View>
 
           <Text style={[styles.schoolSub, { color: colors.inkSecondary }]}>
-            {[user?.department, user?.education_level].filter(Boolean).join(' · ') || 'Veko Learner'}
+            {[
+              user?.department && user.department !== 'General Studies' ? user.department : '',
+              user?.education_level,
+            ]
+              .filter(Boolean)
+              .join(' · ') || 'Veko Learner'}
           </Text>
 
           {user?.email ? (
@@ -303,9 +317,9 @@ export default function ProfileScreen() {
               <Target size={16} color={colors.accent} strokeWidth={2} />
             </View>
             <Text style={[styles.tileFocusVal, { color: colors.ink }]} numberOfLines={2}>
-              {user?.study_struggle || 'Active Recall'}
+              {focusDisplay}
             </Text>
-            <Text style={[styles.tileLabel, { color: colors.inkSecondary }]}>Current Focus</Text>
+            <Text style={[styles.tileLabel, { color: colors.inkSecondary }]}>Main Goal</Text>
           </GroupedCard>
         </Animated.View>
 
@@ -515,29 +529,6 @@ export default function ProfileScreen() {
               <Text style={[styles.settingTitle, { color: colors.ink }]}>Edit Study Profile</Text>
               <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
             </Pressable>
-
-            {__DEV__ ? (
-              <>
-                <View style={[styles.divider, { backgroundColor: colors.border }]} />
-                <Pressable
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    router.push('/onboarding?preview=1');
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Preview New Onboarding"
-                  style={styles.settingRow}
-                >
-                  <View style={[styles.iosIcon, { backgroundColor: colors.ink }]}>
-                    <Sparkles size={14} color={colors.bg} strokeWidth={2.2} />
-                  </View>
-                  <Text style={[styles.settingTitle, { color: colors.ink }]}>
-                    Preview Onboarding
-                  </Text>
-                  <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
-                </Pressable>
-              </>
-            ) : null}
 
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
             <Pressable onPress={handleSignOut} style={styles.settingRow}>

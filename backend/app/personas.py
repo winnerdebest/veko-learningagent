@@ -416,6 +416,17 @@ def build_system_instruction(
             + ", ".join(parts)
             + "."
         )
+        missing_first_call = []
+        if not profile.next_exam_date:
+            missing_first_call.append("when their next exam is")
+        if not profile.country:
+            missing_first_call.append("what country they study in")
+        if missing_first_call:
+            profile_block += (
+                " In your quick opening, casually ask "
+                + " and ".join(missing_first_call)
+                + " (brief, 1 sentence) and save any answer via save_student_profile."
+            )
     else:
         profile_block = "No profile yet. You haven't met this student yet! Ask their name & department naturally first."
 

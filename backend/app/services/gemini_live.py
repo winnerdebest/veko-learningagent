@@ -160,7 +160,7 @@ RECORD_ANSWER_TOOL = types.Tool(
             name="save_student_profile",
             description=(
                 "Save personal details learned during the warm-up chat (name, department/major, "
-                "exam stress level, whether they already read the PDF, exam timing) so Veko "
+                "country, next exam date, exam stress level, whether they already read the PDF, exam timing) so Veko "
                 "personalizes the session and remembers them next time."
             ),
             parameters=types.Schema(
@@ -168,6 +168,14 @@ RECORD_ANSWER_TOOL = types.Tool(
                 properties={
                     "name": types.Schema(type=types.Type.STRING, description="Student's first name."),
                     "department": types.Schema(type=types.Type.STRING, description="Major or department."),
+                    "country": types.Schema(
+                        type=types.Type.STRING,
+                        description="Country or curriculum the student studies under, e.g. Nigeria, UK, US.",
+                    ),
+                    "next_exam_date": types.Schema(
+                        type=types.Type.STRING,
+                        description="Target exam date or timeframe, e.g. May 14, next Friday, in 2 weeks.",
+                    ),
                     "exam_anxiety": types.Schema(
                         type=types.Type.STRING,
                         description="How scared/stressed they feel, e.g. chilling, nervous, terrified.",
@@ -1780,15 +1788,24 @@ async def run_voice_quiz_session(
                                                 )
                                         elif fc.name == "save_student_profile":
                                             args = fc.args or {}
+                                            update_kwargs = {
+                                                k: v
+                                                for k, v in {
+                                                    "name": args.get("name"),
+                                                    "department": args.get("department"),
+                                                    "country": args.get("country"),
+                                                    "next_exam_date": args.get("next_exam_date") or args.get("exam_timing"),
+                                                    "exam_anxiety": args.get("exam_anxiety"),
+                                                    "prior_familiarity": args.get("prior_familiarity"),
+                                                    "exam_timing": args.get("exam_timing"),
+                                                    "notes": args.get("notes"),
+                                                }.items()
+                                                if v and str(v).strip()
+                                            }
                                             updated = await asyncio.to_thread(
                                                 profile_store.update,
                                                 user_id=user_id,
-                                                name=args.get("name", ""),
-                                                department=args.get("department", ""),
-                                                exam_anxiety=args.get("exam_anxiety", ""),
-                                                prior_familiarity=args.get("prior_familiarity", ""),
-                                                exam_timing=args.get("exam_timing", ""),
-                                                notes=args.get("notes", ""),
+                                                **update_kwargs,
                                             )
                                             await _safe_send_json(
                                                 websocket,

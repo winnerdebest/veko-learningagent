@@ -22,89 +22,95 @@ import { GroupedCard } from '@/components/ui/GroupedCard';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/theme/ThemeProvider';
-import { RADII, SPACING } from '@/theme/tokens';
+import { getPersonaPalette, RADII, SPACING } from '@/theme/tokens';
 
-const EXAM_SYSTEMS = [
-  { label: 'US College', sub: 'University & undergrad courses', country: 'United States', system: 'US University' },
-  { label: 'High School / AP', sub: 'AP, SAT, ACT & finals', country: 'United States', system: 'High School / AP' },
-  { label: 'UK Uni / A-Level', sub: 'GCSE, A-Level & Russell Group', country: 'United Kingdom', system: 'UK / A-Level' },
-  { label: 'Nigeria Uni / WAEC', sub: 'University exams, JAMB & WAEC', country: 'Nigeria', system: 'WAEC / University' },
-  { label: 'International / Other', sub: 'Med, law, certifications & self-study', country: 'Global', system: 'General' },
-] as const;
-
-const EDUCATION_LEVELS = [
-  { label: 'High School', sub: 'Secondary school & entrance exams' },
-  { label: 'Undergraduate', sub: 'Bachelor’s degree & college courses' },
-  { label: 'Postgrad', sub: 'Master’s, PhD & graduate seminars' },
-  { label: 'Med / Law', sub: 'Clinical, board & professional exams' },
-  { label: 'Self-Study', sub: 'Independent learning & certifications' },
-] as const;
-
-const STRUGGLES = [
+const GOALS = [
   {
     id: 'Cramming last minute',
-    short: 'Cramming',
-    label: 'Cramming the night before',
-    sub: 'Hit the high-yield exam traps first',
+    label: 'Ace an upcoming exam',
+    sub: 'Focus on high-yield exam traps',
   },
   {
     id: 'Zoning out reading PDFs',
-    short: 'Zoning out',
-    label: 'Zoning out reading long PDFs',
-    sub: 'Stay locked in by talking through slides',
+    label: 'Stop zoning out on PDFs',
+    sub: 'Turn long slides into voice talks',
   },
   {
     id: 'Blanking during exams',
-    short: 'Exam recall',
-    label: 'Blanking when exam questions hit',
-    sub: 'Drill active recall until answers stick',
+    label: 'Stop blanking on tests',
+    sub: 'Drill active recall out loud',
   },
   {
     id: 'Dense complex concepts',
-    short: 'Dense concepts',
-    label: 'Breaking down dense concepts',
-    sub: 'Plain English explanations & analogies',
+    label: 'Make hard topics click',
+    sub: 'Plain-English explanations',
   },
 ] as const;
 
-type PickerKind = 'system' | 'level' | 'struggle' | null;
+const STARTING_LEVELS = [
+  { id: 'Fundamentals', label: 'Fundamentals', sub: 'Build core concepts step by step' },
+  { id: 'Intermediate', label: 'Intermediate', sub: 'Mix clear breakdowns with recall drills' },
+  { id: 'Exam-Ready', label: 'Exam-Ready', sub: 'Fast pacing and tougher exam traps' },
+  { id: '', label: 'Not set', sub: 'Let Veko adapt live during sessions' },
+] as const;
+
+const TUTOR_VIBES: { id: TutorVibe; label: string; sub: string }[] = [
+  { id: 'chill', label: 'Chill Study Buddy', sub: 'Calm, patient, step by step' },
+  { id: 'savage', label: 'Savage Tutor', sub: 'Direct feedback, zero excuses' },
+  { id: 'brainrot', label: 'Brainrot / ELI5', sub: 'Fast analogies that actually stick' },
+];
+
+const QUICK_SUBJECTS = [
+  'Biology',
+  'Computer Science',
+  'Medicine / Nursing',
+  'Law',
+  'Business / Econ',
+  'Engineering',
+  'Psychology',
+] as const;
+
+type PickerKind = 'goal' | 'level' | 'vibe' | null;
 
 export default function EditProfileScreen() {
   const router = useRouter();
-  const { colors } = useTheme();
+  const { colors, mode } = useTheme();
   const { user, saveOnboarding } = useAuth();
 
-  const initialSystem = useMemo(() => {
-    const saved = (user?.exam_system || '').toLowerCase();
-    const match = EXAM_SYSTEMS.find(
-      (s) => s.system.toLowerCase() === saved || s.label.toLowerCase() === saved
-    );
-    return match ? match.label : EXAM_SYSTEMS[0].label;
-  }, [user?.exam_system]);
-
   const initialName = user?.name || '';
-  const initialDepartment = user?.department || '';
-  const initialLevel = user?.education_level || 'Undergraduate';
-  const initialStruggle = user?.study_struggle || STRUGGLES[0].id;
+  const initialSubject =
+    user?.department && user.department !== 'General Studies' ? user.department : '';
+  const initialGoal = user?.study_struggle || GOALS[0].id;
+  const initialLevel = user?.education_level || '';
+  const initialVibe: TutorVibe = user?.default_vibe || 'chill';
+  const initialExamDate = user?.next_exam_date || '';
+  const initialCountry = user?.country || '';
 
   const [name, setName] = useState(initialName);
-  const [department, setDepartment] = useState(initialDepartment);
-  const [examSystem, setExamSystem] = useState<string>(initialSystem);
-  const [educationLevel, setEducationLevel] = useState<string>(initialLevel);
-  const [struggle, setStruggle] = useState<string>(initialStruggle);
+  const [subject, setSubject] = useState(initialSubject);
+  const [goalId, setGoalId] = useState<string>(initialGoal);
+  const [startingLevel, setStartingLevel] = useState<string>(initialLevel);
+  const [vibe, setVibe] = useState<TutorVibe>(initialVibe);
+  const [examDate, setExamDate] = useState(initialExamDate);
+  const [country, setCountry] = useState(initialCountry);
   const [activePicker, setActivePicker] = useState<PickerKind>(null);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const isDirty =
     name.trim() !== initialName.trim() ||
-    department.trim() !== initialDepartment.trim() ||
-    examSystem !== initialSystem ||
-    educationLevel !== initialLevel ||
-    struggle !== initialStruggle;
+    subject.trim() !== initialSubject.trim() ||
+    goalId !== initialGoal ||
+    startingLevel !== initialLevel ||
+    vibe !== initialVibe ||
+    examDate.trim() !== initialExamDate.trim() ||
+    country.trim() !== initialCountry.trim();
 
-  const activeVibe: TutorVibe = user?.default_vibe || 'chill';
-  const activeStruggleObj = STRUGGLES.find((s) => s.id === struggle) || STRUGGLES[0];
+  const persona = getPersonaPalette(mode, vibe);
+  const activeGoalObj = GOALS.find((g) => g.id === goalId) || GOALS[0];
+  const activeVibeObj = TUTOR_VIBES.find((v) => v.id === vibe) || TUTOR_VIBES[0];
+  const activeLevelLabel =
+    STARTING_LEVELS.find((l) => l.id === startingLevel)?.label || startingLevel || 'Not set';
 
   const handleClose = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -120,14 +126,14 @@ export default function EditProfileScreen() {
     setErrorMsg(null);
     setSaving(true);
     try {
-      const sysMeta = EXAM_SYSTEMS.find((item) => item.label === examSystem) || EXAM_SYSTEMS[0];
       await saveOnboarding({
         name: name.trim() || 'Student',
-        country: sysMeta.country,
-        exam_system: sysMeta.system,
-        education_level: educationLevel,
-        department: department.trim() || 'General Studies',
-        study_struggle: struggle,
+        department: subject.trim() || 'My Studies',
+        study_struggle: goalId,
+        education_level: startingLevel,
+        default_vibe: vibe,
+        next_exam_date: examDate.trim(),
+        country: country.trim(),
         onboarding_completed: true,
       });
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
@@ -145,32 +151,32 @@ export default function EditProfileScreen() {
   };
 
   const pickerMeta = useMemo(() => {
-    if (activePicker === 'system') {
+    if (activePicker === 'goal') {
       return {
-        title: 'Exam System',
-        options: EXAM_SYSTEMS.map((s) => ({ id: s.label, label: s.label, sub: s.sub })),
-        selectedId: examSystem,
-        onPick: (id: string) => setExamSystem(id),
+        title: 'Main Goal',
+        options: GOALS.map((g) => ({ id: g.id, label: g.label, sub: g.sub })),
+        selectedId: goalId,
+        onPick: (id: string) => setGoalId(id),
       };
     }
     if (activePicker === 'level') {
       return {
-        title: 'Education Level',
-        options: EDUCATION_LEVELS.map((l) => ({ id: l.label, label: l.label, sub: l.sub })),
-        selectedId: educationLevel,
-        onPick: (id: string) => setEducationLevel(id),
+        title: 'Starting Level',
+        options: STARTING_LEVELS.map((l) => ({ id: l.id, label: l.label, sub: l.sub })),
+        selectedId: startingLevel,
+        onPick: (id: string) => setStartingLevel(id),
       };
     }
-    if (activePicker === 'struggle') {
+    if (activePicker === 'vibe') {
       return {
-        title: 'Study Focus',
-        options: STRUGGLES.map((s) => ({ id: s.id, label: s.label, sub: s.sub })),
-        selectedId: struggle,
-        onPick: (id: string) => setStruggle(id),
+        title: 'Tutor Vibe',
+        options: TUTOR_VIBES.map((v) => ({ id: v.id, label: v.label, sub: v.sub })),
+        selectedId: vibe,
+        onPick: (id: string) => setVibe(id as TutorVibe),
       };
     }
     return null;
-  }, [activePicker, educationLevel, examSystem, struggle]);
+  }, [activePicker, goalId, startingLevel, vibe]);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]} edges={['top']}>
@@ -198,13 +204,13 @@ export default function EditProfileScreen() {
           style={[styles.navActionBtn, { alignItems: 'flex-end' }]}
         >
           {saving ? (
-            <ActivityIndicator size="small" color={colors.accent} />
+            <ActivityIndicator size="small" color={persona.text} />
           ) : (
             <Text
               style={[
                 styles.navSaveText,
                 {
-                  color: colors.accent,
+                  color: persona.text,
                   opacity: isDirty ? 1 : 0.35,
                 },
               ]}
@@ -226,16 +232,16 @@ export default function EditProfileScreen() {
         >
           {/* Compact Live Identity Preview */}
           <View style={styles.previewHeader}>
-            <VekoCompanion mood={activeVibe as VekoMood} size={56} speaking={false} />
+            <VekoCompanion mood={vibe as VekoMood} size={62} compact speaking={false} />
             <Text style={[styles.previewName, { color: colors.ink }]} numberOfLines={1}>
               {name.trim() || 'Student'}
             </Text>
             <Text style={[styles.previewSub, { color: colors.inkSecondary }]} numberOfLines={1}>
-              {[department.trim() || 'General Studies', educationLevel].filter(Boolean).join(' · ')}
+              {[subject.trim(), startingLevel].filter(Boolean).join(' · ') || activeVibeObj.label}
             </Text>
           </View>
 
-          {/* Apple Contacts-Style Inline Identity Rows */}
+          {/* Identity: Name & Subject */}
           <View style={styles.section}>
             <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>IDENTITY</Text>
             <GroupedCard padded={false} style={styles.card}>
@@ -246,6 +252,7 @@ export default function EditProfileScreen() {
                   onChangeText={setName}
                   placeholder="Your name"
                   placeholderTextColor={colors.inkTertiary}
+                  autoCapitalize="words"
                   returnKeyType="next"
                   textAlign="right"
                   accessibilityLabel="Your name"
@@ -254,40 +261,75 @@ export default function EditProfileScreen() {
               </View>
               <View style={[styles.divider, { backgroundColor: colors.border }]} />
               <View style={styles.inlineRow}>
-                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Major</Text>
+                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Subject</Text>
                 <TextInput
-                  value={department}
-                  onChangeText={setDepartment}
-                  placeholder="e.g. Computer Science"
+                  value={subject}
+                  onChangeText={setSubject}
+                  placeholder="What are you studying?"
                   placeholderTextColor={colors.inkTertiary}
+                  autoCapitalize="words"
                   returnKeyType="done"
                   textAlign="right"
-                  accessibilityLabel="Major or course"
+                  accessibilityLabel="Subject"
                   style={[styles.inlineInput, { color: colors.inkSecondary }]}
                 />
               </View>
             </GroupedCard>
+
+            {/* Quick subject chips matching onboarding */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.quickChipRow}
+            >
+              {QUICK_SUBJECTS.map((item) => {
+                const active = subject.trim().toLowerCase() === item.toLowerCase();
+                return (
+                  <Pressable
+                    key={item}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setSubject(item);
+                    }}
+                    style={[
+                      styles.quickChip,
+                      {
+                        backgroundColor: active ? persona.softBg : colors.surface,
+                        borderColor: active ? persona.border : colors.borderStrong,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.quickChipText,
+                        { color: active ? persona.text : colors.inkSecondary },
+                      ]}
+                    >
+                      {item}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
           </View>
 
-          {/* Clean iOS Disclosure Rows (Tap Opens Native Sheet Picker) */}
+          {/* Study Plan: Main Goal, Starting Level, Tutor Vibe */}
           <View style={styles.section}>
-            <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>
-              STUDY PREFERENCES
-            </Text>
+            <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>STUDY PLAN</Text>
             <GroupedCard padded={false} style={styles.card}>
               <Pressable
-                onPress={() => openPicker('system')}
+                onPress={() => openPicker('goal')}
                 accessibilityRole="button"
-                accessibilityLabel={`Exam System, currently ${examSystem}`}
+                accessibilityLabel={`Main Goal, currently ${activeGoalObj.label}`}
                 style={({ pressed }) => [styles.disclosureRow, { opacity: pressed ? 0.65 : 1 }]}
               >
-                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Exam System</Text>
+                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Main Goal</Text>
                 <View style={styles.disclosureRight}>
                   <Text
                     style={[styles.disclosureValue, { color: colors.inkSecondary }]}
                     numberOfLines={1}
                   >
-                    {examSystem}
+                    {activeGoalObj.label}
                   </Text>
                   <ChevronRight size={16} color={colors.inkTertiary} strokeWidth={2} />
                 </View>
@@ -298,16 +340,16 @@ export default function EditProfileScreen() {
               <Pressable
                 onPress={() => openPicker('level')}
                 accessibilityRole="button"
-                accessibilityLabel={`Education Level, currently ${educationLevel}`}
+                accessibilityLabel={`Starting Level, currently ${activeLevelLabel}`}
                 style={({ pressed }) => [styles.disclosureRow, { opacity: pressed ? 0.65 : 1 }]}
               >
-                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Level</Text>
+                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Starting Level</Text>
                 <View style={styles.disclosureRight}>
                   <Text
                     style={[styles.disclosureValue, { color: colors.inkSecondary }]}
                     numberOfLines={1}
                   >
-                    {educationLevel}
+                    {activeLevelLabel}
                   </Text>
                   <ChevronRight size={16} color={colors.inkTertiary} strokeWidth={2} />
                 </View>
@@ -316,26 +358,63 @@ export default function EditProfileScreen() {
               <View style={[styles.divider, { backgroundColor: colors.border }]} />
 
               <Pressable
-                onPress={() => openPicker('struggle')}
+                onPress={() => openPicker('vibe')}
                 accessibilityRole="button"
-                accessibilityLabel={`Study Focus, currently ${activeStruggleObj.label}`}
+                accessibilityLabel={`Tutor Vibe, currently ${activeVibeObj.label}`}
                 style={({ pressed }) => [styles.disclosureRow, { opacity: pressed ? 0.65 : 1 }]}
               >
-                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Study Focus</Text>
+                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Tutor Vibe</Text>
                 <View style={styles.disclosureRight}>
                   <Text
                     style={[styles.disclosureValue, { color: colors.inkSecondary }]}
                     numberOfLines={1}
                   >
-                    {activeStruggleObj.short}
+                    {activeVibeObj.label}
                   </Text>
                   <ChevronRight size={16} color={colors.inkTertiary} strokeWidth={2} />
                 </View>
               </Pressable>
             </GroupedCard>
+          </View>
+
+          {/* Optional Exam Details (collected in first call or edited here) */}
+          <View style={styles.section}>
+            <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>
+              EXAM DETAILS (OPTIONAL)
+            </Text>
+            <GroupedCard padded={false} style={styles.card}>
+              <View style={styles.inlineRow}>
+                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Next Exam Date</Text>
+                <TextInput
+                  value={examDate}
+                  onChangeText={setExamDate}
+                  placeholder="e.g. May 14"
+                  placeholderTextColor={colors.inkTertiary}
+                  returnKeyType="next"
+                  textAlign="right"
+                  accessibilityLabel="Next exam date"
+                  style={[styles.inlineInput, { color: colors.inkSecondary }]}
+                />
+              </View>
+              <View style={[styles.divider, { backgroundColor: colors.border }]} />
+              <View style={styles.inlineRow}>
+                <Text style={[styles.inlineLabel, { color: colors.ink }]}>Country</Text>
+                <TextInput
+                  value={country}
+                  onChangeText={setCountry}
+                  placeholder="e.g. United States"
+                  placeholderTextColor={colors.inkTertiary}
+                  autoCapitalize="words"
+                  returnKeyType="done"
+                  textAlign="right"
+                  accessibilityLabel="Country"
+                  style={[styles.inlineInput, { color: colors.inkSecondary }]}
+                />
+              </View>
+            </GroupedCard>
 
             <Text style={[styles.helperFootnote, { color: colors.inkTertiary }]}>
-              Veko tailors explanations, analogies, and exam trap drills to your study profile.
+              Veko uses these details to tailor pacing, examples, and exam prep drills.
             </Text>
           </View>
 
@@ -374,7 +453,7 @@ export default function EditProfileScreen() {
                 {pickerMeta?.options.map((opt, idx) => {
                   const selected = pickerMeta.selectedId === opt.id;
                   return (
-                    <View key={opt.id}>
+                    <View key={opt.id || '__unset__'}>
                       <Pressable
                         onPress={() => {
                           Haptics.selectionAsync().catch(() => {});
@@ -393,7 +472,7 @@ export default function EditProfileScreen() {
                             style={[
                               styles.sheetOptionLabel,
                               {
-                                color: selected ? colors.accent : colors.ink,
+                                color: selected ? persona.text : colors.ink,
                                 fontWeight: selected ? '600' : '500',
                               },
                             ]}
@@ -407,7 +486,7 @@ export default function EditProfileScreen() {
                           ) : null}
                         </View>
                         {selected ? (
-                          <Check size={18} color={colors.accent} strokeWidth={2.6} />
+                          <Check size={18} color={persona.text} strokeWidth={2.6} />
                         ) : null}
                       </Pressable>
                       {idx < pickerMeta.options.length - 1 ? (
@@ -429,7 +508,6 @@ const styles = StyleSheet.create({
   safe: { flex: 1 },
   flex: { flex: 1 },
 
-  // iOS Modal Nav Bar
   navBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -460,11 +538,10 @@ const styles = StyleSheet.create({
   scrollContent: {
     paddingHorizontal: 20,
     paddingTop: 22,
-    paddingBottom: 36,
-    gap: 24,
+    paddingBottom: 40,
+    gap: 22,
   },
 
-  // Compact Live Identity Header
   previewHeader: {
     alignItems: 'center',
     gap: 3,
@@ -479,7 +556,6 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
   },
 
-  // Grouped iOS Form Sections
   section: {
     gap: 8,
   },
@@ -504,31 +580,46 @@ const styles = StyleSheet.create({
   inlineLabel: {
     fontSize: 15.5,
     fontWeight: '500',
-    letterSpacing: -0.2,
   },
   inlineInput: {
     flex: 1,
     fontSize: 15.5,
-    paddingVertical: 10,
+    paddingVertical: 12,
+  },
+  quickChipRow: {
+    gap: 8,
+    paddingTop: 2,
+    paddingHorizontal: 2,
+  },
+  quickChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+  },
+  quickChipText: {
+    fontSize: 12.5,
+    fontWeight: '600',
   },
   disclosureRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    paddingVertical: 13,
     minHeight: 50,
     gap: 12,
   },
   disclosureRight: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'flex-end',
     gap: 6,
-    flexShrink: 1,
   },
   disclosureValue: {
     fontSize: 15,
     textAlign: 'right',
+    flexShrink: 1,
   },
   divider: {
     height: StyleSheet.hairlineWidth,
@@ -536,61 +627,59 @@ const styles = StyleSheet.create({
   },
   helperFootnote: {
     fontSize: 12.5,
-    lineHeight: 17.5,
-    paddingHorizontal: 6,
+    lineHeight: 18,
+    marginLeft: 6,
     marginTop: 2,
   },
   errorText: {
     fontSize: 13.5,
+    fontWeight: '600',
     textAlign: 'center',
   },
 
-  // Native Frosted Picker Sheet
   sheetBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.42)',
+    backgroundColor: 'rgba(0, 0, 0, 0.36)',
     justifyContent: 'flex-end',
   },
   sheetContainer: {
     borderTopLeftRadius: 26,
     borderTopRightRadius: 26,
-    borderTopWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   sheetInner: {
     paddingHorizontal: 20,
     paddingTop: 10,
-    paddingBottom: Platform.OS === 'ios' ? 34 : 20,
+    paddingBottom: 34,
   },
   sheetHandle: {
-    width: 36,
+    width: 38,
     height: 4.5,
-    borderRadius: RADII.pill,
+    borderRadius: 3,
     alignSelf: 'center',
     marginBottom: 14,
   },
   sheetTitle: {
-    fontSize: 17,
+    fontSize: 18,
     fontWeight: '700',
     letterSpacing: -0.35,
-    marginBottom: 10,
+    marginBottom: 12,
   },
   sheetList: {
-    marginTop: 2,
+    gap: 2,
   },
   sheetRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    paddingVertical: 12,
     gap: 12,
-    paddingVertical: 13,
-    minHeight: 52,
   },
   sheetOptionLabel: {
-    fontSize: 15.5,
-    letterSpacing: -0.2,
+    fontSize: 16,
   },
   sheetOptionSub: {
-    fontSize: 12.5,
+    fontSize: 13,
     marginTop: 2,
   },
   sheetDivider: {

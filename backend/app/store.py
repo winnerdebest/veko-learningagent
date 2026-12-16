@@ -231,6 +231,7 @@ class UserStore:
             "theme_preference",
             "onboarding_completed",
         }
+        clearable_optional = {"country", "exam_system", "education_level", "next_exam_date"}
         with self._session_factory() as db:
             row = db.get(UserRow, user_id)
             if row is None:
@@ -243,7 +244,7 @@ class UserStore:
                     setattr(row, k, v)
                 else:
                     val = str(v).strip()
-                    if val:
+                    if val or k in clearable_optional:
                         setattr(row, k, val)
             row.updated_at = datetime.now(timezone.utc)
             db.commit()

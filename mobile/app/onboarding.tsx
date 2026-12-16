@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -13,7 +12,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as SecureStore from 'expo-secure-store';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useRouter } from 'expo-router';
 import Svg, { Defs, RadialGradient, Rect, Stop } from 'react-native-svg';
 import Animated, {
   FadeIn,
@@ -365,43 +364,44 @@ function TutorExpandableCard({
                 ))}
               </View>
 
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={
-                  isPlaying
-                    ? `Stop ${item.title} voice sample`
-                    : `Play ${item.title} voice sample`
-                }
-                onPress={(e) => {
-                  e.stopPropagation();
-                  onToggleSample();
-                }}
-                style={[
-                  styles.playPill,
-                  {
-                    backgroundColor: isPlaying ? palette.solid : colors.surface,
-                    borderColor: palette.border,
-                    opacity: canPlaySamples ? 1 : 0.72,
-                  },
-                ]}
-              >
-                {isPlaying ? (
-                  <>
-                    <Square size={11} color={palette.onSolid} fill={palette.onSolid} />
-                    <MiniWaveform active color={palette.onSolid} />
-                  </>
-                ) : (
-                  <>
-                    <Volume2 size={14} color={palette.text} strokeWidth={2.2} />
-                    <Text
-                      maxFontSizeMultiplier={1.2}
-                      style={[styles.playPillText, { color: palette.text }]}
-                    >
-                      Play
-                    </Text>
-                  </>
-                )}
-              </Pressable>
+              {canPlaySamples ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    isPlaying
+                      ? `Stop ${item.title} voice sample`
+                      : `Play ${item.title} voice sample`
+                  }
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    onToggleSample();
+                  }}
+                  style={[
+                    styles.playPill,
+                    {
+                      backgroundColor: isPlaying ? palette.solid : colors.surface,
+                      borderColor: palette.border,
+                    },
+                  ]}
+                >
+                  {isPlaying ? (
+                    <>
+                      <Square size={11} color={palette.onSolid} fill={palette.onSolid} />
+                      <MiniWaveform active color={palette.onSolid} />
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 size={14} color={palette.text} strokeWidth={2.2} />
+                      <Text
+                        maxFontSizeMultiplier={1.2}
+                        style={[styles.playPillText, { color: palette.text }]}
+                      >
+                        Play
+                      </Text>
+                    </>
+                  )}
+                </Pressable>
+              ) : null}
             </View>
           </Animated.View>
         ) : null}
@@ -412,8 +412,6 @@ function TutorExpandableCard({
 
 export default function OnboardingScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ preview?: string }>();
-  const isPreviewMode = params.preview === '1';
 
   const { colors, mode } = useTheme();
   const { fontScale } = useWindowDimensions();
@@ -469,25 +467,24 @@ export default function OnboardingScreen() {
 
   // Check on-device-only under-13 block flag on mount
   useEffect(() => {
-    if (isPreviewMode) return;
     SecureStore.getItemAsync(AGE_BLOCK_KEY)
       .then((val) => {
         if (val === '1') setAgeBlocked(true);
       })
       .catch(() => {});
-  }, [isPreviewMode]);
+  }, []);
 
   useEffect(() => {
     trackOnboardingEvent({ name: 'onboarding_welcome_viewed', theme_mode: mode });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Redirect already-onboarded signed-in users unless previewing
+  // Redirect already-onboarded signed-in users back to Study Desk
   useEffect(() => {
-    if (!isPreviewMode && token && user?.onboarding_completed) {
+    if (token && user?.onboarding_completed) {
       router.replace('/(tabs)');
     }
-  }, [isPreviewMode, router, token, user?.onboarding_completed]);
+  }, [router, token, user?.onboarding_completed]);
 
   // Stop any playing voice sample when leaving Tutor step
   useEffect(() => {
@@ -580,9 +577,7 @@ export default function OnboardingScreen() {
     }
     setAgeError(null);
     if (isAgeUnder13(parsedAge)) {
-      if (!isPreviewMode) {
-        await SecureStore.setItemAsync(AGE_BLOCK_KEY, '1').catch(() => {});
-      }
+      await SecureStore.setItemAsync(AGE_BLOCK_KEY, '1').catch(() => {});
       setAgeText('');
       setName('');
       setGoalId('');
@@ -625,15 +620,9 @@ export default function OnboardingScreen() {
   };
 
   const handleToggleSample = async (targetVibe: TutorVibe) => {
+    if (!samplePlayer.canPlaySamples) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setSelectedVibe(targetVibe);
-    if (!samplePlayer.canPlaySamples) {
-      Alert.alert(
-        'Voice preview ready in next build',
-        'The audio clips are bundled. Install the new EAS dev build to hear Veko speak here.'
-      );
-      return;
-    }
     if (playingVibe === targetVibe) {
       await samplePlayer.stop().catch(() => {});
       setPlayingVibe(null);
@@ -712,10 +701,6 @@ export default function OnboardingScreen() {
   };
 
   const handleCompleteOnboarding = async (goToUpload: boolean) => {
-    if (isPreviewMode) {
-      router.replace('/(tabs)');
-      return;
-    }
     setErrorMsg(null);
     setSubmitting(true);
     try {
