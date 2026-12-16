@@ -8,6 +8,8 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
+import { useReducedMotion } from '@/hooks/useReducedMotion';
+
 const COLORS = ['#0FA974', '#34D399', '#FFB800', '#38BDF8', '#FF5A5F', '#A855F7'];
 
 interface PieceSpec {
@@ -83,9 +85,10 @@ interface ConfettiBurstProps {
 
 export function ConfettiBurst({ triggerKey }: ConfettiBurstProps) {
   const { width, height } = useWindowDimensions();
+  const reducedMotion = useReducedMotion();
 
   const pieces = useMemo<PieceSpec[]>(() => {
-    if (triggerKey <= 0) return [];
+    if (triggerKey <= 0 || reducedMotion) return [];
     const count = 42;
     const out: PieceSpec[] = [];
     for (let i = 0; i < count; i++) {
@@ -114,7 +117,7 @@ export function ConfettiBurst({ triggerKey }: ConfettiBurstProps) {
     return out;
   }, [triggerKey, width, height]);
 
-  if (triggerKey <= 0) return null;
+  if (triggerKey <= 0 || reducedMotion) return null;
 
   return (
     <View key={triggerKey} pointerEvents="none" style={styles.overlay}>

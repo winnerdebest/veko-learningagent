@@ -237,6 +237,7 @@ export default function AuthScreen() {
     mode?: string;
     token?: string;
     error?: string;
+    next?: string;
   }>();
   const { colors } = useTheme();
   const { pendingOnboarding, login, register, loginWithApple, loginWithToken } = useAuth();
@@ -287,7 +288,11 @@ export default function AuthScreen() {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         setTimeout(() => {
           if (authed.onboarding_completed) {
-            router.replace('/(tabs)');
+            if (params.next === 'upload') {
+              router.replace('/(tabs)?openUpload=1');
+            } else {
+              router.replace('/(tabs)');
+            }
           } else {
             router.replace('/onboarding');
           }
@@ -299,7 +304,7 @@ export default function AuthScreen() {
         throw err;
       }
     },
-    [router]
+    [params.next, router]
   );
 
   const handleOAuthCallbackToken = useCallback(

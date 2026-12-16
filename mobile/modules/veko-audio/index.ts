@@ -15,6 +15,10 @@ export interface AudioPlaybackStateEvent {
   playing: boolean;
 }
 
+export interface SamplePlaybackEndEvent {
+  finished: boolean;
+}
+
 interface VekoAudioNativeModule {
   start(inputRate: number, outputRate: number): Promise<void>;
   stop(): Promise<void>;
@@ -22,6 +26,8 @@ interface VekoAudioNativeModule {
   setSpeakerphone?(enabled: boolean): void;
   playPcmBase64(base64: string): void;
   flushPlayback(): void;
+  playSamplePcmBase64?(base64: string, sampleRate: number): Promise<void>;
+  stopSample?(): Promise<void>;
   addListener(
     eventName: 'onAudioChunk',
     listener: (event: AudioChunkEvent) => void
@@ -34,12 +40,17 @@ interface VekoAudioNativeModule {
     eventName: 'onPlaybackState',
     listener: (event: AudioPlaybackStateEvent) => void
   ): EventSubscription;
+  addListener(
+    eventName: 'onSamplePlaybackEnd',
+    listener: (event: SamplePlaybackEndEvent) => void
+  ): EventSubscription;
 }
 
 const NativeModule = requireOptionalNativeModule<VekoAudioNativeModule>('VekoAudio');
 
 export const VekoAudio = {
   isAvailable: Boolean(NativeModule),
+  hasSamplePlayer: Boolean(NativeModule && typeof NativeModule.playSamplePcmBase64 === 'function'),
   start: async (inputRate = 16000, outputRate = 24000): Promise<void> => {
     if (!NativeModule) {
       throw new Error('VekoAudio native module requires the Veko Custom Dev Build.');
@@ -49,6 +60,16 @@ export const VekoAudio = {
   stop: async (): Promise<void> => {
     if (!NativeModule) return;
     return NativeModule.stop();
+  },
+  playSamplePcmBase64: async (base64: string, sampleRate = 16000): Promise<void> => {
+    if (!NativeModule || typeof NativeModule.playSamplePcmBase64 !== 'function') {
+      throw new Error('Playback-only sample player requires the updated Veko dev build.');
+    }
+    return NativeModule.playSamplePcmBase64(base64, sampleRate);
+  },
+  stopSample: async (): Promise<void> => {
+    if (!NativeModule || typeof NativeModule.stopSample !== 'function') return;
+    return NativeModule.stopSample();
   },
   setMuted: (muted: boolean): void => {
     NativeModule?.setMuted(muted);
@@ -88,6 +109,16 @@ export const VekoAudio = {
     if (!NativeModule) return null;
     try {
       return NativeModule.addListener('onPlaybackState', listener);
+    } catch {
+      return null;
+    }
+  },
+  addSamplePlaybackEndListener: (
+    listener: (event: SamplePlaybackEndEvent) => void
+  ): EventSubscription | null => {
+    if (!NativeModule) return null;
+    try {
+      return NativeModule.addListener('onSamplePlaybackEnd', listener);
     } catch {
       return null;
     }

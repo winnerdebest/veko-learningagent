@@ -7,6 +7,9 @@ public class VekoAudioModule: Module {
   private var engine: AVAudioEngine?
   private var playerNode: AVAudioPlayerNode?
   private var outFormat: AVAudioFormat?
+  private var sampleEngine: AVAudioEngine?
+  private var samplePlayer: AVAudioPlayerNode?
+  private var sampleGen: Int = 0
   private var configObserver: NSObjectProtocol?
   private var interruptionObserver: NSObjectProtocol?
   private var routeObserver: NSObjectProtocol?
@@ -31,7 +34,7 @@ public class VekoAudioModule: Module {
 
   public func definition() -> ModuleDefinition {
     Name("VekoAudio")
-    Events("onAudioChunk", "onAudioDebug", "onPlaybackState")
+    Events("onAudioChunk", "onAudioDebug", "onPlaybackState", "onSamplePlaybackEnd")
 
     AsyncFunction("start") { (inputRate: Double, outputRate: Double) in
       try self.startEngine(inputRate: inputRate, outputRate: outputRate)
@@ -39,6 +42,14 @@ public class VekoAudioModule: Module {
 
     AsyncFunction("stop") {
       self.stopEngine()
+    }
+
+    AsyncFunction("playSamplePcmBase64") { (base64: String, sampleRate: Double) in
+      try self.playSample(base64: base64, sampleRate: sampleRate)
+    }
+
+    AsyncFunction("stopSample") {
+      self.stopSample()
     }
 
     Function("setMuted") { (isMuted: Bool) in
@@ -149,6 +160,7 @@ public class VekoAudioModule: Module {
     }
 
     OnDestroy {
+      self.stopSample()
       self.stopEngine()
     }
   }
@@ -500,12 +512,120 @@ public class VekoAudioModule: Module {
     )
   }
 
+  private func stopSampleLocked(deactivateSession: Bool) {
+    sampleGen += 1
+    if let p = samplePlayer {
+      p.stop()
+    }
+    if let eng = sampleEngine {
+      eng.stop()
+      eng.reset()
+    }
+    samplePlayer = nil
+    sampleEngine = nil
+    if deactivateSession && !self.isStarted {
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+  }
+
+  /// Playback-only clip player (NO capture session, NO microphone permission).
+  /// Uses .playback + .spokenAudio so bundled tutor previews play even when iOS Silent Mode is enabled.
+  private func playSample(base64: String, sampleRate: Double) throws {
+    guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters),
+          data.count >= 2 else {
+      return
+    }
+    let rate = sampleRate > 0 ? sampleRate : 16000.0
+    var thrownError: Error?
+
+    self.audioQueue.sync {
+      self.stopSampleLocked(deactivateSession: false)
+      self.sampleGen += 1
+      let myGen = self.sampleGen
+
+      do {
+        if !self.isStarted {
+          let session = AVAudioSession.sharedInstance()
+          try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+          try session.setActive(true)
+        }
+
+        let eng = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        guard let fmt = AVAudioFormat(
+          commonFormat: .pcmFormatFloat32,
+          sampleRate: rate,
+          channels: 1,
+          interleaved: false
+        ) else {
+          throw NSError(
+            domain: "VekoAudio",
+            code: 5,
+            userInfo: [NSLocalizedDescriptionKey: "Could not create iOS sample playback format."]
+          )
+        }
+
+        let frameCount = AVAudioFrameCount(data.count / 2)
+        guard frameCount > 0,
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frameCount),
+              let dst = buf.floatChannelData?[0] else {
+          return
+        }
+        buf.frameLength = frameCount
+        data.withUnsafeBytes { raw in
+          let samples = raw.bindMemory(to: Int16.self)
+          let count = min(Int(frameCount), samples.count)
+          let scale: Float = 1.0 / 32768.0
+          for i in 0..<count {
+            dst[i] = Float(Int16(littleEndian: samples[i])) * scale
+          }
+        }
+
+        eng.attach(player)
+        eng.connect(player, to: eng.mainMixerNode, format: fmt)
+        eng.connect(eng.mainMixerNode, to: eng.outputNode, format: nil)
+        eng.mainMixerNode.outputVolume = 1.0
+        player.volume = 1.0
+
+        eng.prepare()
+        try eng.start()
+
+        self.sampleEngine = eng
+        self.samplePlayer = player
+
+        player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+          self?.audioQueue.async {
+            guard let self = self, self.sampleGen == myGen else { return }
+            self.stopSampleLocked(deactivateSession: true)
+            self.sendEvent("onSamplePlaybackEnd", ["finished": true])
+          }
+        }
+        player.play()
+      } catch {
+        self.stopSampleLocked(deactivateSession: true)
+        thrownError = error
+      }
+    }
+
+    if let err = thrownError {
+      throw err
+    }
+  }
+
+  private func stopSample() {
+    self.audioQueue.sync {
+      self.stopSampleLocked(deactivateSession: true)
+    }
+  }
+
   private func startEngine(inputRate: Double, outputRate: Double) throws {
     let session = AVAudioSession.sharedInstance()
     try ensureMicPermission(session)
 
     var thrownError: Error?
     self.audioQueue.sync {
+      // Tear down any preview sample player BEFORE configuring .playAndRecord for a live call
+      self.stopSampleLocked(deactivateSession: false)
       self.sessionGen += 1
       let gen = self.sessionGen
       self.isStarted = false

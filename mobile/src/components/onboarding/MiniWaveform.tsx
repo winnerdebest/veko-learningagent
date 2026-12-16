@@ -10,6 +10,8 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
+import { useReducedMotion } from '@/hooks/useReducedMotion';
+
 interface MiniWaveformProps {
   active: boolean;
   color: string;
@@ -39,8 +41,13 @@ function WaveBar({
   delay: number;
 }) {
   const scaleY = useSharedValue(min);
+  const reducedMotion = useReducedMotion();
 
   useEffect(() => {
+    if (reducedMotion) {
+      scaleY.value = active ? (min + max) / 2 : 0.35;
+      return;
+    }
     if (active) {
       scaleY.value = withDelay(
         delay,
@@ -56,7 +63,7 @@ function WaveBar({
     } else {
       scaleY.value = withTiming(0.35, { duration: 200 });
     }
-  }, [active, delay, dur, max, min, scaleY]);
+  }, [active, delay, dur, max, min, reducedMotion, scaleY]);
 
   const animStyle = useAnimatedStyle(() => ({
     transform: [{ scaleY: scaleY.value }],

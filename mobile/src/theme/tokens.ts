@@ -28,8 +28,8 @@ export const PAPER_THEME: ThemeColors = {
   surface: '#FFFFFF',
   surfaceSubtle: '#E5E5EA',
   ink: '#000000',
-  inkSecondary: '#6C6C70',
-  inkTertiary: '#8E8E93',
+  inkSecondary: '#58585C',
+  inkTertiary: '#76767B',
   border: 'rgba(60, 60, 67, 0.12)',
   borderStrong: 'rgba(60, 60, 67, 0.22)',
   accent: '#0FA974',
@@ -38,7 +38,7 @@ export const PAPER_THEME: ThemeColors = {
   success: '#34C759',
   successSoft: 'rgba(52, 199, 89, 0.14)',
   warning: '#FF9500',
-  danger: '#FF3B30',
+  danger: '#C81E1E',
   blurTint: 'light',
   statusBar: 'dark',
 };
@@ -86,3 +86,77 @@ export const SPRING_CONFIG = {
   stiffness: 280,
   mass: 0.85,
 } as const;
+
+export type PersonaVibeKey = 'chill' | 'savage' | 'brainrot';
+
+export interface PersonaPalette {
+  /** Primary badge / button fill color */
+  solid: string;
+  /** High-contrast foreground text/icon on top of `solid` (>= 4.5:1) */
+  onSolid: string;
+  /** High-contrast accent text on `surface` and `bg` (>= 4.5:1) */
+  text: string;
+  /** Subtle translucent surface tint for active cards & pills */
+  softBg: string;
+  /** Border color for active cards */
+  border: string;
+}
+
+/**
+ * Persona palettes derived strictly from Veko's existing theme tokens
+ * (Chill = Emerald accent, Savage = Danger red, Brainrot = Warning amber),
+ * tuned for WCAG 2.1 AA contrast (>= 4.5:1) across Daylight and Midnight.
+ */
+export const PERSONA_THEMES: Record<ThemeMode, Record<PersonaVibeKey, PersonaPalette>> = {
+  paper: {
+    chill: {
+      solid: '#065F46',
+      onSolid: '#FFFFFF',
+      text: '#065F46',
+      softBg: 'rgba(15, 169, 116, 0.11)',
+      border: '#065F46',
+    },
+    savage: {
+      solid: '#C81E1E',
+      onSolid: '#FFFFFF',
+      text: '#B91C1C',
+      softBg: 'rgba(239, 68, 68, 0.10)',
+      border: '#C81E1E',
+    },
+    brainrot: {
+      solid: '#F59E0B',
+      onSolid: '#1E1404',
+      text: '#92400E',
+      softBg: 'rgba(245, 158, 11, 0.14)',
+      border: '#B45309',
+    },
+  },
+  dark: {
+    chill: {
+      solid: '#18C78B',
+      onSolid: '#061A12',
+      text: '#34D399',
+      softBg: 'rgba(24, 199, 139, 0.16)',
+      border: '#18C78B',
+    },
+    savage: {
+      solid: '#F87171',
+      onSolid: '#1F0A0A',
+      text: '#FCA5A5',
+      softBg: 'rgba(239, 68, 68, 0.18)',
+      border: '#F87171',
+    },
+    brainrot: {
+      solid: '#F59E0B',
+      onSolid: '#1E1404',
+      text: '#FCD34D',
+      softBg: 'rgba(245, 158, 11, 0.18)',
+      border: '#F59E0B',
+    },
+  },
+};
+
+export function getPersonaPalette(mode: ThemeMode, vibe: PersonaVibeKey): PersonaPalette {
+  return PERSONA_THEMES[mode][vibe];
+}
+

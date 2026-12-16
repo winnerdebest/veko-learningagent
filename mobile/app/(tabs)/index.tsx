@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Pressable,
@@ -10,7 +10,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import Animated, {
   FadeIn,
   FadeInDown,
@@ -181,6 +181,7 @@ function DeckRowItem({
 
 export default function LibraryScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ openUpload?: string }>();
   const { colors } = useTheme();
   const { token, user, saveOnboarding } = useAuth();
   const { entitlement, publicConfig, refreshEntitlement } = useSubscription();
@@ -190,9 +191,20 @@ export default function LibraryScreen() {
   const [query, setQuery] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [firstUploadFlow, setFirstUploadFlow] = useState(false);
   const [pendingPdf, setPendingPdf] = useState<{ uri: string; name: string; mimeType: string } | null>(null);
   const [showVibeBar, setShowVibeBar] = useState(false);
   const [quoteIdx, setQuoteIdx] = useState(0);
+  const handledOpenUploadRef = useRef(false);
+
+  // Open UploadSheet automatically when arriving from onboarding "Upload your first notes" CTA
+  useEffect(() => {
+    if (params.openUpload === '1' && !handledOpenUploadRef.current) {
+      handledOpenUploadRef.current = true;
+      setFirstUploadFlow(true);
+      setSheetOpen(true);
+    }
+  }, [params.openUpload]);
 
   const upNextScale = useSharedValue(1);
   const upNextAnim = useAnimatedStyle(() => ({
@@ -611,11 +623,30 @@ export default function LibraryScreen() {
       <UploadSheet
         visible={sheetOpen}
         initialFile={pendingPdf}
+        firstSessionFlow={firstUploadFlow}
         onClose={() => {
           setSheetOpen(false);
+          setFirstUploadFlow(false);
           setPendingPdf(null);
         }}
-        onUploaded={handleUploaded}
+        onUploaded={(deck) => {
+          setFirstUploadFlow(false);
+          handleUploaded(deck);
+        }}
+        onStartFirstSession={(deck) => {
+          setSheetOpen(false);
+          setFirstUploadFlow(false);
+          setPendingPdf(null);
+          loadDecks();
+          router.push({
+            pathname: '/session/[id]',
+            params: {
+              id: deck.deck_id,
+              vibe: activeVibe,
+              title: deck.title,
+            },
+          });
+        }}
       />
     </SafeAreaView>
   );

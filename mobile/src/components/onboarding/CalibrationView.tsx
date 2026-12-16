@@ -1,30 +1,28 @@
-import React, { useEffect, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
-import Svg, { Circle, Path } from 'react-native-svg';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
-import { Check } from 'lucide-react-native';
+import { Calendar, Check, Upload } from 'lucide-react-native';
 
 import { TutorVibe } from '@/api/client';
+import { ConfettiBurst } from '@/components/ui/ConfettiBurst';
 import { GroupedCard } from '@/components/ui/GroupedCard';
 import { SpringButton } from '@/components/ui/SpringButton';
 import { VekoCompanion, VekoMood } from '@/components/veko/VekoCompanion';
+import { buildPersonalizedPlan } from '@/data/onboardingQuiz';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
 import { useTheme } from '@/theme/ThemeProvider';
-import { RADII } from '@/theme/tokens';
+import { getPersonaPalette, RADII } from '@/theme/tokens';
 import { MiniWaveform } from './MiniWaveform';
-
-const VIBE_NAMES: Record<TutorVibe, string> = {
-  chill: 'Chill Study Buddy',
-  savage: 'Savage Tutor',
-  brainrot: 'Brainrot / ELI5',
-};
 
 interface CalibrationViewProps {
   name: string;
-  department: string;
+  subject: string;
   educationLevel: string;
-  struggle: string;
   vibe: TutorVibe;
+  country?: string;
+  examDate?: string;
+  miniQuizRight: boolean | null;
   submitting: boolean;
   errorMsg: string | null;
   ctaLabel?: string;
@@ -33,64 +31,100 @@ interface CalibrationViewProps {
 
 export function CalibrationView({
   name,
-  department,
+  subject,
   educationLevel,
-  struggle,
   vibe,
+  country,
+  examDate,
+  miniQuizRight,
   submitting,
   errorMsg,
-  ctaLabel = 'Open My Study Desk',
+  ctaLabel = 'Upload your first notes',
   onComplete,
 }: CalibrationViewProps) {
-  const { colors } = useTheme();
-  const [pct, setPct] = useState(0);
-  const [completedCount, setCompletedCount] = useState(0);
-  const [ready, setReady] = useState(false);
+  const { colors, mode } = useTheme();
+  const reducedMotion = useReducedMotion();
+  const persona = getPersonaPalette(mode, vibe);
 
-  const steps = [
-    `Tuning your ${VIBE_NAMES[vibe]} voice`,
-    `Adapting examples for ${department || educationLevel || 'your classes'}`,
-    'Building your adaptive teach + recall loop',
-  ];
+  const [pct, setPct] = useState(reducedMotion ? 100 : 0);
+  const [completedCount, setCompletedCount] = useState(reducedMotion ? 3 : 0);
+  const [ready, setReady] = useState(reducedMotion);
+  const [confettiKey, setConfettiKey] = useState(0);
+
+  const plan = useMemo(
+    () =>
+      buildPersonalizedPlan({
+        name,
+        subject,
+        educationLevel,
+        vibe,
+        country,
+        examDate,
+        miniQuizRight,
+      }),
+    [name, subject, educationLevel, vibe, country, examDate, miniQuizRight]
+  );
+
+  const steps = useMemo(
+    () => [
+      `Locking in ${plan.tutorName}`,
+      `Tailoring checks for ${subject || educationLevel || 'your courses'}`,
+      'Preparing your first study session plan',
+    ],
+    [plan.tutorName, subject, educationLevel]
+  );
 
   useEffect(() => {
+    if (reducedMotion) {
+      setPct(100);
+      setCompletedCount(3);
+      setReady(true);
+      return;
+    }
+
     const interval = setInterval(() => {
-      setPct((prev) => (prev < 100 ? Math.min(100, prev + 4) : 100));
-    }, 85);
+      setPct((prev) => (prev < 100 ? Math.min(100, prev + 5) : 100));
+    }, 80);
 
     const timers = [
       setTimeout(() => {
         setCompletedCount(1);
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-      }, 650),
+      }, 500),
       setTimeout(() => {
         setCompletedCount(2);
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-      }, 1350),
+      }, 1050),
       setTimeout(() => {
         setCompletedCount(3);
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-      }, 2050),
+      }, 1600),
       setTimeout(() => {
         setReady(true);
+        setConfettiKey((k) => k + 1);
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      }, 2500),
+      }, 1950),
     ];
 
     return () => {
       clearInterval(interval);
       timers.forEach(clearTimeout);
     };
-  }, []);
+  }, [reducedMotion]);
 
   if (!ready) {
     return (
-      <Animated.View entering={FadeIn.duration(260)} style={styles.calibratingWrap}>
-        <VekoCompanion mood="thinking" size={88} speaking />
+      <Animated.View
+        entering={reducedMotion ? undefined : FadeIn.duration(220)}
+        style={styles.calibratingWrap}
+      >
+        <VekoCompanion mood={vibe as VekoMood} size={84} speaking />
 
-        <Text style={[styles.pctText, { color: colors.accent }]}>{pct}%</Text>
-        <Text style={[styles.calTitle, { color: colors.ink }]}>
-          Setting up Veko for {name || 'you'}...
+        <Text maxFontSizeMultiplier={1.35} style={[styles.pctText, { color: persona.text }]}>
+          {pct}%
+        </Text>
+        <Text maxFontSizeMultiplier={1.4} style={[styles.calTitle, { color: colors.ink }]}>
+          Building your study plan, {name || 'friend'}...
         </Text>
 
         <View style={styles.checkList}>
@@ -102,18 +136,19 @@ export function CalibrationView({
                   style={[
                     styles.checkDot,
                     {
-                      backgroundColor: done ? colors.accent : colors.surfaceSubtle,
-                      borderColor: done ? colors.accent : colors.borderStrong,
+                      backgroundColor: done ? persona.solid : colors.surfaceSubtle,
+                      borderColor: done ? persona.solid : colors.borderStrong,
                     },
                   ]}
                 >
-                  {done ? <Check size={12} color={colors.accentInk} strokeWidth={2.8} /> : null}
+                  {done ? <Check size={12} color={persona.onSolid} strokeWidth={2.8} /> : null}
                 </View>
                 <Text
+                  maxFontSizeMultiplier={1.4}
                   style={[
                     styles.checkText,
                     {
-                      color: done ? colors.ink : colors.inkTertiary,
+                      color: done ? colors.ink : colors.inkSecondary,
                       fontWeight: done ? '600' : '400',
                     },
                   ]}
@@ -129,97 +164,144 @@ export function CalibrationView({
   }
 
   return (
-    <Animated.View entering={FadeInDown.duration(320)} style={styles.readyWrap}>
-      {/* Live Companion Header — zero AI sparkle/star icons */}
-      <View style={styles.readyHeader}>
-        <VekoCompanion mood={vibe as VekoMood} size={64} speaking />
-        <View style={styles.readyHeaderText}>
-          <Text style={[styles.eyebrow, { color: colors.accent }]}>READY FOR {name.toUpperCase() || 'YOU'}</Text>
-          <Text style={[styles.readyTitle, { color: colors.ink }]}>
-            Your study desk is set.
-          </Text>
-        </View>
-      </View>
+    <View style={styles.flex}>
+      <ConfettiBurst triggerKey={confettiKey} />
 
-      <GroupedCard style={styles.summaryCard}>
-        <View style={styles.summaryTop}>
-          <View>
-            <Text style={[styles.cardEyebrow, { color: colors.inkTertiary }]}>ACTIVE TUTOR</Text>
-            <Text style={[styles.cardHeadline, { color: colors.ink }]}>{VIBE_NAMES[vibe]}</Text>
+      <ScrollView
+        contentContainerStyle={styles.readyScroll}
+        showsVerticalScrollIndicator={false}
+      >
+        <Animated.View
+          entering={reducedMotion ? undefined : FadeInDown.duration(280)}
+          style={styles.readyWrap}
+        >
+          {/* Celebration #2: Mascot + Personalized Headline */}
+          <View style={styles.readyHeader}>
+            <VekoCompanion mood={vibe as VekoMood} size={68} speaking />
+            <View style={styles.readyHeaderText}>
+              <Text
+                maxFontSizeMultiplier={1.35}
+                style={[styles.eyebrow, { color: persona.text }]}
+              >
+                STUDY PLAN READY
+              </Text>
+              <Text
+                maxFontSizeMultiplier={1.35}
+                style={[styles.readyTitle, { color: colors.ink }]}
+              >
+                {plan.headline}
+              </Text>
+            </View>
           </View>
-          <View style={[styles.waveBadge, { backgroundColor: colors.accentSoft }]}>
-            <MiniWaveform active color={colors.accent} />
-          </View>
-        </View>
 
-        <View style={[styles.divider, { backgroundColor: colors.border }]} />
+          {/* Student's Real Profile Summary Card */}
+          <GroupedCard style={[styles.summaryCard, { borderColor: persona.border }]}>
+            <View style={styles.summaryTop}>
+              <View style={styles.flex}>
+                <Text maxFontSizeMultiplier={1.35} style={[styles.cardEyebrow, { color: colors.inkSecondary }]}>
+                  YOUR TUTOR
+                </Text>
+                <Text maxFontSizeMultiplier={1.35} style={[styles.cardHeadline, { color: colors.ink }]}>
+                  {plan.tutorName}
+                </Text>
+              </View>
+              <View style={[styles.waveBadge, { backgroundColor: persona.softBg }]}>
+                <MiniWaveform active color={persona.text} />
+              </View>
+            </View>
 
-        <View style={styles.metaGrid}>
-          <View style={styles.metaItem}>
-            <Text style={[styles.cardEyebrow, { color: colors.inkTertiary }]}>FOCUS</Text>
-            <Text style={[styles.metaVal, { color: colors.ink }]} numberOfLines={1}>
-              {department || educationLevel}
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+            <View style={styles.metaStack}>
+              <View style={styles.metaBlock}>
+                <Text maxFontSizeMultiplier={1.35} style={[styles.cardEyebrow, { color: colors.inkSecondary }]}>
+                  FOCUS
+                </Text>
+                <Text maxFontSizeMultiplier={1.4} style={[styles.metaVal, { color: colors.ink }]}>
+                  {plan.focusLine}
+                </Text>
+              </View>
+
+              <View style={styles.scheduleRow}>
+                <Calendar size={15} color={persona.text} strokeWidth={2.1} />
+                <Text
+                  maxFontSizeMultiplier={1.4}
+                  style={[styles.scheduleText, { color: persona.text }]}
+                >
+                  {plan.scheduleLine}
+                </Text>
+              </View>
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+            <Text
+              maxFontSizeMultiplier={1.4}
+              style={[styles.quizNoteText, { color: colors.inkSecondary }]}
+            >
+              {plan.quizNote}
             </Text>
-          </View>
-          <View style={styles.metaItem}>
-            <Text style={[styles.cardEyebrow, { color: colors.inkTertiary }]}>TACKLING</Text>
-            <Text style={[styles.metaVal, { color: colors.ink }]} numberOfLines={1}>
-              {struggle}
+          </GroupedCard>
+
+          {/* Student's Tailored 3-Step First Session Roadmap */}
+          <GroupedCard style={styles.roadmapCard}>
+            <Text maxFontSizeMultiplier={1.35} style={[styles.cardEyebrow, { color: colors.inkSecondary }]}>
+              YOUR FIRST SESSION
             </Text>
-          </View>
-        </View>
+            <View style={styles.stepList}>
+              {plan.steps.map((item) => (
+                <View key={item.stepNumber} style={styles.roadmapRow}>
+                  <View style={[styles.stepNumBadge, { backgroundColor: persona.solid }]}>
+                    <Text
+                      maxFontSizeMultiplier={1.2}
+                      style={[styles.stepNumText, { color: persona.onSolid }]}
+                    >
+                      {item.stepNumber}
+                    </Text>
+                  </View>
+                  <View style={styles.flex}>
+                    <Text
+                      maxFontSizeMultiplier={1.4}
+                      style={[styles.roadmapTitle, { color: colors.ink }]}
+                    >
+                      {item.title}
+                    </Text>
+                    <Text
+                      maxFontSizeMultiplier={1.4}
+                      style={[styles.roadmapDetail, { color: colors.inkSecondary }]}
+                    >
+                      {item.detail}
+                    </Text>
+                  </View>
+                </View>
+              ))}
+            </View>
+          </GroupedCard>
 
-        <View style={[styles.divider, { backgroundColor: colors.border }]} />
+          {errorMsg ? (
+            <Text maxFontSizeMultiplier={1.4} style={[styles.err, { color: colors.danger }]}>
+              {errorMsg}
+            </Text>
+          ) : null}
+        </Animated.View>
+      </ScrollView>
 
-        {/* Clean Retention Trajectory Curve (Apple Health / Cal AI style) */}
-        <View style={styles.chartHeader}>
-          <Text style={[styles.cardEyebrow, { color: colors.inkTertiary }]}>MEMORY RETENTION</Text>
-          <Text style={[styles.chartTag, { color: colors.accent }]}>3× Active Recall</Text>
-        </View>
-
-        <View style={styles.chartWrap}>
-          <Svg width="100%" height={86} viewBox="0 0 280 86">
-            {/* Passive re-reading drop-off curve */}
-            <Path
-              d="M 8 24 C 70 46, 150 64, 272 74"
-              stroke={colors.inkTertiary}
-              strokeWidth="2.5"
-              strokeDasharray="5 5"
-              fill="none"
-              opacity={0.5}
-            />
-            {/* Veko active voice recall curve */}
-            <Path
-              d="M 8 68 C 72 58, 156 30, 272 14"
-              stroke={colors.accent}
-              strokeWidth="3.5"
-              strokeLinecap="round"
-              fill="none"
-            />
-            <Circle cx="272" cy="14" r="5" fill={colors.accent} />
-            <Circle cx="272" cy="74" r="3.5" fill={colors.inkTertiary} opacity={0.55} />
-          </Svg>
-          <View style={styles.chartLegend}>
-            <Text style={[styles.legendText, { color: colors.inkTertiary }]}>Day 1</Text>
-            <Text style={[styles.legendText, { color: colors.inkSecondary }]}>Exam Day</Text>
-          </View>
-        </View>
-      </GroupedCard>
-
-      {errorMsg ? <Text style={[styles.err, { color: colors.danger }]}>{errorMsg}</Text> : null}
-
-      <View style={styles.ctaWrap}>
+      <View style={[styles.ctaFooter, { borderTopColor: colors.border, backgroundColor: colors.bg }]}>
         <SpringButton
           label={ctaLabel}
           onPress={onComplete}
           loading={submitting}
+          icon={<Upload size={18} color={colors.bg} strokeWidth={2.2} />}
         />
       </View>
-    </Animated.View>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  flex: {
+    flex: 1,
+  },
   calibratingWrap: {
     flex: 1,
     alignItems: 'center',
@@ -230,7 +312,7 @@ const styles = StyleSheet.create({
     fontSize: 34,
     fontWeight: '800',
     letterSpacing: -1,
-    marginTop: 6,
+    marginTop: 8,
   },
   calTitle: {
     fontSize: 20,
@@ -250,111 +332,144 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   checkDot: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
     borderWidth: 1.5,
     alignItems: 'center',
     justifyContent: 'center',
   },
   checkText: {
+    flex: 1,
     fontSize: 15,
-    letterSpacing: -0.15,
+    lineHeight: 20,
+  },
+  readyScroll: {
+    paddingHorizontal: 20,
+    paddingTop: 18,
+    paddingBottom: 24,
   },
   readyWrap: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 24,
+    gap: 14,
   },
   readyHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    marginBottom: 18,
+    gap: 14,
+    marginBottom: 4,
   },
   readyHeaderText: {
     flex: 1,
   },
   eyebrow: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: '700',
-    letterSpacing: 0.9,
-    marginBottom: 3,
+    letterSpacing: 1,
   },
   readyTitle: {
     fontSize: 26,
-    fontWeight: '700',
-    letterSpacing: -0.7,
-    lineHeight: 31,
+    fontWeight: '800',
+    letterSpacing: -0.6,
+    marginTop: 2,
   },
   summaryCard: {
-    padding: 20,
+    padding: 18,
+    borderWidth: 1.5,
   },
   summaryTop: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 12,
   },
   cardEyebrow: {
     fontSize: 11,
     fontWeight: '700',
-    letterSpacing: 0.7,
-    marginBottom: 4,
+    letterSpacing: 0.8,
   },
   cardHeadline: {
-    fontSize: 19,
+    fontSize: 20,
     fontWeight: '700',
-    letterSpacing: -0.35,
+    letterSpacing: -0.3,
+    marginTop: 2,
   },
   waveBadge: {
     paddingHorizontal: 12,
-    paddingVertical: 9,
+    paddingVertical: 8,
     borderRadius: RADII.pill,
   },
   divider: {
     height: StyleSheet.hairlineWidth,
-    marginVertical: 15,
+    marginVertical: 14,
   },
-  metaGrid: {
-    flexDirection: 'row',
-    gap: 14,
+  metaStack: {
+    gap: 10,
   },
-  metaItem: {
-    flex: 1,
+  metaBlock: {
+    gap: 3,
   },
   metaVal: {
-    fontSize: 14,
+    fontSize: 15,
     fontWeight: '600',
-    letterSpacing: -0.15,
+    lineHeight: 21,
   },
-  chartHeader: {
+  scheduleRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 6,
+    gap: 7,
   },
-  chartTag: {
-    fontSize: 12,
+  scheduleText: {
+    fontSize: 14,
     fontWeight: '700',
   },
-  chartWrap: {
+  quizNoteText: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  roadmapCard: {
+    padding: 18,
+  },
+  stepList: {
+    marginTop: 12,
+    gap: 14,
+  },
+  roadmapRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+  },
+  stepNumBadge: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 1,
+  },
+  stepNumText: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  roadmapTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    lineHeight: 20,
+  },
+  roadmapDetail: {
+    fontSize: 13,
+    lineHeight: 18,
     marginTop: 2,
   },
-  chartLegend: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
+  err: {
+    fontSize: 13,
+    fontWeight: '600',
+    textAlign: 'center',
     marginTop: 4,
   },
-  legendText: {
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  err: {
-    marginTop: 14,
-    fontSize: 14,
-    textAlign: 'center',
-  },
-  ctaWrap: {
-    marginTop: 22,
+  ctaFooter: {
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 18,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
 });

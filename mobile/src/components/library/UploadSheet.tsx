@@ -26,6 +26,7 @@ import {
   ChevronRight,
   FileText,
   Image as ImageIcon,
+  Mic,
   Plus,
   X,
 } from 'lucide-react-native';
@@ -106,6 +107,8 @@ interface UploadSheetProps {
   onClose: () => void;
   onUploaded: (deck: StudyDeck) => void;
   initialFile?: PickedFile | null;
+  firstSessionFlow?: boolean;
+  onStartFirstSession?: (deck: StudyDeck) => void;
 }
 
 export function UploadSheet({
@@ -113,6 +116,8 @@ export function UploadSheet({
   onClose,
   onUploaded,
   initialFile = null,
+  firstSessionFlow = false,
+  onStartFirstSession,
 }: UploadSheetProps) {
   const router = useRouter();
   const { colors } = useTheme();
@@ -120,6 +125,7 @@ export function UploadSheet({
 
   const [photos, setPhotos] = useState<PickedFile[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [readyDeck, setReadyDeck] = useState<StudyDeck | null>(null);
   const [uploadLabel, setUploadLabel] = useState('');
   const [progressPct, setProgressPct] = useState(0);
   const [tipIdx, setTipIdx] = useState(0);
@@ -142,6 +148,7 @@ export function UploadSheet({
       setError(null);
       setProgressPct(0);
       setUploading(false);
+      setReadyDeck(null);
     }
   }, [visible]);
 
@@ -218,7 +225,11 @@ export function UploadSheet({
       setTimeout(() => {
         setUploading(false);
         setPhotos([]);
-        onUploaded(deck);
+        if (firstSessionFlow && onStartFirstSession) {
+          setReadyDeck(deck);
+        } else {
+          onUploaded(deck);
+        }
       }, 360);
     } catch (err) {
       setUploading(false);
@@ -336,7 +347,45 @@ export function UploadSheet({
           <BlurView intensity={95} tint={colors.blurTint} style={StyleSheet.absoluteFill} />
           <View style={[styles.handle, { backgroundColor: colors.borderStrong }]} />
 
-          {uploading ? (
+          {readyDeck ? (
+            /* Post-upload explicit "Start your first session" card (never auto-launches call) */
+            <Animated.View entering={FadeIn.duration(220)} style={styles.readyCardWrap}>
+              <VekoCompanion mood={user?.default_vibe || 'happy'} size={86} speaking />
+
+              <Text maxFontSizeMultiplier={1.35} style={[styles.readyTitle, { color: colors.ink }]}>
+                Your notes are ready!
+              </Text>
+              <Text
+                maxFontSizeMultiplier={1.4}
+                style={[styles.readyDeckName, { color: colors.ink }]}
+                numberOfLines={2}
+              >
+                {readyDeck.title}
+              </Text>
+              <Text maxFontSizeMultiplier={1.4} style={[styles.readyDeckMeta, { color: colors.inkSecondary }]}>
+                {readyDeck.source_pages} {readyDeck.source_pages === 1 ? 'page' : 'pages'} ·{' '}
+                {readyDeck.sections?.length || 1}{' '}
+                {(readyDeck.sections?.length || 1) === 1 ? 'chapter' : 'chapters'} prepared
+              </Text>
+
+              <View style={styles.readyActions}>
+                <SpringButton
+                  label="Start your first session"
+                  onPress={() => onStartFirstSession?.(readyDeck)}
+                  icon={<Mic size={18} color={colors.bg} strokeWidth={2.2} />}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => onUploaded(readyDeck)}
+                  style={[styles.readySecondaryBtn, { backgroundColor: colors.surfaceSubtle }]}
+                >
+                  <Text maxFontSizeMultiplier={1.4} style={[styles.readySecondaryText, { color: colors.ink }]}>
+                    View deck overview instead
+                  </Text>
+                </Pressable>
+              </View>
+            </Animated.View>
+          ) : uploading ? (
             /* Live Interactive Extraction Progress */
             <Animated.View entering={FadeIn.duration(220)} style={styles.loadingWrap}>
               <VekoCompanion mood="thinking" size={108} speaking variant="mascot3d" />
@@ -719,6 +768,46 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 10,
     paddingHorizontal: 6,
+  },
+  readyCardWrap: {
+    alignItems: 'center',
+    paddingVertical: 14,
+    paddingHorizontal: 6,
+    gap: 8,
+  },
+  readyTitle: {
+    fontSize: 22,
+    fontWeight: '800',
+    letterSpacing: -0.4,
+    marginTop: 6,
+    textAlign: 'center',
+  },
+  readyDeckName: {
+    fontSize: 16,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  readyDeckMeta: {
+    fontSize: 14,
+    textAlign: 'center',
+    marginBottom: 12,
+  },
+  readyActions: {
+    width: '100%',
+    gap: 10,
+    marginTop: 4,
+  },
+  readySecondaryBtn: {
+    width: '100%',
+    minHeight: 48,
+    borderRadius: RADII.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+  },
+  readySecondaryText: {
+    fontSize: 15,
+    fontWeight: '600',
   },
   fileBadge: {
     flexDirection: 'row',

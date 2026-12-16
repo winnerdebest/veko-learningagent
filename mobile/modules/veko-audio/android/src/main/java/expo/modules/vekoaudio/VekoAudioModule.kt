@@ -17,6 +17,7 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sqrt
 
 class VekoAudioModule : Module() {
@@ -33,18 +34,32 @@ class VekoAudioModule : Module() {
   private var playThread: Thread? = null
   private val playQueue = LinkedBlockingQueue<ByteArray>()
 
+  // Playback-only sample player (NO capture session, NO microphone permission)
+  private var sampleTrack: AudioTrack? = null
+  private var sampleThread: Thread? = null
+  private val sampleGen = AtomicInteger(0)
+
   override fun definition() = ModuleDefinition {
     Name("VekoAudio")
 
-    Events("onAudioChunk")
+    Events("onAudioChunk", "onSamplePlaybackEnd")
 
     AsyncFunction("start") { inputRate: Int, outputRate: Int ->
+      stopSampleInternal()
       stopInternal()
       startInternal(inputRate, outputRate)
     }
 
     AsyncFunction("stop") {
       stopInternal()
+    }
+
+    AsyncFunction("playSamplePcmBase64") { base64: String, sampleRate: Int ->
+      playSampleInternal(base64, if (sampleRate > 0) sampleRate else 16000)
+    }
+
+    AsyncFunction("stopSample") {
+      stopSampleInternal()
     }
 
     Function("setMuted") { isMuted: Boolean ->
@@ -82,6 +97,7 @@ class VekoAudioModule : Module() {
     }
 
     OnDestroy {
+      stopSampleInternal()
       stopInternal()
     }
   }
@@ -200,6 +216,101 @@ class VekoAudioModule : Module() {
         } catch (_: InterruptedException) {
           break
         } catch (_: Exception) {
+        }
+      }
+    }.apply { start() }
+  }
+
+  private fun stopSampleInternal() {
+    sampleGen.incrementAndGet()
+    sampleThread?.interrupt()
+    sampleThread = null
+    val track = sampleTrack
+    sampleTrack = null
+    if (track != null) {
+      try {
+        track.pause()
+        track.flush()
+        track.stop()
+      } catch (_: Exception) {
+      }
+      try {
+        track.release()
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  private fun playSampleInternal(base64: String, sampleRate: Int) {
+    stopSampleInternal()
+    val bytes = try {
+      Base64.decode(base64, Base64.DEFAULT)
+    } catch (_: Exception) {
+      return
+    }
+    if (bytes.size < 2) return
+
+    val myGen = sampleGen.incrementAndGet()
+    val minBuf = AudioTrack.getMinBufferSize(
+      sampleRate,
+      AudioFormat.CHANNEL_OUT_MONO,
+      AudioFormat.ENCODING_PCM_16BIT
+    ).coerceAtLeast(3200)
+
+    val track = AudioTrack.Builder()
+      .setAudioAttributes(
+        AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_MEDIA)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+          .build()
+      )
+      .setAudioFormat(
+        AudioFormat.Builder()
+          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+          .setSampleRate(sampleRate)
+          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+          .build()
+      )
+      .setBufferSizeInBytes(minBuf * 2)
+      .setTransferMode(AudioTrack.MODE_STREAM)
+      .build()
+
+    sampleTrack = track
+    track.play()
+
+    sampleThread = Thread {
+      var completed = false
+      try {
+        val chunk = 3200
+        var offset = 0
+        while (offset < bytes.size && sampleGen.get() == myGen && !Thread.currentThread().isInterrupted) {
+          val len = minOf(chunk, bytes.size - offset)
+          val written = track.write(bytes, offset, len)
+          if (written <= 0) break
+          offset += written
+        }
+        if (sampleGen.get() == myGen && offset >= bytes.size) {
+          // Wait briefly for final audio buffer to drain before releasing
+          Thread.sleep(120)
+          completed = sampleGen.get() == myGen
+        }
+      } catch (_: InterruptedException) {
+      } catch (_: Exception) {
+      } finally {
+        try {
+          track.stop()
+        } catch (_: Exception) {
+        }
+        try {
+          track.release()
+        } catch (_: Exception) {
+        }
+        if (sampleGen.get() == myGen) {
+          sampleTrack = null
+          sampleThread = null
+          if (completed) {
+            sendEvent("onSamplePlaybackEnd", mapOf("finished" to true))
+          }
         }
       }
     }.apply { start() }

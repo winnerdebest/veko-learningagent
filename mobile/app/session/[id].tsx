@@ -13,6 +13,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import * as SecureStore from 'expo-secure-store';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { BlurView } from 'expo-blur';
 import Animated, {
@@ -174,6 +175,8 @@ interface WrapUpTarget {
   sectionSec: number;
 }
 
+const MIC_EXPLAINED_KEY = 'veko_mic_explained_v1';
+
 interface ScoreState {
   answered: number;
   correct: number;
@@ -232,6 +235,36 @@ export default function VoiceSessionScreen() {
   const [summarizing, setSummarizing] = useState(false);
   const [coachReport, setCoachReport] = useState<SectionSessionReport | null>(null);
   const [sessionKey, setSessionKey] = useState(0);
+  const [micConsentState, setMicConsentState] = useState<'checking' | 'needs_prompt' | 'granted'>(
+    'checking'
+  );
+
+  // Show plain-English microphone explanation once before the first real session triggers OS permission
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        if (Platform.OS === 'android') {
+          const already = await PermissionsAndroid.check(
+            PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
+          ).catch(() => false);
+          if (already) {
+            if (active) setMicConsentState('granted');
+            return;
+          }
+        }
+        const seen = await SecureStore.getItemAsync(MIC_EXPLAINED_KEY).catch(() => null);
+        if (active) {
+          setMicConsentState(seen === '1' ? 'granted' : 'needs_prompt');
+        }
+      } catch {
+        if (active) setMicConsentState('needs_prompt');
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const wsRef = useRef<WebSocket | null>(null);
   const captionScrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
@@ -497,6 +530,7 @@ export default function VoiceSessionScreen() {
   }, []);
 
   useEffect(() => {
+    if (micConsentState !== 'granted') return;
     let mountedRef = { current: true };
     let mounted = true;
     let sub: { remove: () => void } | null = null;
@@ -1006,7 +1040,7 @@ export default function VoiceSessionScreen() {
       playbackSub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, finalizeSessionEnd, id, markSectionActivity, micLevel, rawTitle, recordQuizAttempt, router, sessionKey, token, triggerChapterCelebration, vibe]);
+  }, [appendTurn, cleanup, finalizeSessionEnd, id, markSectionActivity, micConsentState, micLevel, rawTitle, recordQuizAttempt, router, sessionKey, token, triggerChapterCelebration, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -1169,6 +1203,66 @@ export default function VoiceSessionScreen() {
     () => findActivePointIndex(activeSection?.key_points || [], vekoCaption),
     [activeSection?.key_points, vekoCaption]
   );
+
+  // Plain-English microphone explanation before triggering OS mic permission on first real session
+  if (micConsentState === 'needs_prompt') {
+    return (
+      <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
+        <ScrollView
+          contentContainerStyle={styles.micGateScroll}
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={[styles.micGateIconWrap, { backgroundColor: colors.accentSoft }]}>
+            <Mic size={34} color={colors.accent} strokeWidth={2} />
+          </View>
+
+          <Text maxFontSizeMultiplier={1.35} style={[styles.micGateTitle, { color: colors.ink }]}>
+            Allow microphone access
+          </Text>
+          <Text maxFontSizeMultiplier={1.45} style={[styles.micGateBody, { color: colors.inkSecondary }]}>
+            Veko uses your microphone so you can talk back, interrupt anytime, and answer quizzes out loud.
+          </Text>
+          <Text maxFontSizeMultiplier={1.45} style={[styles.micGateNote, { color: colors.inkSecondary }]}>
+            Your mic is only active during a live study session — never in the background.
+          </Text>
+
+          <View style={styles.micGateActions}>
+            <SpringButton
+              label="Continue"
+              onPress={async () => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                await SecureStore.setItemAsync(MIC_EXPLAINED_KEY, '1').catch(() => {});
+                setMicConsentState('granted');
+              }}
+              icon={<Mic size={18} color={colors.bg} strokeWidth={2.2} />}
+            />
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                router.back();
+              }}
+              style={[styles.secondaryFooterBtn, { backgroundColor: colors.surfaceSubtle }]}
+            >
+              <Text maxFontSizeMultiplier={1.4} style={[styles.secondaryFooterText, { color: colors.ink }]}>
+                Not now
+              </Text>
+            </Pressable>
+          </View>
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
+  if (micConsentState === 'checking') {
+    return (
+      <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
+        <View style={styles.micGateScroll}>
+          <ActivityIndicator size="large" color={colors.accent} />
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   // Post-Session Screen: 1-Tap Wrap-Up Choice, AI Coach Review, OR Graceful Fallback
   if (endReason) {
@@ -2781,5 +2875,45 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: -0.2,
     marginTop: 2,
+  },
+  micGateScroll: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 28,
+    paddingVertical: 32,
+  },
+  micGateIconWrap: {
+    width: 76,
+    height: 76,
+    borderRadius: 38,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 22,
+  },
+  micGateTitle: {
+    fontSize: 26,
+    fontWeight: '800',
+    letterSpacing: -0.6,
+    textAlign: 'center',
+  },
+  micGateBody: {
+    fontSize: 16,
+    lineHeight: 23,
+    textAlign: 'center',
+    marginTop: 12,
+    maxWidth: 330,
+  },
+  micGateNote: {
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: 'center',
+    marginTop: 10,
+    maxWidth: 320,
+  },
+  micGateActions: {
+    width: '100%',
+    gap: 10,
+    marginTop: 30,
   },
 });

@@ -13,7 +13,9 @@ import Animated, {
 } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 
+import { useReducedMotion } from '@/hooks/useReducedMotion';
 import { useTheme } from '@/theme/ThemeProvider';
+import { PERSONA_THEMES } from '@/theme/tokens';
 
 export type VekoMood = 'happy' | 'chill' | 'savage' | 'brainrot' | 'thinking' | 'focused';
 
@@ -27,10 +29,10 @@ interface VekoCompanionProps {
 const MASCOT_PNG = require('../../../assets/veko-mascot.png');
 
 const MOOD_COLORS: Record<VekoMood, { body: string; ink: string }> = {
-  happy: { body: '#18C78B', ink: '#0B1F19' },
+  happy: { body: PERSONA_THEMES.dark.chill.solid, ink: '#0B1F19' },
   chill: { body: '#14B882', ink: '#0B1F19' },
   savage: { body: '#EF4444', ink: '#1F0A0A' },
-  brainrot: { body: '#F59E0B', ink: '#1E1404' },
+  brainrot: { body: PERSONA_THEMES.dark.brainrot.solid, ink: PERSONA_THEMES.dark.brainrot.onSolid },
   thinking: { body: '#10B981', ink: '#0B1F19' },
   focused: { body: '#0EA571', ink: '#0B1F19' },
 };
@@ -42,6 +44,7 @@ export function VekoCompanion({
   variant = 'expressive',
 }: VekoCompanionProps) {
   const { colors } = useTheme();
+  const reducedMotion = useReducedMotion();
   const palette = MOOD_COLORS[mood];
   const waveColor = colors.ink;
 
@@ -56,13 +59,26 @@ export function VekoCompanion({
   const tapBounce = useSharedValue(1);
 
   useEffect(() => {
+    if (reducedMotion) {
+      tapBounce.value = 1;
+      return;
+    }
     tapBounce.value = withSequence(
       withTiming(0.92, { duration: 85 }),
       withSpring(1, { damping: 11, stiffness: 260 })
     );
-  }, [mood, tapBounce]);
+  }, [mood, tapBounce, reducedMotion]);
 
   useEffect(() => {
+    if (reducedMotion) {
+      floatY.value = 0;
+      shadowScale.value = 1;
+      breatheX.value = 1;
+      breatheY.value = 1;
+      tilt.value = 0;
+      blinkY.value = 1;
+      return;
+    }
     const ease = Easing.inOut(Easing.sin);
 
     // Floating hover
