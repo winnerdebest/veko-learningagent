@@ -193,7 +193,7 @@ export default function VoiceSessionScreen() {
   const { height: screenHeight } = useWindowDimensions();
   const isCompactScreen = screenHeight < 760;
   const { token } = useAuth();
-  const { refreshEntitlement, plans } = useSubscription();
+  const { entitlement, refreshEntitlement, plans } = useSubscription();
 
   const vibe = (rawVibe as TutorVibe) || 'chill';
   const [deck, setDeck] = useState<StudyDeck | null>(null);
@@ -262,12 +262,17 @@ export default function VoiceSessionScreen() {
   const pendingVekoTurnRef = useRef<string>('');
   const wrapUpTargetRef = useRef<WrapUpTarget | null>(null);
   const deckRef = useRef<StudyDeck | null>(null);
+  const entitlementRef = useRef(entitlement);
   const refreshEntitlementRef = useRef(refreshEntitlement);
   const micLevel = useSharedValue(0);
 
   useEffect(() => {
     deckRef.current = deck;
   }, [deck]);
+
+  useEffect(() => {
+    entitlementRef.current = entitlement;
+  }, [entitlement]);
 
   useEffect(() => {
     refreshEntitlementRef.current = refreshEntitlement;
@@ -500,6 +505,7 @@ export default function VoiceSessionScreen() {
     let nativePlaybackControlled = false;
 
     const startSession = async () => {
+      const tStart = Date.now();
       if (!VekoAudio.isAvailable) {
         setStatus('error');
         setStatusNote(
@@ -508,23 +514,22 @@ export default function VoiceSessionScreen() {
         return;
       }
 
-      // Pre-connect entitlement gate (first connect only): show Paywall if trial ended,
-      // or calm info screen if a Pro subscriber is in window_cooldown / pool_exhausted.
+      // Instant cached entitlement check (0ms). The backend WebSocket still enforces
+      // entitlement authoritatively on connect, so we don't block startup on an extra HTTP round-trip.
       if (!hasConnectedOnceRef.current && token) {
-        const freshEnt = await refreshEntitlementRef.current();
-        if (!mounted) return;
-        if (freshEnt && !freshEnt.can_start_voice) {
+        const cachedEnt = entitlementRef.current;
+        if (cachedEnt && !cachedEnt.can_start_voice) {
           intentionalCloseRef.current = true;
           if (
-            freshEnt.block_reason === 'window_cooldown' ||
-            freshEnt.block_reason === 'pool_exhausted'
+            cachedEnt.block_reason === 'window_cooldown' ||
+            cachedEnt.block_reason === 'pool_exhausted'
           ) {
-            setVoiceReturnsAt(freshEnt.voice_returns_at);
+            setVoiceReturnsAt(cachedEnt.voice_returns_at);
             setStatus('ended');
-            setEndReason(freshEnt.block_reason);
+            setEndReason(cachedEnt.block_reason);
             scheduleVoiceReadyReminder({
-              returnsAtIso: freshEnt.voice_returns_at,
-              reason: freshEnt.block_reason,
+              returnsAtIso: cachedEnt.voice_returns_at,
+              reason: cachedEnt.block_reason,
               vibe,
               deckId: String(id || ''),
               deckTitle: rawTitle || '',
@@ -543,55 +548,54 @@ export default function VoiceSessionScreen() {
           });
           return;
         }
+        // Keep cached entitlement fresh quietly in the background
+        refreshEntitlementRef.current().catch(() => {});
       }
 
       if (Platform.OS === 'android') {
-        const granted = await PermissionsAndroid.request(
-          PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
-          {
-            title: 'Microphone Permission',
-            message: 'Veko needs your microphone for live back-and-forth voice study sessions.',
-            buttonPositive: 'Allow',
+        const alreadyGranted = await PermissionsAndroid.check(
+          PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
+        ).catch(() => false);
+        if (!alreadyGranted) {
+          const granted = await PermissionsAndroid.request(
+            PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
+            {
+              title: 'Microphone Permission',
+              message: 'Veko needs your microphone for live back-and-forth voice study sessions.',
+              buttonPositive: 'Allow',
+            }
+          );
+          if (!mounted) return;
+          if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+            setStatus('error');
+            setStatusNote('Microphone permission was denied. Enable it in Settings to talk to Veko.');
+            return;
           }
-        );
-        if (!mounted) return;
-        if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
-          setStatus('error');
-          setStatusNote('Microphone permission was denied. Enable it in Settings to talk to Veko.');
-          return;
         }
       }
 
-      // Initialize native audio BEFORE opening the WebSocket so ws.onmessage is always
-      // attached synchronously on connect and zero early 'ready' or PCM frames are dropped.
-      try {
-        debugSub = VekoAudio.addDebugListener((ev) => {
-          if (__DEV__) {
-            console.log('[VekoAudio]', ev.message);
-          }
-        });
-        playbackSub = VekoAudio.addPlaybackStateListener((ev) => {
-          if (!mountedRef.current) return;
-          nativePlaybackControlled = true;
-          if (speakTimerRef.current) {
-            clearTimeout(speakTimerRef.current);
-            speakTimerRef.current = null;
-          }
-          setVekoSpeaking(Boolean(ev.playing));
-        });
-        VekoAudio.setSpeakerphone(speakerOnRef.current);
-        await VekoAudio.start(16000, 24000);
-      } catch (err) {
-        if (!mounted) return;
-        setStatus('error');
-        setStatusNote(err instanceof Error ? err.message : 'Could not start microphone.');
-        return;
-      }
+      // Boot native iOS/Android audio AND open the WebSocket IN PARALLEL so startup takes ~2-4s.
+      // Any PCM audio arriving before native playback finishes booting is queued and flushed in order.
+      let audioReady = false;
+      let loggedFirstAudio = false;
+      const pendingPcmQueue: string[] = [];
 
-      if (!mounted) {
-        await VekoAudio.stop().catch(() => {});
-        return;
-      }
+      debugSub = VekoAudio.addDebugListener((ev) => {
+        if (__DEV__) {
+          console.log('[VekoAudio]', ev.message);
+        }
+      });
+      playbackSub = VekoAudio.addPlaybackStateListener((ev) => {
+        if (!mountedRef.current) return;
+        nativePlaybackControlled = true;
+        if (speakTimerRef.current) {
+          clearTimeout(speakTimerRef.current);
+          speakTimerRef.current = null;
+        }
+        setVekoSpeaking(Boolean(ev.playing));
+      });
+      VekoAudio.setSpeakerphone(speakerOnRef.current);
+      const audioStartPromise = VekoAudio.start(16000, 24000);
 
       const wsBase = API_BASE_URL.replace(/^http/i, 'ws');
       const params = new URLSearchParams({
@@ -603,6 +607,34 @@ export default function VoiceSessionScreen() {
       const ws = new WebSocket(`${wsBase}/ws/study-session?${params.toString()}`);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
+
+      audioStartPromise
+        .then(() => {
+          if (!mounted || intentionalCloseRef.current) {
+            VekoAudio.stop().catch(() => {});
+            return;
+          }
+          audioReady = true;
+          if (__DEV__) {
+            console.log(`[VekoVoice] audio_ready_ms=${Date.now() - tStart} queued=${pendingPcmQueue.length}`);
+          }
+          if (pendingPcmQueue.length > 0 && !holdingToTalkRef.current && !suppressIncomingAudioRef.current) {
+            const batch = pendingPcmQueue.splice(0, pendingPcmQueue.length);
+            for (const b64 of batch) {
+              VekoAudio.playPcmBase64(b64);
+            }
+          } else {
+            pendingPcmQueue.length = 0;
+          }
+        })
+        .catch((err) => {
+          if (!mounted) return;
+          try {
+            ws.close();
+          } catch {}
+          setStatus('error');
+          setStatusNote(err instanceof Error ? err.message : 'Could not start microphone.');
+        });
 
       sub = VekoAudio.addAudioChunkListener((ev) => {
         micLevel.value = withTiming(Math.min(1, ev.rms * 7.5), { duration: 90 });
@@ -626,7 +658,17 @@ export default function VoiceSessionScreen() {
             return;
           }
           const b64 = uint8ToBase64(new Uint8Array(event.data));
-          VekoAudio.playPcmBase64(b64);
+          if (!loggedFirstAudio) {
+            loggedFirstAudio = true;
+            if (__DEV__) {
+              console.log(`[VekoVoice] first_audio_ms=${Date.now() - tStart} audioReady=${audioReady}`);
+            }
+          }
+          if (audioReady) {
+            VekoAudio.playPcmBase64(b64);
+          } else if (pendingPcmQueue.length < 160) {
+            pendingPcmQueue.push(b64);
+          }
           setVekoSpeaking(true);
           if (!nativePlaybackControlled) {
             if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
@@ -639,6 +681,9 @@ export default function VoiceSessionScreen() {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'ready') {
+            if (__DEV__) {
+              console.log(`[VekoVoice] ready_ms=${Date.now() - tStart}`);
+            }
             reconnectAttemptsRef.current = 0;
             setStatus('live');
             setStatusNote('Listening');
@@ -847,6 +892,7 @@ export default function VoiceSessionScreen() {
             }
           } else if (msg.type === 'interrupted') {
             if (__DEV__) console.log('[VekoVoice] server interrupted');
+            pendingPcmQueue.length = 0;
             if (!holdingToTalkRef.current) {
               suppressIncomingAudioRef.current = false;
             }

@@ -916,7 +916,11 @@ async def voice_quiz_ws(
     else:
         user_id = DEFAULT_DEV_USER_ID
 
-    deck = deck_store.get(deck_id, user_id=user_id)
+    # Run deck fetch + entitlement check in parallel to shave startup latency
+    deck, entitlement = await asyncio.gather(
+        asyncio.to_thread(deck_store.get, deck_id, user_id=user_id),
+        asyncio.to_thread(billing_service.get_entitlement, user_id),
+    )
     if not deck:
         await websocket.send_json({"type": "error", "message": f"Deck '{deck_id}' not found."})
         await websocket.close(code=1008)
@@ -928,7 +932,6 @@ async def voice_quiz_ws(
     if voice and voice not in VOICE_OPTIONS:
         voice = None
 
-    entitlement = billing_service.get_entitlement(user_id)
     if not entitlement.can_start_voice:
         await websocket.send_json(
             {

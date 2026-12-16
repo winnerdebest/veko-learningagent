@@ -314,21 +314,26 @@ async def run_voice_quiz_session(
         await websocket.close(code=1011)
         return
 
+    t_session_init = time.monotonic()
     persona = PERSONAS[vibe]
     model_name = live_model or settings.live_model
     voice = voice_name or persona.voice_name
-    student_profile = profile_store.get(user_id)
-    deck_progress = deck_store.get_progress(deck)
-    past_sessions = section_session_store.list_for_deck(user_id, deck.deck_id)
+
+    # Fetch profile, deck progress, and past section memory in parallel (instead of 3 serial DB queries)
+    student_profile, deck_progress, past_sessions = await asyncio.gather(
+        asyncio.to_thread(profile_store.get, user_id),
+        asyncio.to_thread(deck_store.get_progress, deck),
+        asyncio.to_thread(section_session_store.list_for_deck, user_id, deck.deck_id),
+    )
     active_section_idx = deck_progress.current_section or 1
 
     # Restore any unfinished quiz round (e.g. after app backgrounding / WS reconnect)
     tracker = quiz_registry.get_or_create(user_id, deck.deck_id)
-    prefetch_section_mcqs(deck, active_section_idx)
 
     system_instruction = build_system_instruction(
         deck, vibe, SessionMode.STUDY, student_profile, deck_progress, past_sessions=past_sessions
     )
+    t_db_done = time.monotonic()
     score_state = QuizScoreState(total_questions=len(deck.questions))
     # Hydrate session score from any attempts already recorded before a reconnect
     for sec_attempts in tracker.attempts_by_section.values():
@@ -367,8 +372,16 @@ async def run_voice_quiz_session(
     skip_feedback_requested = False
 
     # Server-side metering & quota enforcement (unbypassable from client)
-    active_ent = entitlement or billing_service.get_entitlement(user_id)
-    usage_id = await asyncio.to_thread(billing_service.start_usage_session, user_id, deck.deck_id)
+    active_ent = entitlement or await asyncio.to_thread(billing_service.get_entitlement, user_id)
+    # Create usage row concurrently while Gemini Live connects so DB write adds 0ms to startup
+    usage_id_holder: list[str | None] = [None]
+
+    async def _init_usage_row() -> str:
+        uid = await asyncio.to_thread(billing_service.start_usage_session, user_id, deck.deck_id)
+        usage_id_holder[0] = uid
+        return uid
+
+    usage_init_task = asyncio.create_task(_init_usage_row())
     total_prompt_tokens = 0
     total_response_tokens = 0
     total_thoughts_tokens = 0
@@ -471,7 +484,7 @@ async def run_voice_quiz_session(
     )
 
     def _build_live_config(handle: str | None = None) -> types.LiveConnectConfig:
-        return types.LiveConnectConfig(
+        kwargs: dict = dict(
             response_modalities=[types.Modality.AUDIO],
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
@@ -499,6 +512,12 @@ async def run_voice_quiz_session(
                 )
             ),
         )
+        # Gemini 4 Live supports minimal thinking for noticeably faster Time-to-First-Audio
+        if model_name.startswith("gemini-4"):
+            kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.MINIMAL
+            )
+        return types.LiveConnectConfig(**kwargs)
 
     client_closed = asyncio.Event()
     active_session: list = [None]
@@ -1222,9 +1241,10 @@ async def run_voice_quiz_session(
                 rem = active_ent.remaining_seconds - elapsed
                 if now_mono - last_db_flush >= 14.5 or rem <= 0:
                     last_db_flush = now_mono
+                    uid = usage_id_holder[0] or await usage_init_task
                     await asyncio.to_thread(
                         billing_service.update_usage_session,
-                        usage_id,
+                        uid,
                         seconds_used=elapsed,
                         prompt_tokens=total_prompt_tokens,
                         response_tokens=total_response_tokens,
@@ -1320,12 +1340,14 @@ async def run_voice_quiz_session(
     quota_task = asyncio.create_task(_quota_ticker())
     preempt_task = asyncio.create_task(_watch_preempt()) if preempt_event is not None else None
     sent_ready = False
+    logged_first_audio = False
     max_reconnects = 3
     attempt_num = 0
 
     try:
         while not client_closed.is_set() and attempt_num <= max_reconnects:
             try:
+                t_gemini_start = time.monotonic()
                 async with client.aio.live.connect(
                     model=model_name,
                     config=_build_live_config(resumption_handle),
@@ -1334,6 +1356,7 @@ async def run_voice_quiz_session(
                     if not sent_ready:
                         sent_ready = True
                         greeting_started_at = time.monotonic()
+                        t_gemini_connected = greeting_started_at
                         mic_ready_at = greeting_started_at + 16.0
 
                         restored_card = (
@@ -1382,10 +1405,18 @@ async def run_voice_quiz_session(
                                 "quiz_attempts": restored_attempts,
                             },
                         )
-                        # Brief settle window so mobile UI & iOS AVAudioEngine are ready before syllable 1
-                        await asyncio.sleep(0.30)
                         if not client_closed.is_set():
                             await send_text_turn(first_prompt)
+                        # Warm MCQ pool AFTER opening greeting is kicked off so startup stays snappy
+                        prefetch_section_mcqs(deck, active_section_idx)
+                        logger.info(
+                            "Voice ready: db=%.2fs gemini_connect=%.2fs total=%.2fs model=%s prompt_chars=%d",
+                            t_db_done - t_session_init,
+                            t_gemini_connected - t_gemini_start,
+                            t_gemini_connected - t_session_init,
+                            model_name,
+                            len(system_instruction),
+                        )
                     elif tracker.active_round and not tracker.active_round.completed:
                         # Gemini Live auto-resumed mid-round: re-sync current card to mobile
                         payload = tracker.active_round.card_payload()
@@ -1958,6 +1989,13 @@ async def run_voice_quiz_session(
                                             reaction_seen = True
                                         if idle_stage < 3:
                                             cancel_idle_timer()
+                                        if not logged_first_audio:
+                                            logged_first_audio = True
+                                            logger.info(
+                                                "Voice first audio chunk: ttfa=%.2fs from_ws_start=%.2fs",
+                                                time.monotonic() - greeting_started_at,
+                                                time.monotonic() - t_session_init,
+                                            )
                                         await _safe_send_bytes(websocket, inline_data.data)
 
                             if getattr(server_content, "turn_complete", False):
@@ -2125,9 +2163,10 @@ async def run_voice_quiz_session(
             elif client_explicit_end:
                 final_end_reason = "user"
         try:
+            uid = usage_id_holder[0] or await usage_init_task
             await asyncio.to_thread(
                 billing_service.update_usage_session,
-                usage_id,
+                uid,
                 seconds_used=total_elapsed_sec,
                 prompt_tokens=total_prompt_tokens,
                 response_tokens=total_response_tokens,

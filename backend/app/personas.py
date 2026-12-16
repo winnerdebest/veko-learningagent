@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import random
+import re
 
 from app.models import (
     DeckProgress,
@@ -322,14 +323,24 @@ def build_system_instruction(
 ) -> str:
     persona = PERSONAS[vibe]
     mode_rules = STUDY_MODE_RULES
+    active_idx = (progress.current_section if (progress and progress.current_section) else 1)
+    active_sec = (
+        deck.sections[active_idx - 1]
+        if deck.sections and 1 <= active_idx <= len(deck.sections)
+        else (deck.sections[0] if deck.sections else None)
+    )
 
-    sections_block = "\n".join(
-        f"{i}. {s.title}"
-        + (f" (pp. {s.page_start}-{s.page_end})" if s.page_start else "")
-        + f": {s.explanation}"
-        + (f" Key points: {'; '.join(s.key_points)}" if s.key_points else "")
-        for i, s in enumerate(deck.sections, start=1)
-    ) or "(no outline, teach directly from the notes below)"
+    # Full details for the active section + compact 1-line TOC for other chapters (faster TTFA + lower token cost)
+    section_lines: list[str] = []
+    for i, s in enumerate(deck.sections, start=1):
+        pages_lbl = f" (pp. {s.page_start}-{s.page_end})" if s.page_start else ""
+        if i == active_idx:
+            kps = f" Key points: {'; '.join(s.key_points)}" if s.key_points else ""
+            section_lines.append(f"{i}. [ACTIVE] {s.title}{pages_lbl}: {s.explanation}{kps}")
+        else:
+            brief = (s.explanation or "").strip().split(".")[0][:120]
+            section_lines.append(f"{i}. {s.title}{pages_lbl}" + (f" — {brief}" if brief else ""))
+    sections_block = "\n".join(section_lines) or "(no outline, teach directly from the notes below)"
 
     if progress and progress.sections and (progress.current_section or progress.completion_pct > 0):
         status_lines = ", ".join(
@@ -342,21 +353,47 @@ def build_system_instruction(
     else:
         progress_block = "Fresh start on this PDF (0% covered so far)."
 
-    concepts_block = "\n".join(f"- {c.term}: {c.definition}" for c in deck.key_concepts) or "(none)"
-
-    questions_block = "\n".join(
-        f"- [{q.id}] ({q.difficulty}) {q.question} | Answer: {q.expected_answer} | Hint: {q.hint}"
-        for q in deck.questions
-    ) or "(none, make up natural check-in questions from the notes)"
-
-    raw_text = deck.source_text.strip()
-    if len(raw_text) > 10_000:
-        source_block = (
-            raw_text[:10_000]
-            + "\n\n[... Long PDF: call lookup_pdf_section(query) whenever you need exact details from later pages ...]"
-        )
+    # Keep top 12 key terms (prioritizing terms relevant to the active section)
+    if active_sec and deck.key_concepts:
+        sec_blob = f"{active_sec.title} {active_sec.explanation} {' '.join(active_sec.key_points or [])}".lower()
+        sec_words = {w for w in re.findall(r"[a-z]{4,}", sec_blob)}
+        ordered_concepts = sorted(
+            deck.key_concepts,
+            key=lambda c: len(set(re.findall(r"[a-z]{4,}", f"{c.term} {c.definition}".lower())) & sec_words),
+            reverse=True,
+        )[:12]
     else:
+        ordered_concepts = deck.key_concepts[:12]
+    concepts_block = "\n".join(f"- {c.term}: {c.definition}" for c in ordered_concepts) or "(none)"
+
+    # Backend quiz engine owns MCQ rounds, so keep only a few compact anchor prompts here
+    questions_block = "\n".join(
+        f"- [{q.id}] ({q.difficulty}) {q.question} | Answer: {q.expected_answer}"
+        for q in deck.questions[:4]
+    ) or "(use start_quiz_round for quizzes)"
+
+    # Scope raw notes excerpt to the active section (~3,500 chars max) to speed up Gemini Live connect & TTFA
+    raw_text = deck.source_text.strip()
+    if len(raw_text) <= 3_500:
         source_block = raw_text or "(no raw text available, use the outline above)"
+    else:
+        focused = ""
+        if active_sec and active_sec.page_start > 0:
+            p_start = active_sec.page_start
+            p_end = max(p_start, active_sec.page_end or p_start)
+            matched: list[str] = []
+            for chunk in raw_text.split("--- Page "):
+                m = re.match(r"^(\d+)\s*---", chunk.strip())
+                if m and p_start <= int(m.group(1)) <= p_end:
+                    matched.append(f"--- Page {chunk.strip()}")
+            if matched:
+                focused = "\n\n".join(matched)[:3_500]
+        if not focused:
+            focused = raw_text[:3_500]
+        source_block = (
+            focused
+            + "\n\n[... Focused on active section for speed: call lookup_pdf_section(query) whenever you need exact details from other pages/sections ...]"
+        )
 
     if profile and (profile.name or profile.department or profile.onboarding_completed):
         parts = [f"Name={profile.name or 'unknown'}"]
