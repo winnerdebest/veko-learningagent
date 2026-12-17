@@ -2,30 +2,39 @@
 
 @theme {
   --color-canvas: #fafbf9;
+  --color-band: #f2f5f2;
   --color-surface: #ffffff;
-  --color-surface-subtle: #f1f3f1;
-  --color-ink: #0f1714;
-  --color-ink-secondary: #525d58;
-  --color-ink-tertiary: #73807a;
-  --color-border: rgba(15, 23, 20, 0.09);
-  --color-border-strong: rgba(15, 23, 20, 0.16);
+  --color-surface-subtle: #edf1ee;
+  --color-ink: #0e1612;
+  --color-ink-secondary: #4e5a54;
+  --color-ink-tertiary: #6e7b74;
+  --color-border: rgba(14, 22, 18, 0.09);
+  --color-border-strong: rgba(14, 22, 18, 0.16);
   --color-brand: #057a55;
   --color-brand-edge: #03543a;
   --color-brand-bright: #0fa974;
   --color-brand-soft: rgba(5, 122, 85, 0.09);
 
-  --font-display: var(--font-jakarta), system-ui, -apple-system, sans-serif;
-  --font-sans: var(--font-inter), system-ui, -apple-system, sans-serif;
+  --font-display: var(--font-bricolage), system-ui, -apple-system, sans-serif;
+  --font-sans: var(--font-dm-sans), system-ui, -apple-system, sans-serif;
 }
 
 :root {
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 }
 
 html {
   scroll-behavior: smooth;
   background-color: var(--color-canvas);
   color: var(--color-ink);
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (pointer: fine) {
+  html {
+    overscroll-behavior: none;
+  }
 }
 
 body {
@@ -34,6 +43,7 @@ body {
   color: var(--color-ink);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+  overflow-x: hidden;
 }
 
 h1,
@@ -41,15 +51,32 @@ h2,
 h3,
 h4 {
   font-family: var(--font-display);
+  text-wrap: balance;
+  scroll-margin-top: 5rem;
 }
 
-/* Tactile Veko primary button matching the iOS app's 4px bottom lip */
+p {
+  text-wrap: pretty;
+}
+
+button,
+a {
+  touch-action: manipulation;
+}
+
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--color-brand);
+  outline-offset: 3px;
+}
+
+/* Tactile Veko primary button (matches the iOS app's 4px darker bottom edge) */
 .veko-btn-primary {
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.625rem;
+  gap: 0.6rem;
   border-radius: 1rem;
   background-color: var(--color-brand);
   color: #ffffff;
@@ -73,47 +100,55 @@ h4 {
 
 .veko-pressable {
   transition: transform 160ms var(--ease-out), border-color 180ms ease,
-    background-color 180ms ease;
+    background-color 180ms ease, color 180ms ease;
 }
 
 .veko-pressable:active {
   transform: scale(0.975);
 }
 
-/* Subtle GPU-only entrance stagger */
-@keyframes vekoFadeUp {
+/* Realistic iPhone frame shadow */
+.iphone-shell {
+  box-shadow:
+    0 32px 70px -24px rgba(14, 22, 18, 0.28),
+    0 10px 24px -12px rgba(14, 22, 18, 0.14),
+    0 0 0 1px rgba(255, 255, 255, 0.12) inset;
+}
+
+/* GPU-only subtle entrance stagger (starts from 0.98, never scale(0)) */
+@keyframes vekoRise {
   from {
     opacity: 0;
-    transform: translateY(10px);
+    transform: translateY(10px) scale(0.985);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translateY(0) scale(1);
   }
 }
 
 .veko-enter {
   opacity: 0;
-  animation: vekoFadeUp 360ms var(--ease-out) forwards;
+  animation: vekoRise 340ms var(--ease-out) forwards;
 }
 
 .veko-delay-1 {
-  animation-delay: 50ms;
+  animation-delay: 45ms;
 }
 
 .veko-delay-2 {
-  animation-delay: 100ms;
+  animation-delay: 90ms;
 }
 
 .veko-delay-3 {
-  animation-delay: 150ms;
+  animation-delay: 140ms;
 }
 
-/* Voice waveform bars while audio clip plays */
+/* Voice waveform equalizer */
 @keyframes wavePulse {
   0%,
   100% {
-    transform: scaleY(0.32);
+    transform: scaleY(0.28);
   }
   50% {
     transform: scaleY(1);
@@ -123,6 +158,21 @@ h4 {
 .wave-bar {
   transform-origin: center;
   animation: wavePulse 620ms ease-in-out infinite;
+}
+
+/* Gentle mascot breath while speaking */
+@keyframes vekoBreathe {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.045);
+  }
+}
+
+.veko-speaking {
+  animation: vekoBreathe 1.4s var(--ease-in-out) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -135,7 +185,10 @@ h4 {
   }
   .wave-bar {
     animation: none;
-    transform: scaleY(0.65);
+    transform: scaleY(0.6);
+  }
+  .veko-speaking {
+    animation: none;
   }
   .veko-btn-primary:active,
   .veko-pressable:active {

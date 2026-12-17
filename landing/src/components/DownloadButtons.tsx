@@ -1,10 +1,9 @@
 "use client";
 
 import React, { useState } from "react";
-import { Smartphone } from "lucide-react";
 import { SITE } from "@/lib/site";
 
-function AppleMark({ className = "w-4 h-4" }: { className?: string }) {
+function AppleMark({ className = "w-[18px] h-[18px]" }: { className?: string }) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -49,35 +48,31 @@ export function DownloadButtons({ centered = false }: { centered?: boolean }) {
           </button>
         )}
 
-        <div
-          className="inline-flex items-center gap-2 rounded-2xl border px-4 py-3.5 text-sm font-medium select-none"
+        <span
+          className="inline-flex items-center gap-2 rounded-2xl px-4 py-3.5 text-sm font-medium select-none"
           style={{
-            backgroundColor: "var(--color-surface)",
-            borderColor: "var(--color-border)",
+            backgroundColor: "var(--color-surface-subtle)",
             color: "var(--color-ink-secondary)",
           }}
         >
-          <Smartphone className="w-4 h-4 opacity-70" />
           <span>Android</span>
           <span
-            className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
-            style={{
-              backgroundColor: "var(--color-surface-subtle)",
-              color: "var(--color-ink-tertiary)",
-            }}
+            className="text-xs font-semibold"
+            style={{ color: "var(--color-ink-tertiary)" }}
           >
-            {SITE.androidStatus}
+            · {SITE.androidStatus}
           </span>
-        </div>
+        </span>
       </div>
 
       {notice && !hasAppStoreLink ? (
         <p
           role="status"
+          aria-live="polite"
           className="mt-3 text-xs font-medium"
           style={{ color: "var(--color-brand)" }}
         >
-          Veko for iOS is wrapping up App Store review. The download link will go live here soon.
+          iOS App Store link goes live right after Apple review finishes.
         </p>
       ) : null}
     </div>

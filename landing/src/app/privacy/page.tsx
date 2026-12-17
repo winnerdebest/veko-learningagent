@@ -14,7 +14,7 @@ export default function PrivacyPage() {
     <div className="min-h-screen flex flex-col">
       <SiteHeader />
 
-      <main className="flex-1 mx-auto w-full max-w-3xl px-5 sm:px-8 py-12 sm:py-16">
+      <main id="main-content" className="flex-1 mx-auto w-full max-w-3xl px-5 sm:px-8 py-12 sm:py-16">
         <p
           className="text-xs font-semibold uppercase tracking-wider"
           style={{ color: "var(--color-brand)" }}

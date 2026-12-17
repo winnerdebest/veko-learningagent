@@ -12,14 +12,17 @@ export function SiteFooter() {
         <div className="flex items-center gap-2.5">
           <img
             src="/images/icon.png"
-            alt="Veko"
-            width={24}
-            height={24}
-            className="w-6 h-6 rounded-lg"
+            alt=""
+            width={22}
+            height={22}
+            loading="lazy"
+            className="w-[22px] h-[22px] rounded-md"
           />
-          <span className="font-semibold">{SITE.name}</span>
+          <span translate="no" className="font-display font-bold">
+            {SITE.name}
+          </span>
           <span style={{ color: "var(--color-ink-tertiary)" }}>
-            · AI Voice Study &amp; Exam Prep
+            · Study out loud
           </span>
         </div>
 
@@ -27,18 +30,18 @@ export function SiteFooter() {
           className="flex flex-wrap items-center gap-5 text-xs font-medium"
           style={{ color: "var(--color-ink-secondary)" }}
         >
-          <Link href="/privacy" className="hover:underline underline-offset-4">
+          <Link href="/privacy" className="transition-colors duration-150 hover:text-[var(--color-ink)]">
             Privacy Policy
           </Link>
-          <Link href="/terms" className="hover:underline underline-offset-4">
+          <Link href="/terms" className="transition-colors duration-150 hover:text-[var(--color-ink)]">
             Terms of Use
           </Link>
-          <Link href="/support" className="hover:underline underline-offset-4">
+          <Link href="/support" className="transition-colors duration-150 hover:text-[var(--color-ink)]">
             Support
           </Link>
           <a
             href={`mailto:${SITE.supportEmail}?subject=Veko%20Support`}
-            className="hover:underline underline-offset-4"
+            className="transition-colors duration-150 hover:text-[var(--color-ink)]"
           >
             {SITE.supportEmail}
           </a>

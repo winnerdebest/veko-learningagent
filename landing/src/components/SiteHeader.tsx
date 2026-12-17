@@ -3,71 +3,54 @@ import Link from "next/link";
 import { SITE } from "@/lib/site";
 
 export function SiteHeader() {
-  const hasAppStoreLink = SITE.appStoreUrl.trim().length > 0;
-
   return (
     <header
       className="sticky top-0 z-30 border-b backdrop-blur-md"
       style={{
-        backgroundColor: "rgba(250, 251, 249, 0.86)",
+        backgroundColor: "rgba(250, 251, 249, 0.84)",
         borderColor: "var(--color-border)",
       }}
     >
       <div className="mx-auto flex h-16 max-w-5xl items-center justify-between px-5 sm:px-8">
-        <Link href="/" className="flex items-center gap-2.5">
+        <Link href="/" className="flex items-center gap-2.5 rounded-xl py-1">
           <img
             src="/images/icon.png"
-            alt="Veko icon"
-            width={32}
-            height={32}
-            className="w-8 h-8 rounded-xl"
+            alt="Veko app icon"
+            width={30}
+            height={30}
+            className="w-[30px] h-[30px] rounded-[9px]"
           />
-          <span className="font-display text-[17px] font-bold tracking-tight">
+          <span
+            translate="no"
+            className="font-display text-[18px] font-bold tracking-[-0.02em]"
+          >
             {SITE.name}
           </span>
         </Link>
 
-        <nav className="flex items-center gap-5 sm:gap-7 text-sm font-medium">
+        <nav
+          aria-label="Primary"
+          className="flex items-center gap-6 text-sm font-medium"
+          style={{ color: "var(--color-ink-secondary)" }}
+        >
           <Link
             href="/support"
-            className="transition-colors hover:opacity-100"
-            style={{ color: "var(--color-ink-secondary)" }}
+            className="transition-colors duration-150 hover:text-[var(--color-ink)]"
           >
             Support
           </Link>
           <Link
             href="/privacy"
-            className="hidden sm:inline transition-colors hover:opacity-100"
-            style={{ color: "var(--color-ink-secondary)" }}
+            className="transition-colors duration-150 hover:text-[var(--color-ink)]"
           >
             Privacy
           </Link>
           <Link
             href="/terms"
-            className="hidden sm:inline transition-colors hover:opacity-100"
-            style={{ color: "var(--color-ink-secondary)" }}
+            className="transition-colors duration-150 hover:text-[var(--color-ink)]"
           >
             Terms
           </Link>
-          {hasAppStoreLink ? (
-            <a
-              href={SITE.appStoreUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="veko-pressable rounded-xl px-3.5 py-2 text-xs font-semibold text-white"
-              style={{ backgroundColor: "var(--color-brand)" }}
-            >
-              Get Veko
-            </a>
-          ) : (
-            <Link
-              href="/#download"
-              className="veko-pressable rounded-xl px-3.5 py-2 text-xs font-semibold text-white"
-              style={{ backgroundColor: "var(--color-brand)" }}
-            >
-              Get Veko
-            </Link>
-          )}
         </nav>
       </div>
     </header>
