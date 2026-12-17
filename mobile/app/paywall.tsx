@@ -408,12 +408,6 @@ export default function PaywallScreen() {
   const headline = publicConfig?.paywall_headline || 'Veko Pro';
   const subhead = publicConfig?.paywall_subhead || '';
   const benefits = publicConfig?.paywall_benefits || [];
-  const limitLine =
-    publicConfig && publicConfig.voice_limit_hours > 0 && publicConfig.voice_limit_period
-      ? `Up to ${publicConfig.voice_limit_hours} ${
-          publicConfig.voice_limit_hours === 1 ? 'hour' : 'hours'
-        } of live voice per ${publicConfig.voice_limit_period}`
-      : null;
 
   const contextualLine =
     source === 'trial_end'
@@ -618,15 +612,8 @@ export default function PaywallScreen() {
         ) : null}
 
         {/* Open-Canvas Editorial Benefits */}
-        {limitLine || benefits.length > 0 ? (
+        {benefits.length > 0 ? (
           <View style={styles.benefitsSection}>
-            {limitLine ? (
-              <View style={styles.benefitRow}>
-                <Check size={16} color={colors.accent} strokeWidth={2.5} style={styles.checkIcon} />
-                <Text style={[styles.benefitLeadText, { color: colors.ink }]}>{limitLine}</Text>
-              </View>
-            ) : null}
-
             {benefits.map((item, idx) => (
               <View key={idx} style={styles.benefitRow}>
                 <Check size={16} color={colors.accent} strokeWidth={2.4} style={styles.checkIcon} />
@@ -644,7 +631,8 @@ export default function PaywallScreen() {
           </Text>
           <Text style={[styles.finePrintText, { color: colors.inkTertiary }]}>
             Subscriptions renew automatically unless turned off at least 24 hours before the end of
-            the current period. Manage or cancel anytime in {settingsName}.
+            the current period. Manage or cancel anytime in {settingsName}. Live voice sessions are
+            subject to fair-use limits.
           </Text>
         </View>
       </ScrollView>

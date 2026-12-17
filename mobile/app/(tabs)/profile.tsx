@@ -127,14 +127,8 @@ export default function ProfileScreen() {
       (entitlement?.remaining_seconds ?? publicConfig?.free_daily_voice_seconds ?? 300) / 60
     )
   );
-  const voiceAllowanceText = (() => {
-    const hrs = publicConfig?.voice_limit_hours;
-    const period = publicConfig?.voice_limit_period || 'week';
-    if (hrs && hrs > 0) {
-      return `Up to ${hrs} ${hrs === 1 ? 'hour' : 'hours'} of live voice per ${period}, plus Coach Reviews.`;
-    }
-    return 'Longer live voice study sessions, adaptive quizzes, and Coach Reviews.';
-  })();
+  const voiceAllowanceText =
+    'Longer live voice study sessions, adaptive quizzes, and Coach Reviews.';
   const renewalLabel = (() => {
     if (!entitlement?.current_period_end) return null;
     const dt = new Date(entitlement.current_period_end);
