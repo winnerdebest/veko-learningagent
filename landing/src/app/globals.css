@@ -253,7 +253,90 @@ a:focus-visible {
 }
 
 .veko-speaking {
-  animation: vekoBreathe 1.4s var(--ease-in-out) infinite;
+  animation: vekoBreathe 1.6s var(--ease-in-out) infinite;
+}
+
+/* Concentric live voice ripple rings around Veko */
+@keyframes voiceRipple {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
+
+.voice-ring {
+  animation: voiceRipple 2.4s var(--ease-out) infinite;
+}
+
+.voice-ring-delay {
+  animation: voiceRipple 2.4s var(--ease-out) 1.2s infinite;
+}
+
+/* 3-phone hero fan-out entrance + whisper-subtle ambient float */
+@keyframes fanLeftIn {
+  from {
+    opacity: 0;
+    transform: translateX(36px) translateY(28px) rotate(0deg) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) translateY(22px) rotate(-6deg) scale(1);
+  }
+}
+
+@keyframes fanRightIn {
+  from {
+    opacity: 0;
+    transform: translateX(-36px) translateY(28px) rotate(0deg) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) translateY(22px) rotate(6deg) scale(1);
+  }
+}
+
+@keyframes gentleFloat {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
+}
+
+.hero-fan-left {
+  opacity: 0;
+  animation: fanLeftIn 560ms var(--ease-out) 180ms forwards;
+}
+
+.hero-fan-right {
+  opacity: 0;
+  animation: fanRightIn 560ms var(--ease-out) 220ms forwards;
+}
+
+.float-slow {
+  animation: gentleFloat 5.6s ease-in-out infinite;
+}
+
+.float-slow-alt {
+  animation: gentleFloat 6.4s ease-in-out 1.2s infinite;
+}
+
+/* Scroll reveal transition */
+.reveal-hidden {
+  opacity: 0;
+  transform: translateY(18px) scale(0.985);
+}
+
+.reveal-visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition: opacity 480ms var(--ease-out), transform 480ms var(--ease-out);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -261,17 +344,33 @@ a:focus-visible {
     scroll-behavior: auto;
   }
   .veko-enter,
-  .screen-swap {
+  .screen-swap,
+  .hero-fan-left,
+  .hero-fan-right {
     opacity: 1;
     filter: none;
     animation: none;
+  }
+  .hero-fan-left {
+    transform: translateY(22px) rotate(-6deg);
+  }
+  .hero-fan-right {
+    transform: translateY(22px) rotate(6deg);
   }
   .wave-bar {
     animation: none;
     transform: scaleY(0.6);
   }
-  .veko-speaking {
+  .veko-speaking,
+  .voice-ring,
+  .voice-ring-delay,
+  .float-slow,
+  .float-slow-alt {
     animation: none;
+  }
+  .reveal-hidden {
+    opacity: 1;
+    transform: none;
   }
   .veko-btn-primary:active,
   .veko-pressable:active,

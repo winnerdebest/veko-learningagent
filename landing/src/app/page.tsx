@@ -2,6 +2,7 @@ import React from "react";
 import { AppScreenExplorer } from "@/components/AppScreenExplorer";
 import { DownloadButtons } from "@/components/DownloadButtons";
 import { HeroShowcase } from "@/components/HeroShowcase";
+import { ScrollReveal } from "@/components/ScrollReveal";
 import { SiteFooter } from "@/components/SiteFooter";
 import { SiteHeader } from "@/components/SiteHeader";
 import { VoicePreview } from "@/components/VoicePreview";
@@ -12,7 +13,7 @@ export default function HomePage() {
       <SiteHeader />
 
       <main id="main-content" className="flex-1">
-        {/* Rich Sunlit-Paper Hero Stage + Real 3-iPhone Fan Showcase */}
+        {/* Rich Sunlit-Paper Hero Stage + Tall Interactive 3-iPhone Fan Showcase */}
         <section
           id="download"
           className="veko-hero-stage overflow-hidden border-b"
@@ -27,7 +28,7 @@ export default function HomePage() {
             className="pointer-events-none absolute inset-0 veko-paper-grain"
           />
 
-          <div className="relative z-10 mx-auto max-w-5xl px-5 sm:px-8 pt-14 pb-16 sm:pt-20 sm:pb-24 text-center">
+          <div className="relative z-10 mx-auto max-w-5xl px-5 sm:px-8 pt-14 pb-20 sm:pt-20 sm:pb-28 text-center">
             <h1 className="veko-enter mx-auto max-w-2xl text-[44px] sm:text-[66px] font-extrabold tracking-[-0.04em] leading-[1.01]">
               Study out loud.
               <br />
@@ -58,9 +59,9 @@ export default function HomePage() {
           className="py-20 sm:py-28"
           style={{ backgroundColor: "var(--color-canvas)" }}
         >
-          <div className="mx-auto max-w-5xl px-5 sm:px-8">
+          <ScrollReveal className="mx-auto max-w-5xl px-5 sm:px-8">
             <AppScreenExplorer />
-          </div>
+          </ScrollReveal>
         </section>
 
         {/* Deep Midnight-Emerald Studio Band (Real Voice Clips + Dark Mode App) */}
@@ -69,9 +70,9 @@ export default function HomePage() {
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 veko-midnight-dots"
           />
-          <div className="relative z-10 mx-auto max-w-5xl px-5 sm:px-8">
+          <ScrollReveal className="relative z-10 mx-auto max-w-5xl px-5 sm:px-8">
             <VoicePreview />
-          </div>
+          </ScrollReveal>
         </section>
 
         {/* Grounded Warm Mint-Washed Closing Stage */}
@@ -80,14 +81,14 @@ export default function HomePage() {
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 veko-paper-grain"
           />
-          <div className="relative z-10 mx-auto max-w-3xl px-5 sm:px-8 pt-20 pb-16 sm:pt-28 sm:pb-24 text-center">
+          <ScrollReveal className="relative z-10 mx-auto max-w-3xl px-5 sm:px-8 pt-20 pb-16 sm:pt-28 sm:pb-24 text-center">
             <img
               src="/images/veko-mascot.png"
               alt="Veko mascot"
               width={74}
               height={74}
               loading="lazy"
-              className="w-[74px] h-[74px] mx-auto object-contain"
+              className="veko-speaking w-[74px] h-[74px] mx-auto object-contain"
             />
             <h2 className="mt-5 text-3xl sm:text-5xl font-extrabold tracking-[-0.035em] leading-[1.06]">
               Your next exam is easier out loud.
@@ -101,7 +102,7 @@ export default function HomePage() {
             <div className="mt-8">
               <DownloadButtons centered />
             </div>
-          </div>
+          </ScrollReveal>
         </section>
       </main>
 
