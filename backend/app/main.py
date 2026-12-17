@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import hmac
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -192,14 +193,15 @@ def _is_allowed_admin_redirect(url: str) -> bool:
     if not parsed.path.endswith("/api/auth/callback"):
         return False
     host = parsed.hostname.lower()
-    if host in ("localhost", "127.0.0.1"):
+    if not settings.production_mode and host in ("localhost", "127.0.0.1"):
         return True
-    if parsed.scheme == "https" and (host.endswith(".vercel.app") or host.endswith(".veko.app")):
-        return True
+    allowed_hosts = {"veko-admin.vercel.app"}
     if settings.admin_portal_url.strip():
-        allowed_host = (urlparse(settings.admin_portal_url.strip()).hostname or "").lower()
-        if allowed_host and host == allowed_host and parsed.scheme == "https":
-            return True
+        configured_host = (urlparse(settings.admin_portal_url.strip()).hostname or "").lower()
+        if configured_host:
+            allowed_hosts.add(configured_host)
+    if parsed.scheme == "https" and host in allowed_hosts:
+        return True
     return False
 
 
@@ -231,7 +233,8 @@ def _verify_oauth_state(state: str) -> tuple[str, bool, bool]:
             if not _is_allowed_admin_redirect(redirect_uri):
                 raise ValueError("Disallowed admin redirect URL")
             return redirect_uri, True, True
-        if not (redirect_uri.startswith("veko://") or redirect_uri.startswith("exp://")):
+        allowed_prefixes = ("veko://",) if settings.production_mode else ("veko://", "exp://")
+        if not redirect_uri.startswith(allowed_prefixes):
             return settings.mobile_auth_redirect_uri, direct, False
         return redirect_uri, direct, False
     except Exception as exc:
@@ -442,6 +445,13 @@ async def google_oauth_callback(
             status_code=302,
         )
 
+    if not email_verified:
+        return _finish(
+            f"{target_redirect}?error=unverified_email",
+            "Verify your email",
+            "Your Google account email must be verified before signing in.",
+        )
+
     user = user_store.upsert_oauth_user(email=email, name=name)
     veko_token = create_access_token(user.id)
     sep = "&" if "?" in target_redirect else "?"
@@ -620,11 +630,14 @@ async def revenuecat_webhook(
     authorization: str | None = Header(default=None),
 ) -> dict:
     secret = settings.revenuecat_webhook_secret.strip()
-    if secret:
+    if not secret:
+        if settings.production_mode:
+            raise HTTPException(status_code=503, detail="Webhook authorization is not configured.")
+    else:
         provided = (authorization or "").strip()
         if provided.lower().startswith("bearer "):
             provided = provided.split(" ", 1)[1].strip()
-        if provided != secret:
+        if not hmac.compare_digest(provided, secret):
             raise HTTPException(status_code=401, detail="Invalid webhook authorization.")
     payload = await request.json()
     handled = billing_service.handle_revenuecat_webhook(payload if isinstance(payload, dict) else {})
@@ -652,7 +665,10 @@ IMAGE_EXT_MIME = {
     ".jpeg": "image/jpeg",
     ".png": "image/png",
     ".webp": "image/webp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
 }
+ALLOWED_IMAGE_MIMES = set(IMAGE_EXT_MIME.values())
 
 
 def _build_and_upload_stored_file(file_key: str, file_bytes_or_fn, file_mime: str) -> None:
@@ -723,7 +739,12 @@ def _stream_deck_extraction(
             yield json.dumps({"type": "done", "deck": saved.model_dump(mode="json")}) + "\n"
         except Exception as exc:
             logger.exception("Streaming deck extraction failed: %s", exc)
-            yield json.dumps({"type": "error", "detail": str(exc)}) + "\n"
+            detail = (
+                str(exc)
+                if (not settings.production_mode or isinstance(exc, ValueError))
+                else "Failed to generate study deck. Please try again."
+            )
+            yield json.dumps({"type": "error", "detail": detail}) + "\n"
 
     return StreamingResponse(
         generator(),
@@ -750,10 +771,11 @@ async def upload_pdf(
         raise HTTPException(status_code=402, detail=limit_msg)
     filename = file.filename or "lecture.pdf"
     lower = filename.lower()
-    is_pdf = lower.endswith(".pdf") or file.content_type == "application/pdf"
+    raw_ct = (file.content_type or "").split(";")[0].strip().lower()
+    is_pdf = lower.endswith(".pdf") or raw_ct == "application/pdf"
     img_mime = next(
         (mime for ext, mime in IMAGE_EXT_MIME.items() if lower.endswith(ext)),
-        file.content_type if (file.content_type or "").startswith("image/") else None,
+        raw_ct if raw_ct in ALLOWED_IMAGE_MIMES else None,
     )
 
     if not is_pdf and not img_mime:
@@ -838,10 +860,16 @@ async def upload_images(
 
     for f in files:
         fname = (f.filename or "note.jpg").lower()
+        raw_ct = (f.content_type or "").split(";")[0].strip().lower()
         mime = next(
             (m for ext, m in IMAGE_EXT_MIME.items() if fname.endswith(ext)),
-            f.content_type if (f.content_type or "").startswith("image/") else "image/jpeg",
+            raw_ct if raw_ct in ALLOWED_IMAGE_MIMES else None,
         )
+        if not mime:
+            raise HTTPException(
+                status_code=400,
+                detail="Please upload slide photos only (JPG, PNG, WEBP, HEIC).",
+            )
         data = await f.read()
         if not data:
             continue
@@ -907,15 +935,25 @@ async def render_deck_page(
             detail="Original file not stored for this deck (re-upload to enable slide view).",
         )
     raw_bytes, mime = stored
+    if mime in ALLOWED_IMAGE_MIMES:
+        return Response(
+            content=raw_bytes,
+            media_type=mime,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
     if mime.startswith("image/"):
-        return Response(content=raw_bytes, media_type=mime)
+        raise HTTPException(status_code=400, detail="Unsupported image format.")
 
     doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
     try:
         if page_num < 1 or page_num > len(doc):
             raise HTTPException(status_code=404, detail=f"Page {page_num} out of range (1-{len(doc)}).")
         pix = doc[page_num - 1].get_pixmap(dpi=150)
-        return Response(content=pix.tobytes("png"), media_type="image/png")
+        return Response(
+            content=pix.tobytes("png"),
+            media_type="image/png",
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
     finally:
         doc.close()
 

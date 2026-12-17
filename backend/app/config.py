@@ -62,7 +62,7 @@ class Settings(BaseSettings):
 
     # Admin Portal Auth (Google OAuth + email allowlist; optional password fallback)
     admin_emails: str = "winnerbrown9@gmail.com"
-    admin_portal_url: str = ""
+    admin_portal_url: str = "https://veko-admin.vercel.app"
     admin_email: str = "winnerbrown9@gmail.com"
     admin_password: str = ""
 

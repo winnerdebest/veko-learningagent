@@ -398,6 +398,9 @@ export default function PaywallScreen() {
     }
   };
 
+  const termsUrl = publicConfig?.terms_url || 'https://veko.buildwithwinner.name.ng/terms';
+  const privacyUrl = publicConfig?.privacy_url || 'https://veko.buildwithwinner.name.ng/privacy';
+
   const openLegalUrl = (url?: string) => {
     if (!url) return;
     Haptics.selectionAsync().catch(() => {});
@@ -682,27 +685,23 @@ export default function PaywallScreen() {
               )}
             </Pressable>
 
-            {publicConfig?.terms_url ? (
-              <Pressable
-                onPress={() => openLegalUrl(publicConfig.terms_url)}
-                accessibilityRole="link"
-                accessibilityLabel="Terms of Service"
-                style={styles.legalLinkBtn}
-              >
-                <Text style={[styles.legalLinkText, { color: colors.inkSecondary }]}>Terms</Text>
-              </Pressable>
-            ) : null}
+            <Pressable
+              onPress={() => openLegalUrl(termsUrl)}
+              accessibilityRole="link"
+              accessibilityLabel="Terms of Service"
+              style={styles.legalLinkBtn}
+            >
+              <Text style={[styles.legalLinkText, { color: colors.inkSecondary }]}>Terms</Text>
+            </Pressable>
 
-            {publicConfig?.privacy_url ? (
-              <Pressable
-                onPress={() => openLegalUrl(publicConfig.privacy_url)}
-                accessibilityRole="link"
-                accessibilityLabel="Privacy Policy"
-                style={styles.legalLinkBtn}
-              >
-                <Text style={[styles.legalLinkText, { color: colors.inkSecondary }]}>Privacy</Text>
-              </Pressable>
-            ) : null}
+            <Pressable
+              onPress={() => openLegalUrl(privacyUrl)}
+              accessibilityRole="link"
+              accessibilityLabel="Privacy Policy"
+              style={styles.legalLinkBtn}
+            >
+              <Text style={[styles.legalLinkText, { color: colors.inkSecondary }]}>Privacy</Text>
+            </Pressable>
           </View>
         </View>
       </View>

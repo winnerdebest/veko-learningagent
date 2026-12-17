@@ -1164,6 +1164,66 @@ def test_crash_telemetry_and_admin_crashes(monkeypatch) -> None:
     assert all(c["id"] != crash_id for c in lst_after["items"])
 
 
+def test_security_hardening_oauth_webhook_and_svg_upload(monkeypatch) -> None:
+    from app.config import settings
+    from app.main import _create_oauth_state, _is_allowed_admin_redirect, _verify_oauth_state
+    from app.rate_limit import rate_limiter
+
+    # 1. Admin redirect rejects wildcard *.vercel.app and localhost in production
+    monkeypatch.setattr(settings, "production_mode", True)
+    assert _is_allowed_admin_redirect("https://veko-admin.vercel.app/api/auth/callback") is True
+    assert _is_allowed_admin_redirect("https://evil-attacker.vercel.app/api/auth/callback") is False
+    assert _is_allowed_admin_redirect("http://localhost:3000/api/auth/callback") is False
+
+    # Outside production, localhost admin callback is allowed for local dev
+    monkeypatch.setattr(settings, "production_mode", False)
+    assert _is_allowed_admin_redirect("http://localhost:3000/api/auth/callback") is True
+    assert _is_allowed_admin_redirect("https://evil-attacker.vercel.app/api/auth/callback") is False
+
+    # 2. Mobile OAuth state disallows exp:// in production mode
+    monkeypatch.setattr(settings, "production_mode", True)
+    state = _create_oauth_state("exp://192.168.1.5:8081/--/auth", direct_redirect=True)
+    resolved_uri, _, _ = _verify_oauth_state(state)
+    assert resolved_uri == settings.mobile_auth_redirect_uri
+
+    # 3. RevenueCat webhook fails closed when secret is empty in production
+    monkeypatch.setattr(settings, "revenuecat_webhook_secret", "")
+    r_unconfigured = client.post(
+        "/api/billing/revenuecat/webhook",
+        json={"event": {"type": "INITIAL_PURCHASE", "app_user_id": "u1"}},
+    )
+    assert r_unconfigured.status_code == 503
+
+    monkeypatch.setattr(settings, "revenuecat_webhook_secret", "super-secret-rc-hook")
+    r_bad = client.post(
+        "/api/billing/revenuecat/webhook",
+        json={"event": {"type": "INITIAL_PURCHASE", "app_user_id": "u1"}},
+        headers={"Authorization": "Bearer wrong-secret"},
+    )
+    assert r_bad.status_code == 401
+
+    # 4. Upload endpoints block SVG files (stored XSS prevention)
+    rate_limiter.reset()
+    guest = client.post("/api/auth/guest").json()
+    headers = {"Authorization": f"Bearer {guest['token']}"}
+    svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+
+    r_svg_single = client.post(
+        "/api/upload-pdf",
+        files={"file": ("notes.svg", svg_bytes, "image/svg+xml")},
+        headers=headers,
+    )
+    assert r_svg_single.status_code == 400
+
+    r_svg_multi = client.post(
+        "/api/upload-images",
+        files=[("files", ("notes.svg", svg_bytes, "image/svg+xml"))],
+        headers=headers,
+    )
+    assert r_svg_multi.status_code == 400
+
+
+
 
 
 
