@@ -25,7 +25,7 @@ export function SiteFooter() {
             {SITE.name}
           </span>
           <span style={{ color: "var(--color-ink-tertiary)" }}>
-            · Study out loud
+            · AI Study App &amp; Exam Prep
           </span>
         </div>
 

@@ -39,9 +39,9 @@ export default function HomePage() {
               className="veko-enter veko-delay-1 mx-auto mt-5 max-w-lg text-base sm:text-[19px] leading-relaxed"
               style={{ color: "var(--color-ink-secondary)" }}
             >
-              Drop your lecture PDFs or note photos. Talk them through live with{" "}
-              <span translate="no">Veko</span>, get quizzed as you go, and walk into
-              your exam ready.
+              The AI study app for exam prep. Drop your lecture PDFs or note
+              photos, talk them through live with{" "}
+              <span translate="no">Veko</span>, and get quizzed as you go.
             </p>
 
             <div className="veko-enter veko-delay-2 mt-8">
