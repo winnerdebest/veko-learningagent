@@ -5,8 +5,11 @@ import { SITE } from "@/lib/site";
 export function SiteFooter() {
   return (
     <footer
-      className="border-t mt-20"
-      style={{ borderColor: "var(--color-border)" }}
+      className="border-t"
+      style={{
+        backgroundColor: "var(--color-canvas)",
+        borderColor: "var(--color-border)",
+      }}
     >
       <div className="mx-auto flex max-w-5xl flex-col sm:flex-row items-start sm:items-center justify-between gap-4 px-5 sm:px-8 py-9 text-sm">
         <div className="flex items-center gap-2.5">

@@ -1,19 +1,21 @@
 @import "tailwindcss";
 
 @theme {
-  --color-canvas: #fafbf9;
-  --color-band: #f2f5f2;
+  --color-canvas: #f6f8f6;
+  --color-band: #edf3ef;
   --color-surface: #ffffff;
-  --color-surface-subtle: #edf1ee;
-  --color-ink: #0e1612;
-  --color-ink-secondary: #4e5a54;
-  --color-ink-tertiary: #6e7b74;
-  --color-border: rgba(14, 22, 18, 0.09);
-  --color-border-strong: rgba(14, 22, 18, 0.16);
+  --color-surface-subtle: #eaf0ec;
+  --color-ink: #0d1612;
+  --color-ink-secondary: #48564f;
+  --color-ink-tertiary: #687770;
+  --color-border: rgba(13, 22, 18, 0.09);
+  --color-border-strong: rgba(13, 22, 18, 0.16);
   --color-brand: #057a55;
   --color-brand-edge: #03543a;
-  --color-brand-bright: #0fa974;
-  --color-brand-soft: rgba(5, 122, 85, 0.09);
+  --color-brand-bright: #12b881;
+  --color-brand-soft: rgba(5, 122, 85, 0.1);
+  --color-midnight: #061811;
+  --color-midnight-surface: #0d241b;
 
   --font-display: var(--font-bricolage), system-ui, -apple-system, sans-serif;
   --font-sans: var(--font-dm-sans), system-ui, -apple-system, sans-serif;
@@ -70,7 +72,51 @@ a:focus-visible {
   outline-offset: 3px;
 }
 
-/* Tactile Veko primary button (matches the iOS app's 4px darker bottom edge) */
+/* Rich sunlit-paper hero backdrop with soft emerald aura + architectural dot grid */
+.veko-hero-stage {
+  position: relative;
+  background-color: #f5f8f6;
+  background-image:
+    radial-gradient(ellipse 72% 48% at 50% 76%, rgba(18, 184, 129, 0.18), rgba(18, 184, 129, 0.04) 55%, transparent 80%),
+    radial-gradient(ellipse 46% 36% at 16% 12%, rgba(254, 240, 199, 0.58), transparent 68%),
+    radial-gradient(ellipse 42% 34% at 86% 18%, rgba(209, 250, 229, 0.55), transparent 68%);
+}
+
+.veko-dot-grid {
+  background-image: radial-gradient(rgba(13, 22, 18, 0.11) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 82% 76% at 50% 42%, black 35%, transparent 92%);
+  -webkit-mask-image: radial-gradient(ellipse 82% 76% at 50% 42%, black 35%, transparent 92%);
+}
+
+.veko-paper-grain {
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.5'/%3E%3C/svg%3E");
+  opacity: 0.032;
+}
+
+/* Deep Veko Midnight-Emerald studio band */
+.veko-midnight-stage {
+  position: relative;
+  background-color: var(--color-midnight);
+  color: #f4faf6;
+}
+
+.veko-midnight-dots {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.1) 1px, transparent 1px);
+  background-size: 26px 26px;
+  mask-image: radial-gradient(ellipse 80% 70% at 50% 50%, black 25%, transparent 95%);
+  -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 50%, black 25%, transparent 95%);
+}
+
+/* Warm mint-washed closing stage */
+.veko-closing-stage {
+  background-color: #f5f8f6;
+  background-image:
+    radial-gradient(ellipse 70% 65% at 50% 100%, rgba(18, 184, 129, 0.16), rgba(18, 184, 129, 0.03) 58%, transparent 82%),
+    radial-gradient(ellipse 45% 40% at 80% 15%, rgba(254, 243, 199, 0.45), transparent 70%);
+}
+
+/* Tactile Veko primary button matching the iOS app's 4px bottom edge */
 .veko-btn-primary {
   position: relative;
   display: inline-flex;
@@ -107,12 +153,47 @@ a:focus-visible {
   transform: scale(0.975);
 }
 
-/* Realistic iPhone frame shadow */
+/* Realistic titanium-dark iPhone chassis shadows */
 .iphone-shell {
   box-shadow:
-    0 32px 70px -24px rgba(14, 22, 18, 0.28),
-    0 10px 24px -12px rgba(14, 22, 18, 0.14),
+    0 34px 72px -22px rgba(6, 24, 17, 0.34),
+    0 12px 28px -12px rgba(6, 24, 17, 0.18),
+    0 0 0 1px rgba(255, 255, 255, 0.14) inset;
+}
+
+.iphone-shell-side {
+  box-shadow:
+    0 26px 54px -22px rgba(6, 24, 17, 0.24),
+    0 8px 20px -10px rgba(6, 24, 17, 0.12),
     0 0 0 1px rgba(255, 255, 255, 0.12) inset;
+  transition: transform 280ms var(--ease-out), box-shadow 280ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .iphone-fan-left:hover {
+    transform: rotate(-4deg) translateY(-6px);
+  }
+  .iphone-fan-right:hover {
+    transform: rotate(4deg) translateY(-6px);
+  }
+}
+
+/* Smooth screen crossfade with subtle blur (Emil Kowalski crossfade pattern) */
+@keyframes screenReveal {
+  from {
+    opacity: 0.25;
+    filter: blur(2px);
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0px);
+    transform: scale(1);
+  }
+}
+
+.screen-swap {
+  animation: screenReveal 240ms var(--ease-out) forwards;
 }
 
 /* GPU-only subtle entrance stagger (starts from 0.98, never scale(0)) */
@@ -179,8 +260,10 @@ a:focus-visible {
   html {
     scroll-behavior: auto;
   }
-  .veko-enter {
+  .veko-enter,
+  .screen-swap {
     opacity: 1;
+    filter: none;
     animation: none;
   }
   .wave-bar {
@@ -191,7 +274,9 @@ a:focus-visible {
     animation: none;
   }
   .veko-btn-primary:active,
-  .veko-pressable:active {
+  .veko-pressable:active,
+  .iphone-fan-left:hover,
+  .iphone-fan-right:hover {
     transform: none;
   }
 }
