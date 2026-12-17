@@ -1223,6 +1223,58 @@ def test_security_hardening_oauth_webhook_and_svg_upload(monkeypatch) -> None:
     assert r_svg_multi.status_code == 400
 
 
+def test_admin_delete_user_wipes_all_data(monkeypatch) -> None:
+    import uuid
+    from app.config import settings
+    from app.models import StudyDeck, StudySection
+    from app.rate_limit import rate_limiter
+    from app.store import deck_store
+
+    rate_limiter.reset()
+    monkeypatch.setattr(settings, "admin_email", "boss@veko.app")
+    monkeypatch.setattr(settings, "admin_password", "super-secret-admin-pw")
+
+    email = f"adm_del_{uuid.uuid4().hex[:8]}@example.com"
+    reg = client.post(
+        "/api/auth/register",
+        json={"email": email, "password": "TestUserPass123!", "name": "Test Delete"},
+    )
+    assert reg.status_code == 200
+    uid = reg.json()["user"]["id"]
+
+    did = f"admdel-{uuid.uuid4().hex[:8]}"
+    deck = StudyDeck(
+        deck_id=did,
+        user_id=uid,
+        filename="notes.pdf",
+        source_pages=1,
+        title="Temp Test Deck",
+        summary=["test"],
+        sections=[StudySection(title="S1", explanation="Test")],
+    )
+    deck_store.save(deck, user_id=uid)
+
+    # Unauthenticated delete must be rejected
+    assert client.delete(f"/api/admin/users/{uid}").status_code == 401
+
+    admin_tok = client.post(
+        "/api/admin/login",
+        json={"email": "boss@veko.app", "password": "super-secret-admin-pw"},
+    ).json()["token"]
+    admin_headers = {"Authorization": f"Bearer {admin_tok}"}
+
+    res = client.delete(f"/api/admin/users/{uid}", headers=admin_headers)
+    assert res.status_code == 200
+    assert res.json() == {"ok": True, "deleted": uid}
+
+    # Deck, user, and login are permanently gone
+    assert deck_store.get(did, user_id=uid) is None
+    assert client.get(f"/api/admin/users/{uid}", headers=admin_headers).status_code == 404
+    assert client.delete(f"/api/admin/users/{uid}", headers=admin_headers).status_code == 404
+    assert client.post("/api/auth/login", json={"email": email, "password": "TestUserPass123!"}).status_code == 401
+
+
+
 
 
 

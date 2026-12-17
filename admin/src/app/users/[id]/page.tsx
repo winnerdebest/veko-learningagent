@@ -2,8 +2,8 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { ArrowLeft, RefreshCw, RotateCcw, ShieldCheck, ShieldOff } from "lucide-react";
+import { useParams, useRouter } from "next/navigation";
+import { ArrowLeft, RefreshCw, RotateCcw, ShieldCheck, ShieldOff, Trash2 } from "lucide-react";
 import { useAdmin } from "@/components/AdminProvider";
 import {
   AdminShell,
@@ -23,14 +23,16 @@ import {
 
 export default function UserDetailPage() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const userId = params?.id || "";
-  const { maskEmail, maskName, maskId, toast } = useAdmin();
+  const { maskEmail, maskName, maskId, toast, bumpDataVersion } = useAdmin();
 
   const [detail, setDetail] = useState<AdminUserDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [grantDays, setGrantDays] = useState("30");
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const load = useCallback(async () => {
     if (!userId) return;
@@ -264,6 +266,55 @@ export default function UserDetailPage() {
                 <RefreshCw className={`w-3.5 h-3.5 ${busy === "sync" ? "animate-spin" : ""}`} />
                 <span>Sync RevenueCat</span>
               </button>
+
+              {!confirmDelete ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  disabled={busy !== null}
+                  className="btn-press px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer border disabled:opacity-60 ml-auto"
+                  style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete User</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => setConfirmDelete(false)}
+                    className="btn-press px-3 py-2 rounded-xl text-xs font-medium border cursor-pointer"
+                    style={{ borderColor: "var(--border-strong)", color: "var(--ink-secondary)" }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={async () => {
+                      setBusy("delete");
+                      setError(null);
+                      try {
+                        await adminFetch(`users/${userId}`, { method: "DELETE" });
+                        bumpDataVersion();
+                        toast("Student account and all data permanently deleted", "accent");
+                        router.replace("/users");
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message : "Delete failed.";
+                        setError(msg);
+                        toast(msg, "danger");
+                      } finally {
+                        setBusy(null);
+                      }
+                    }}
+                    className="btn-press px-3.5 py-2 rounded-xl text-xs font-semibold text-white cursor-pointer disabled:opacity-60"
+                    style={{ backgroundColor: "var(--danger)" }}
+                  >
+                    {busy === "delete" ? "Deleting..." : "Confirm Permanent Delete"}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 

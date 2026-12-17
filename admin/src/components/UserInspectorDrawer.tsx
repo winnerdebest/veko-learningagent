@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
+  AlertTriangle,
   BookOpen,
   ExternalLink,
   Mic,
@@ -10,6 +11,7 @@ import {
   RotateCcw,
   ShieldCheck,
   ShieldOff,
+  Trash2,
   X,
 } from "lucide-react";
 import { useAdmin } from "@/components/AdminProvider";
@@ -37,6 +39,7 @@ export function UserInspectorDrawer() {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [grantDays, setGrantDays] = useState("30");
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const load = useCallback(async (uid: string) => {
     setLoading(true);
@@ -51,6 +54,7 @@ export function UserInspectorDrawer() {
   }, [toast]);
 
   useEffect(() => {
+    setConfirmDelete(false);
     if (!inspectedUserId) {
       setDetail(null);
       return;
@@ -406,6 +410,89 @@ export function UserInspectorDrawer() {
                   </div>
                 </div>
               ) : null}
+
+              {/* Danger Zone: Permanent User Deletion */}
+              <div
+                className="p-4 rounded-xl border space-y-3"
+                style={{
+                  borderColor: confirmDelete ? "var(--danger)" : "var(--border)",
+                  backgroundColor: confirmDelete ? "var(--danger-soft)" : "var(--surface-elevated)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold flex items-center gap-1.5" style={{ color: "var(--danger)" }}>
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete Account &amp; Data</span>
+                    </div>
+                    <div className="text-[11px] mt-0.5" style={{ color: "var(--ink-secondary)" }}>
+                      Permanently wipes profile, decks, R2 files, sessions, and logs.
+                    </div>
+                  </div>
+                </div>
+
+                {user.email?.toLowerCase() === "review@veko.app" ? (
+                  <div
+                    className="text-[11px] font-medium flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg"
+                    style={{ backgroundColor: "var(--warning-soft)", color: "var(--warning)" }}
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Apple App Review demo account — keep until review finishes.</span>
+                  </div>
+                ) : null}
+
+                {!confirmDelete ? (
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => setConfirmDelete(true)}
+                    className="btn-press w-full py-2 px-3 rounded-xl text-xs font-semibold border cursor-pointer disabled:opacity-50"
+                    style={{
+                      borderColor: "var(--danger)",
+                      color: "var(--danger)",
+                    }}
+                  >
+                    Delete User Permanently...
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => setConfirmDelete(false)}
+                      className="btn-press flex-1 py-2 px-3 rounded-xl text-xs font-medium border cursor-pointer"
+                      style={{
+                        borderColor: "var(--border-strong)",
+                        backgroundColor: "var(--surface)",
+                        color: "var(--ink)",
+                      }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={async () => {
+                        setBusy("delete");
+                        try {
+                          await adminFetch(`users/${inspectedUserId}`, { method: "DELETE" });
+                          bumpDataVersion();
+                          closeUserInspector();
+                          toast("Student account and all data permanently deleted", "accent");
+                        } catch (err) {
+                          toast(err instanceof Error ? err.message : "Delete failed", "danger");
+                        } finally {
+                          setBusy(null);
+                        }
+                      }}
+                      className="btn-press flex-1 py-2 px-3 rounded-xl text-xs font-semibold text-white cursor-pointer disabled:opacity-55"
+                      style={{ backgroundColor: "var(--danger)" }}
+                    >
+                      {busy === "delete" ? "Deleting..." : "Confirm Delete"}
+                    </button>
+                  </div>
+                )}
+              </div>
             </>
           ) : null}
         </div>

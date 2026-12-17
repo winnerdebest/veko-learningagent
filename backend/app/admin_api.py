@@ -22,6 +22,7 @@ from app.db import (
     VoiceUsageRow,
 )
 from app.services.billing import DEFAULT_APP_CONFIG, _ENTITLED_STATUSES, _as_utc, billing_service
+from app.store import user_store
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -626,6 +627,18 @@ async def admin_sync_user_revenuecat(
 ) -> dict:
     ent = await billing_service.sync_from_revenuecat_api(user_id)
     return {"ok": True, "entitlement": ent.model_dump(mode="json")}
+
+
+@router.delete("/users/{user_id}")
+async def admin_delete_user(
+    user_id: str,
+    _: str = Depends(require_admin),
+) -> dict:
+    billing_service.preempt_voice_slot(user_id)
+    deleted = user_store.delete_user(user_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return {"ok": True, "deleted": user_id}
 
 
 # ---------------------------------------------------------------------------
