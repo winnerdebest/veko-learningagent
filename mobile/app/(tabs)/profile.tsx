@@ -12,7 +12,9 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import Constants from 'expo-constants';
 import { useFocusEffect, useRouter } from 'expo-router';
+import * as WebBrowser from 'expo-web-browser';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import {
@@ -21,10 +23,13 @@ import {
   BookOpen,
   ChevronRight,
   Coffee,
+  FileText,
   Flame,
   LogOut,
+  Mail,
   Moon,
   Pencil,
+  Shield,
   ShieldCheck,
   Target,
   Trash2,
@@ -202,6 +207,41 @@ export default function ProfileScreen() {
     } else {
       await cancelAllScheduledReminders();
     }
+  };
+
+  const SUPPORT_EMAIL = 'winnerbrown9@gmail.com';
+  const privacyUrl =
+    publicConfig?.privacy_url || 'https://veko.buildwithwinner.name.ng/privacy';
+  const termsUrl =
+    publicConfig?.terms_url || 'https://veko.buildwithwinner.name.ng/terms';
+
+  const handleContactSupport = async () => {
+    Haptics.selectionAsync().catch(() => {});
+    const appVer = Constants.expoConfig?.version || '1.0.0';
+    const subject = encodeURIComponent('Veko Support');
+    const body = encodeURIComponent(
+      `\n\n---\nApp: Veko ${appVer} (${Platform.OS} ${Platform.Version})\nAccount: ${
+        user?.email || user?.id || 'Unknown'
+      }`
+    );
+    const mailto = `mailto:${SUPPORT_EMAIL}?subject=${subject}&body=${body}`;
+    try {
+      const supported = await Linking.canOpenURL(mailto);
+      if (supported) {
+        await Linking.openURL(mailto);
+        return;
+      }
+    } catch {
+      // fall through to alert
+    }
+    Alert.alert('Contact Support', `Email us anytime at ${SUPPORT_EMAIL}`);
+  };
+
+  const openLegalPage = (url: string) => {
+    Haptics.selectionAsync().catch(() => {});
+    WebBrowser.openBrowserAsync(url).catch(() => {
+      Linking.openURL(url).catch(() => {});
+    });
   };
 
   const handleSignOut = async () => {
@@ -590,6 +630,54 @@ export default function ProfileScreen() {
               {deletingAccount ? (
                 <ActivityIndicator size="small" color={colors.danger} />
               ) : null}
+            </Pressable>
+          </GroupedCard>
+
+          <Text style={[styles.sectionLabel, { color: colors.inkTertiary }]}>
+            SUPPORT &amp; LEGAL
+          </Text>
+          <GroupedCard padded={false} style={styles.settingsCard}>
+            <Pressable
+              onPress={handleContactSupport}
+              accessibilityRole="button"
+              accessibilityLabel="Contact Support"
+              style={styles.settingRow}
+            >
+              <View style={[styles.iosIcon, { backgroundColor: '#0A84FF' }]}>
+                <Mail size={14} color="#FFFFFF" strokeWidth={2.2} />
+              </View>
+              <Text style={[styles.settingTitle, { color: colors.ink }]}>Contact Support</Text>
+              <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
+            </Pressable>
+
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+            <Pressable
+              onPress={() => openLegalPage(privacyUrl)}
+              accessibilityRole="button"
+              accessibilityLabel="Privacy Policy"
+              style={styles.settingRow}
+            >
+              <View style={[styles.iosIcon, { backgroundColor: '#636366' }]}>
+                <Shield size={14} color="#FFFFFF" strokeWidth={2.2} />
+              </View>
+              <Text style={[styles.settingTitle, { color: colors.ink }]}>Privacy Policy</Text>
+              <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
+            </Pressable>
+
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+            <Pressable
+              onPress={() => openLegalPage(termsUrl)}
+              accessibilityRole="button"
+              accessibilityLabel="Terms of Use"
+              style={styles.settingRow}
+            >
+              <View style={[styles.iosIcon, { backgroundColor: '#636366' }]}>
+                <FileText size={14} color="#FFFFFF" strokeWidth={2.2} />
+              </View>
+              <Text style={[styles.settingTitle, { color: colors.ink }]}>Terms of Use</Text>
+              <ChevronRight size={17} color={colors.inkTertiary} strokeWidth={2} />
             </Pressable>
           </GroupedCard>
         </Animated.View>

@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   BarChart3,
+  Bug,
   CreditCard,
   LayoutDashboard,
   LogOut,
@@ -20,6 +21,7 @@ const NAV_ITEMS = [
   { href: "/users", label: "Users & Plans", icon: Users },
   { href: "/revenue", label: "Revenue & Funnel", icon: CreditCard },
   { href: "/usage", label: "Voice & Cost", icon: Activity },
+  { href: "/crashes", label: "Crash Logs", icon: Bug },
   { href: "/config", label: "Live Config", icon: Sliders },
 ] as const;
 

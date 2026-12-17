@@ -206,6 +206,23 @@ class UserPushTokenRow(Base):
     )
 
 
+class CrashReportRow(Base):
+    __tablename__ = "crash_reports"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    platform: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    os_version: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    app_version: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    screen: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    error_name: Mapped[str] = mapped_column(String(128), default="Error", nullable=False)
+    message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    stack: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_fatal: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
+
+
 def build_engine(database_url: str | None = None):
     url = database_url or settings.effective_database_url
     if url.startswith("sqlite"):

@@ -12,6 +12,7 @@ from sqlalchemy import desc, func, select
 from app.config import settings
 from app.rate_limit import rate_limiter
 from app.db import (
+    CrashReportRow,
     DeckRow,
     PaywallEventRow,
     SessionLocal,
@@ -288,6 +289,13 @@ async def admin_overview(
             for e in recent_evs
         ]
 
+        unresolved_crashes = int(
+            db.scalar(
+                select(func.count()).select_from(CrashReportRow).where(CrashReportRow.resolved == False)  # noqa: E712
+            )
+            or 0
+        )
+
     return {
         "kpis": {
             "total_users": int(total_users),
@@ -307,6 +315,7 @@ async def admin_overview(
             "prompt_tokens_30d": prompt_tokens_30d,
             "response_tokens_30d": response_tokens_30d,
             "thoughts_tokens_30d": thoughts_tokens_30d,
+            "unresolved_crashes": unresolved_crashes,
         },
         "daily_series": list(day_buckets.values()),
         "recent_events": recent_events_out,
@@ -931,3 +940,90 @@ async def admin_update_config(
         "updated_keys": updated_keys,
         "config": billing_service.get_all_config(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Mobile Crash Telemetry
+# ---------------------------------------------------------------------------
+
+
+class CrashResolveRequest(BaseModel):
+    resolved: bool = True
+
+
+@router.get("/crashes")
+async def admin_list_crashes(
+    status: str = Query(default="open"),  # "open" | "resolved" | "all"
+    limit: int = Query(default=60, ge=1, le=200),
+    _: str = Depends(require_admin),
+) -> dict:
+    now = _utcnow()
+    with SessionLocal() as db:
+        q = select(CrashReportRow)
+        if status == "open":
+            q = q.where(CrashReportRow.resolved == False)  # noqa: E712
+        elif status == "resolved":
+            q = q.where(CrashReportRow.resolved == True)  # noqa: E712
+        rows = db.scalars(q.order_by(desc(CrashReportRow.created_at)).limit(limit)).all()
+
+        open_count = int(
+            db.scalar(
+                select(func.count()).select_from(CrashReportRow).where(CrashReportRow.resolved == False)  # noqa: E712
+            )
+            or 0
+        )
+        total_count = int(db.scalar(select(func.count()).select_from(CrashReportRow)) or 0)
+
+        uids = list({r.user_id for r in rows if r.user_id})
+        user_map: dict[str, UserRow] = {}
+        sub_map: dict[str, UserSubscriptionRow] = {}
+        if uids:
+            for u in db.scalars(select(UserRow).where(UserRow.id.in_(uids))).all():
+                user_map[u.id] = u
+            for s in db.scalars(select(UserSubscriptionRow).where(UserSubscriptionRow.user_id.in_(uids))).all():
+                sub_map[s.user_id] = s
+
+        items = []
+        for r in rows:
+            u = user_map.get(r.user_id) if r.user_id else None
+            s = sub_map.get(r.user_id) if r.user_id else None
+            items.append(
+                {
+                    "id": r.id,
+                    "user_id": r.user_id,
+                    "user_name": u.name if u else "",
+                    "user_email": u.email if u else None,
+                    "user_tier": "pro" if _is_sub_active(s, now) else "free",
+                    "platform": r.platform,
+                    "os_version": r.os_version,
+                    "app_version": r.app_version,
+                    "screen": r.screen,
+                    "error_name": r.error_name,
+                    "message": r.message,
+                    "stack": r.stack,
+                    "is_fatal": bool(r.is_fatal),
+                    "resolved": bool(r.resolved),
+                    "created_at": _iso(r.created_at),
+                }
+            )
+
+    return {
+        "open_count": open_count,
+        "total_count": total_count,
+        "items": items,
+    }
+
+
+@router.patch("/crashes/{crash_id}")
+async def admin_resolve_crash(
+    crash_id: str,
+    body: CrashResolveRequest,
+    _: str = Depends(require_admin),
+) -> dict:
+    with SessionLocal() as db:
+        row = db.get(CrashReportRow, crash_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Crash report not found.")
+        row.resolved = bool(body.resolved)
+        db.commit()
+    return {"ok": True, "id": crash_id, "resolved": bool(body.resolved)}

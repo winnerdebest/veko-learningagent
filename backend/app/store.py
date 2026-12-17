@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth import DEFAULT_DEV_USER_ID
 from app.db import (
+    CrashReportRow,
     DeckProgressRow,
     DeckRow,
     PaywallEventRow,
@@ -319,6 +320,7 @@ class UserStore:
             db.execute(delete(UserSubscriptionRow).where(UserSubscriptionRow.user_id == user_id))
             db.execute(delete(PaywallEventRow).where(PaywallEventRow.user_id == user_id))
             db.execute(delete(SubscriptionEventRow).where(SubscriptionEventRow.user_id == user_id))
+            db.execute(delete(CrashReportRow).where(CrashReportRow.user_id == user_id))
             db.delete(row)
             db.commit()
 

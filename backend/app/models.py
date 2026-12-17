@@ -300,3 +300,14 @@ class PaywallEventIn(BaseModel):
     source: str = Field(default="", max_length=64)
     product_id: str = Field(default="", max_length=128)
     outcome: str = Field(default="", max_length=128)
+
+
+class CrashReportIn(BaseModel):
+    platform: str = Field(default="unknown", max_length=32)
+    os_version: str = Field(default="", max_length=64)
+    app_version: str = Field(default="", max_length=64)
+    screen: str = Field(default="", max_length=128)
+    error_name: str = Field(default="Error", max_length=128)
+    message: str = Field(..., min_length=1, max_length=2000)
+    stack: str = Field(default="", max_length=8000)
+    is_fatal: bool = False

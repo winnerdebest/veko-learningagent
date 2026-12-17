@@ -17,6 +17,7 @@ export interface AdminOverview {
     prompt_tokens_30d: number;
     response_tokens_30d: number;
     thoughts_tokens_30d: number;
+    unresolved_crashes?: number;
   };
   daily_series: {
     date: string;
@@ -208,10 +209,35 @@ export interface AppConfigData {
   terms_url: string;
   privacy_url: string;
   free_daily_voice_seconds: number;
+  free_voice_window_days?: number;
   free_max_decks: number | null;
   pro_window_seconds: number;
   pro_window_hours: number;
   pro_weekly_pool_seconds: number;
+}
+
+export interface CrashReportItem {
+  id: string;
+  user_id: string | null;
+  user_name: string;
+  user_email: string | null;
+  user_tier: "pro" | "free";
+  platform: string;
+  os_version: string;
+  app_version: string;
+  screen: string;
+  error_name: string;
+  message: string;
+  stack: string;
+  is_fatal: boolean;
+  resolved: boolean;
+  created_at: string | null;
+}
+
+export interface AdminCrashesResponse {
+  open_count: number;
+  total_count: number;
+  items: CrashReportItem[];
 }
 
 export async function adminFetch<T>(

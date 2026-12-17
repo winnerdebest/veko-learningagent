@@ -1107,6 +1107,64 @@ def test_production_mode_security_lockdown_and_rate_limit(monkeypatch) -> None:
         rate_limiter.reset()
 
 
+def test_crash_telemetry_and_admin_crashes(monkeypatch) -> None:
+    from app.config import settings
+    from app.rate_limit import rate_limiter
+
+    rate_limiter.reset()
+    monkeypatch.setattr(settings, "admin_email", "boss@veko.app")
+    monkeypatch.setattr(settings, "admin_password", "super-secret-admin-pw")
+
+    guest = client.post("/api/auth/guest").json()
+    user_headers = {"Authorization": f"Bearer {guest['token']}"}
+
+    rep = client.post(
+        "/api/telemetry/crash",
+        json={
+            "platform": "ios",
+            "os_version": "18.2",
+            "app_version": "1.0.0",
+            "screen": "/session/[id]",
+            "error_name": "TypeError",
+            "message": "Cannot read property 'play' of undefined",
+            "stack": "TypeError: Cannot read property 'play'\n  at SessionScreen.tsx:412",
+            "is_fatal": True,
+        },
+        headers=user_headers,
+    )
+    assert rep.status_code == 200
+    crash_id = rep.json()["id"]
+    assert crash_id
+
+    admin_tok = client.post(
+        "/api/admin/login",
+        json={"email": "boss@veko.app", "password": "super-secret-admin-pw"},
+    ).json()["token"]
+    admin_headers = {"Authorization": f"Bearer {admin_tok}"}
+
+    lst = client.get("/api/admin/crashes?status=open", headers=admin_headers)
+    assert lst.status_code == 200
+    body = lst.json()
+    assert body["open_count"] >= 1
+    found = [c for c in body["items"] if c["id"] == crash_id]
+    assert len(found) == 1
+    assert found[0]["platform"] == "ios"
+    assert found[0]["is_fatal"] is True
+
+    res = client.patch(
+        f"/api/admin/crashes/{crash_id}",
+        json={"resolved": True},
+        headers=admin_headers,
+    )
+    assert res.status_code == 200
+    assert res.json()["resolved"] is True
+
+    # Resolved crash no longer shows under status=open
+    lst_after = client.get("/api/admin/crashes?status=open", headers=admin_headers).json()
+    assert all(c["id"] != crash_id for c in lst_after["items"])
+
+
+
 
 
 

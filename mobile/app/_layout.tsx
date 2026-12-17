@@ -1,13 +1,19 @@
 import React, { useEffect } from 'react';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { Stack, useRouter } from 'expo-router';
+import { Stack, usePathname, useRouter } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ConnectionBanner } from '@/components/ui/ConnectionBanner';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { SubscriptionProvider } from '@/context/SubscriptionContext';
+import {
+  installGlobalCrashHandler,
+  setCrashAuthToken,
+  setCrashScreen,
+} from '@/services/crashReporter';
 import {
   initNotificationPresentation,
   registerPushTokenIfPermitted,
@@ -16,11 +22,21 @@ import {
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
+installGlobalCrashHandler();
 
 function RootNavigator() {
   const router = useRouter();
+  const pathname = usePathname();
   const { colors } = useTheme();
   const { initializing, token } = useAuth();
+
+  useEffect(() => {
+    setCrashScreen(pathname);
+  }, [pathname]);
+
+  useEffect(() => {
+    setCrashAuthToken(token);
+  }, [token]);
 
   useEffect(() => {
     initNotificationPresentation();
@@ -89,16 +105,18 @@ function RootNavigator() {
 
 export default function RootLayout() {
   return (
-    <GestureHandlerRootView style={{ flex: 1 }}>
-      <SafeAreaProvider>
-        <ThemeProvider>
-          <AuthProvider>
-            <SubscriptionProvider>
-              <RootNavigator />
-            </SubscriptionProvider>
-          </AuthProvider>
-        </ThemeProvider>
-      </SafeAreaProvider>
-    </GestureHandlerRootView>
+    <ErrorBoundary>
+      <GestureHandlerRootView style={{ flex: 1 }}>
+        <SafeAreaProvider>
+          <ThemeProvider>
+            <AuthProvider>
+              <SubscriptionProvider>
+                <RootNavigator />
+              </SubscriptionProvider>
+            </AuthProvider>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </GestureHandlerRootView>
+    </ErrorBoundary>
   );
 }

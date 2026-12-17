@@ -1,0 +1,144 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #fafbf9;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #f1f3f1;
+  --color-ink: #0f1714;
+  --color-ink-secondary: #525d58;
+  --color-ink-tertiary: #73807a;
+  --color-border: rgba(15, 23, 20, 0.09);
+  --color-border-strong: rgba(15, 23, 20, 0.16);
+  --color-brand: #057a55;
+  --color-brand-edge: #03543a;
+  --color-brand-bright: #0fa974;
+  --color-brand-soft: rgba(5, 122, 85, 0.09);
+
+  --font-display: var(--font-jakarta), system-ui, -apple-system, sans-serif;
+  --font-sans: var(--font-inter), system-ui, -apple-system, sans-serif;
+}
+
+:root {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: var(--font-display);
+}
+
+/* Tactile Veko primary button matching the iOS app's 4px bottom lip */
+.veko-btn-primary {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.625rem;
+  border-radius: 1rem;
+  background-color: var(--color-brand);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 4px 0 0 var(--color-brand-edge);
+  transition: transform 160ms var(--ease-out), box-shadow 160ms var(--ease-out),
+    background-color 160ms ease;
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .veko-btn-primary:hover {
+    background-color: #06895f;
+  }
+}
+
+.veko-btn-primary:active {
+  transform: translateY(2px) scale(0.985);
+  box-shadow: 0 2px 0 0 var(--color-brand-edge);
+}
+
+.veko-pressable {
+  transition: transform 160ms var(--ease-out), border-color 180ms ease,
+    background-color 180ms ease;
+}
+
+.veko-pressable:active {
+  transform: scale(0.975);
+}
+
+/* Subtle GPU-only entrance stagger */
+@keyframes vekoFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.veko-enter {
+  opacity: 0;
+  animation: vekoFadeUp 360ms var(--ease-out) forwards;
+}
+
+.veko-delay-1 {
+  animation-delay: 50ms;
+}
+
+.veko-delay-2 {
+  animation-delay: 100ms;
+}
+
+.veko-delay-3 {
+  animation-delay: 150ms;
+}
+
+/* Voice waveform bars while audio clip plays */
+@keyframes wavePulse {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.wave-bar {
+  transform-origin: center;
+  animation: wavePulse 620ms ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .veko-enter {
+    opacity: 1;
+    animation: none;
+  }
+  .wave-bar {
+    animation: none;
+    transform: scaleY(0.65);
+  }
+  .veko-btn-primary:active,
+  .veko-pressable:active {
+    transform: none;
+  }
+}

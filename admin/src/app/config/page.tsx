@@ -117,7 +117,7 @@ export default function ConfigPage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label className="block">
                   <span className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-                    Free Daily Voice (minutes)
+                    Free Voice Limit (minutes)
                   </span>
                   <input
                     type="number"
@@ -127,6 +127,24 @@ export default function ConfigPage() {
                       setCfg({
                         ...cfg,
                         free_daily_voice_seconds: Math.max(0, parseInt(e.target.value, 10) || 0) * 60,
+                      })
+                    }
+                    className="input-field w-full mt-1 px-3 py-2 text-sm tabular-nums"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+                    Free Voice Reset Window (days)
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={cfg.free_voice_window_days ?? 7}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        free_voice_window_days: Math.max(1, parseInt(e.target.value, 10) || 7),
                       })
                     }
                     className="input-field w-full mt-1 px-3 py-2 text-sm tabular-nums"

@@ -28,9 +28,11 @@ from app.auth import (
     verify_password,
 )
 from app.config import settings
+from app.db import CrashReportRow, SessionLocal
 from app.models import (
     AppleAuthRequest,
     AuthResponse,
+    CrashReportIn,
     DeckProgress,
     DeckSummary,
     DeckUpdateRequest,
@@ -546,6 +548,46 @@ async def track_paywall_event(
 ) -> dict:
     ev_id = billing_service.log_paywall_event(user_id, payload)
     return {"ok": True, "id": ev_id}
+
+
+@app.post("/api/telemetry/crash")
+async def log_crash_report(
+    request: Request,
+    payload: CrashReportIn,
+    user_id: str | None = Depends(get_optional_user_id),
+) -> dict:
+    import uuid as _uuid
+
+    rate_limiter.check(request, "crash_telemetry", limit=20, window_seconds=60)
+    crash_id = _uuid.uuid4().hex
+    with SessionLocal() as db:
+        db.add(
+            CrashReportRow(
+                id=crash_id,
+                user_id=user_id,
+                platform=payload.platform.strip()[:32] or "unknown",
+                os_version=payload.os_version.strip()[:64],
+                app_version=payload.app_version.strip()[:64],
+                screen=payload.screen.strip()[:128],
+                error_name=payload.error_name.strip()[:128] or "Error",
+                message=payload.message.strip()[:2000],
+                stack=payload.stack.strip()[:8000],
+                is_fatal=bool(payload.is_fatal),
+                resolved=False,
+            )
+        )
+        db.commit()
+    logger.error(
+        "Mobile crash report id=%s user=%s platform=%s screen=%s fatal=%s err=%s: %s",
+        crash_id,
+        user_id or "anon",
+        payload.platform,
+        payload.screen,
+        payload.is_fatal,
+        payload.error_name,
+        payload.message[:200],
+    )
+    return {"ok": True, "id": crash_id}
 
 
 @app.post("/api/me/push-token")
