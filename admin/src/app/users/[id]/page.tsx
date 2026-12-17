@@ -4,7 +4,14 @@ import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ArrowLeft, RefreshCw, RotateCcw, ShieldCheck, ShieldOff } from "lucide-react";
-import { AdminShell, KpiCard, StatusPill } from "@/components/AdminShell";
+import { useAdmin } from "@/components/AdminProvider";
+import {
+  AdminShell,
+  CopyChip,
+  KpiCard,
+  SkeletonTable,
+  StatusPill,
+} from "@/components/AdminShell";
 import {
   adminFetch,
   AdminUserDetail,
@@ -17,11 +24,11 @@ import {
 export default function UserDetailPage() {
   const params = useParams<{ id: string }>();
   const userId = params?.id || "";
+  const { maskEmail, maskName, maskId, toast } = useAdmin();
 
   const [detail, setDetail] = useState<AdminUserDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [grantDays, setGrantDays] = useState("30");
 
@@ -43,11 +50,6 @@ export default function UserDetailPage() {
     load();
   }, [load]);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 3500);
-  };
-
   const handleGrantPro = async () => {
     setBusy("grant");
     setError(null);
@@ -63,9 +65,11 @@ export default function UserDetailPage() {
         }),
       });
       await load();
-      showToast(days === 0 ? "Granted lifetime Veko Pro." : `Granted ${days} days of Veko Pro.`);
+      toast(days === 0 ? "Granted lifetime Veko Pro" : `Granted ${days} days of Veko Pro`, "accent");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Grant failed.");
+      const msg = err instanceof Error ? err.message : "Grant failed.";
+      setError(msg);
+      toast(msg, "danger");
     } finally {
       setBusy(null);
     }
@@ -80,9 +84,11 @@ export default function UserDetailPage() {
         body: JSON.stringify({ action: "revoke_free", note: "Revoked via Veko Admin" }),
       });
       await load();
-      showToast("User reset back to Free tier.");
+      toast("User reset back to Free tier", "accent");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Revoke failed.");
+      const msg = err instanceof Error ? err.message : "Revoke failed.";
+      setError(msg);
+      toast(msg, "danger");
     } finally {
       setBusy(null);
     }
@@ -97,9 +103,11 @@ export default function UserDetailPage() {
         body: JSON.stringify({ scope }),
       });
       await load();
-      showToast(`Cleared ${res.deleted_sessions} usage session(s) (${scope}).`);
+      toast(`Cleared ${res.deleted_sessions} usage session(s) (${scope})`, "accent");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Reset failed.");
+      const msg = err instanceof Error ? err.message : "Reset failed.";
+      setError(msg);
+      toast(msg, "danger");
     } finally {
       setBusy(null);
     }
@@ -111,9 +119,11 @@ export default function UserDetailPage() {
     try {
       await adminFetch(`users/${userId}/sync`, { method: "POST" });
       await load();
-      showToast("Synced fresh entitlement from RevenueCat.");
+      toast("Synced fresh entitlement from RevenueCat", "accent");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "RevenueCat sync failed.");
+      const msg = err instanceof Error ? err.message : "RevenueCat sync failed.";
+      setError(msg);
+      toast(msg, "danger");
     } finally {
       setBusy(null);
     }
@@ -124,32 +134,22 @@ export default function UserDetailPage() {
 
   return (
     <AdminShell
-      title={user?.name || "Student Profile"}
-      subtitle={user ? `${user.email || "Guest account"} · ${user.id}` : "Loading account..."}
+      title={user ? maskName(user.name) : "Student Profile"}
+      subtitle={user ? maskEmail(user.email) : "Loading account..."}
       action={
-        <Link
-          href="/users"
-          className="card px-3 py-2 text-xs font-medium flex items-center gap-1.5"
-          style={{ color: "var(--ink-secondary)" }}
-        >
-          <ArrowLeft className="w-3.5 h-3.5" />
-          Back to Users
-        </Link>
+        <div className="flex items-center gap-2">
+          {user ? <CopyChip value={user.id} display={maskId(user.id)} /> : null}
+          <Link
+            href="/users"
+            className="btn-press card px-3 py-2 text-xs font-medium flex items-center gap-1.5"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to Users</span>
+          </Link>
+        </div>
       }
     >
-      {toast ? (
-        <div
-          className="card px-4 py-3 mb-5 text-sm font-medium"
-          style={{
-            backgroundColor: "var(--accent-soft)",
-            color: "var(--accent)",
-            borderColor: "var(--accent)",
-          }}
-        >
-          {toast}
-        </div>
-      ) : null}
-
       {error ? (
         <div className="card p-4 mb-5 text-sm" style={{ color: "var(--danger)" }}>
           {error}
@@ -157,14 +157,13 @@ export default function UserDetailPage() {
       ) : null}
 
       {loading && !detail ? (
-        <div className="card p-8 text-center text-sm" style={{ color: "var(--ink-secondary)" }}>
-          Loading user details...
-        </div>
+        <SkeletonTable rows={6} />
       ) : detail && user && ent ? (
         <div className="space-y-6">
           {/* Status KPIs */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <KpiCard
+              highlight={ent.entitled}
               label="Entitlement"
               value={ent.entitled ? "Veko Pro" : "Free"}
               sub={`${ent.status} · ${detail.subscription?.provider || "none"}`}
@@ -177,7 +176,7 @@ export default function UserDetailPage() {
             <KpiCard
               label="Saved Decks"
               value={String(detail.decks.length)}
-              sub={`Vibe: ${user.default_vibe} · ${user.education_level || "No level"}`}
+              sub={`Vibe: ${user.default_vibe} · ${user.department || "General"}`}
             />
             <KpiCard
               label="Renewal / Period End"
@@ -188,9 +187,11 @@ export default function UserDetailPage() {
 
           {/* Support & Override Actions */}
           <div className="card p-5">
-            <h2 className="text-sm font-semibold mb-1">Subscription & Support Controls</h2>
+            <h2 className="font-display text-base font-bold tracking-tight mb-1">
+              Subscription & Support Controls
+            </h2>
             <p className="text-xs mb-4" style={{ color: "var(--ink-tertiary)" }}>
-              Manual overrides take effect immediately on the student’s next API or voice call.
+              Manual overrides take effect immediately on the student&apos;s next API or voice call.
             </p>
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -207,56 +208,61 @@ export default function UserDetailPage() {
                   <option value="0">Lifetime</option>
                 </select>
                 <button
+                  type="button"
                   onClick={handleGrantPro}
                   disabled={busy !== null}
-                  className="px-3.5 py-2 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  className="btn-press px-3.5 py-2 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                   style={{ backgroundColor: "var(--accent)" }}
                 >
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  {busy === "grant" ? "Granting..." : "Grant Pro"}
+                  <span>{busy === "grant" ? "Granting..." : "Grant Pro"}</span>
                 </button>
               </div>
 
               <button
+                type="button"
                 onClick={handleRevoke}
                 disabled={busy !== null}
-                className="px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer border disabled:opacity-60"
+                className="btn-press px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer border disabled:opacity-60"
                 style={{
                   borderColor: "var(--border-strong)",
                   color: "var(--danger)",
                 }}
               >
                 <ShieldOff className="w-3.5 h-3.5" />
-                Revoke to Free
+                <span>Revoke to Free</span>
               </button>
 
               <button
+                type="button"
                 onClick={() => handleResetUsage("today")}
                 disabled={busy !== null}
-                className="px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 cursor-pointer border disabled:opacity-60"
+                className="btn-press px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 cursor-pointer border disabled:opacity-60"
                 style={{ borderColor: "var(--border-strong)", color: "var(--ink)" }}
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                Reset Today’s Mins
+                <span>Reset Today&apos;s Mins</span>
               </button>
 
               <button
+                type="button"
                 onClick={() => handleResetUsage("window")}
                 disabled={busy !== null}
-                className="px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 cursor-pointer border disabled:opacity-60"
+                className="btn-press px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 cursor-pointer border disabled:opacity-60"
                 style={{ borderColor: "var(--border-strong)", color: "var(--ink)" }}
               >
-                Reset Cooldown
+                <span>Reset Cooldown</span>
               </button>
 
               <button
+                type="button"
                 onClick={handleSyncRC}
                 disabled={busy !== null}
-                className="px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 cursor-pointer border disabled:opacity-60"
+                className="btn-press px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 cursor-pointer border disabled:opacity-60"
                 style={{ borderColor: "var(--border-strong)", color: "var(--ink)" }}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${busy === "sync" ? "animate-spin" : ""}`} />
-                Sync RevenueCat
+                <span>Sync RevenueCat</span>
               </button>
             </div>
           </div>
@@ -264,7 +270,9 @@ export default function UserDetailPage() {
           {/* Voice Sessions */}
           <div className="card overflow-x-auto">
             <div className="px-5 py-4 border-b" style={{ borderColor: "var(--border)" }}>
-              <h2 className="text-sm font-semibold">Recent Voice Sessions</h2>
+              <h2 className="font-display text-base font-bold tracking-tight">
+                Recent Voice Sessions
+              </h2>
             </div>
             {detail.voice_sessions.length === 0 ? (
               <div className="p-6 text-sm" style={{ color: "var(--ink-secondary)" }}>
@@ -274,33 +282,33 @@ export default function UserDetailPage() {
               <table className="w-full text-sm">
                 <thead>
                   <tr
-                    className="border-b text-left text-xs"
+                    className="border-b text-left text-[11px] uppercase tracking-wider"
                     style={{ borderColor: "var(--border)", color: "var(--ink-tertiary)" }}
                   >
-                    <th className="py-2.5 px-4 font-medium">Started</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Duration</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Prompt Tok</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Output Tok</th>
-                    <th className="py-2.5 px-4 font-medium text-right">End Reason</th>
+                    <th className="py-2.5 px-4 font-semibold">Started</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Duration</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Prompt Tok</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Output Tok</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">End Reason</th>
                   </tr>
                 </thead>
                 <tbody>
                   {detail.voice_sessions.map((s) => (
                     <tr
                       key={s.id}
-                      className="border-b last:border-b-0"
+                      className="table-row-hover border-b last:border-b-0"
                       style={{ borderColor: "var(--border)" }}
                     >
                       <td className="py-2.5 px-4 text-xs tabular-nums">
                         {formatDateTime(s.started_at)}
                       </td>
-                      <td className="py-2.5 px-4 text-right tabular-nums font-medium">
+                      <td className="py-2.5 px-4 text-right font-mono-code text-xs tabular-nums font-semibold">
                         {formatDuration(s.seconds_used)}
                       </td>
-                      <td className="py-2.5 px-4 text-right tabular-nums text-xs">
+                      <td className="py-2.5 px-4 text-right font-mono-code tabular-nums text-xs">
                         {s.prompt_tokens.toLocaleString()}
                       </td>
-                      <td className="py-2.5 px-4 text-right tabular-nums text-xs">
+                      <td className="py-2.5 px-4 text-right font-mono-code tabular-nums text-xs">
                         {(s.response_tokens + s.thoughts_tokens).toLocaleString()}
                       </td>
                       <td className="py-2.5 px-4 text-right">
@@ -317,7 +325,9 @@ export default function UserDetailPage() {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="card overflow-hidden">
               <div className="px-5 py-4 border-b" style={{ borderColor: "var(--border)" }}>
-                <h2 className="text-sm font-semibold">Saved Decks ({detail.decks.length})</h2>
+                <h2 className="font-display text-base font-bold tracking-tight">
+                  Saved Decks ({detail.decks.length})
+                </h2>
               </div>
               {detail.decks.length === 0 ? (
                 <div className="p-6 text-sm" style={{ color: "var(--ink-secondary)" }}>
@@ -347,7 +357,9 @@ export default function UserDetailPage() {
 
             <div className="card overflow-hidden">
               <div className="px-5 py-4 border-b" style={{ borderColor: "var(--border)" }}>
-                <h2 className="text-sm font-semibold">Subscription History</h2>
+                <h2 className="font-display text-base font-bold tracking-tight">
+                  Subscription History
+                </h2>
               </div>
               {detail.subscription_events.length === 0 ? (
                 <div className="p-6 text-sm" style={{ color: "var(--ink-secondary)" }}>
@@ -361,13 +373,16 @@ export default function UserDetailPage() {
                         <div className="text-xs font-semibold">
                           {e.event_type.replaceAll("_", " ")}
                         </div>
-                        <div className="text-xs" style={{ color: "var(--ink-tertiary)" }}>
-                          {e.product_id || "—"} · {e.store}
+                        <div
+                          className="font-mono-code text-xs"
+                          style={{ color: "var(--ink-tertiary)" }}
+                        >
+                          {e.product_id || "-"} · {e.store}
                         </div>
                       </div>
                       <div className="text-right">
                         <div className="text-sm font-semibold tabular-nums">
-                          {e.price_usd > 0 ? formatMoney(e.price_usd) : "—"}
+                          {e.price_usd > 0 ? formatMoney(e.price_usd) : "-"}
                         </div>
                         <div className="text-[11px] tabular-nums" style={{ color: "var(--ink-tertiary)" }}>
                           {formatDateTime(e.created_at)}

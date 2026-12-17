@@ -1,9 +1,9 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import Link from "next/link";
-import { ChevronRight, Search } from "lucide-react";
-import { AdminShell, EmptyState, StatusPill } from "@/components/AdminShell";
+import { ChevronRight, RefreshCw, Search } from "lucide-react";
+import { useAdmin } from "@/components/AdminProvider";
+import { AdminShell, EmptyState, SkeletonTable, StatusPill } from "@/components/AdminShell";
 import {
   adminFetch,
   AdminUserSummary,
@@ -20,6 +20,7 @@ const FILTERS = [
 ] as const;
 
 export default function UsersPage() {
+  const { maskEmail, maskName, openUserInspector, dataVersion } = useAdmin();
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState("all");
   const [users, setUsers] = useState<AdminUserSummary[]>([]);
@@ -46,14 +47,25 @@ export default function UsersPage() {
   }, [filter, q]);
 
   useEffect(() => {
-    const t = setTimeout(load, 180);
+    const t = setTimeout(load, 160);
     return () => clearTimeout(t);
-  }, [load]);
+  }, [load, dataVersion]);
 
   return (
     <AdminShell
       title="Users & Plans"
-      subtitle={`${total.toLocaleString()} matching accounts`}
+      subtitle={`${total.toLocaleString()} matching accounts · Click any row to inspect or override`}
+      action={
+        <button
+          type="button"
+          onClick={load}
+          className="btn-press card px-3 py-2 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+          style={{ color: "var(--ink-secondary)" }}
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+          <span>Refresh</span>
+        </button>
+      }
     >
       {/* Search & Filters */}
       <div className="flex flex-col sm:flex-row gap-3 mb-5">
@@ -77,8 +89,9 @@ export default function UsersPage() {
             return (
               <button
                 key={f.id}
+                type="button"
                 onClick={() => setFilter(f.id)}
-                className="px-3 py-2 rounded-xl text-xs font-medium cursor-pointer border transition-colors"
+                className="btn-press px-3 py-2 rounded-xl text-xs font-medium cursor-pointer border"
                 style={{
                   backgroundColor: active ? "var(--accent-soft)" : "var(--surface)",
                   borderColor: active ? "var(--accent)" : "var(--border)",
@@ -99,63 +112,82 @@ export default function UsersPage() {
       ) : null}
 
       {loading && users.length === 0 ? (
-        <div className="card p-8 text-center text-sm" style={{ color: "var(--ink-secondary)" }}>
-          Loading users...
-        </div>
+        <SkeletonTable rows={6} />
       ) : users.length === 0 ? (
-        <EmptyState text="No users match this filter." />
+        <EmptyState text="No students match this filter." />
       ) : (
         <div className="card overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
               <tr
-                className="border-b text-left text-xs"
+                className="border-b text-left text-[11px] uppercase tracking-wider"
                 style={{ borderColor: "var(--border)", color: "var(--ink-tertiary)" }}
               >
-                <th className="py-3 px-4 font-medium">Student</th>
-                <th className="py-3 px-4 font-medium">Plan</th>
-                <th className="py-3 px-4 font-medium">Product</th>
-                <th className="py-3 px-4 font-medium text-right">Decks</th>
-                <th className="py-3 px-4 font-medium text-right">Voice (7d)</th>
-                <th className="py-3 px-4 font-medium text-right">Joined</th>
+                <th className="py-3 px-4 font-semibold">Student</th>
+                <th className="py-3 px-4 font-semibold">Plan</th>
+                <th className="py-3 px-4 font-semibold">Product</th>
+                <th className="py-3 px-4 font-semibold text-right">Decks</th>
+                <th className="py-3 px-4 font-semibold text-right">Voice (7d)</th>
+                <th className="py-3 px-4 font-semibold text-right">Joined</th>
                 <th className="py-3 px-4 w-8" />
               </tr>
             </thead>
             <tbody>
               {users.map((u) => {
-                const tone = u.billing_issue
-                  ? "warning"
-                  : u.tier === "pro"
-                  ? "accent"
-                  : "neutral";
+                const initials = (u.name || "S")
+                  .trim()
+                  .split(/\s+/)
+                  .slice(0, 2)
+                  .map((p) => p[0]?.toUpperCase() || "")
+                  .join("");
+
                 return (
                   <tr
                     key={u.id}
-                    className="border-b last:border-b-0 transition-colors"
+                    onClick={() => openUserInspector(u.id)}
+                    className="table-row-hover border-b last:border-b-0 cursor-pointer group"
                     style={{ borderColor: "var(--border)" }}
                   >
                     <td className="py-3 px-4">
-                      <Link href={`/users/${u.id}`} className="block group">
-                        <div className="font-medium group-hover:underline">{u.name}</div>
-                        <div className="text-xs" style={{ color: "var(--ink-tertiary)" }}>
-                          {u.email || (u.is_guest ? `Guest · ${u.id.slice(0, 8)}` : u.id)}
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="w-8 h-8 rounded-lg flex items-center justify-center text-[11px] font-bold shrink-0"
+                          style={{
+                            backgroundColor:
+                              u.tier === "pro" ? "var(--accent-soft)" : "var(--surface-subtle)",
+                            color: u.tier === "pro" ? "var(--accent)" : "var(--ink-secondary)",
+                          }}
+                        >
+                          {initials || "S"}
                         </div>
-                      </Link>
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-1.5">
-                        <StatusPill
-                          label={u.billing_issue ? "Billing Issue" : u.tier === "pro" ? u.status.replace("_", " ") : "Free"}
-                          tone={tone}
-                        />
+                        <div className="min-w-0">
+                          <div className="font-semibold truncate">{maskName(u.name)}</div>
+                          <div className="text-xs truncate" style={{ color: "var(--ink-tertiary)" }}>
+                            {maskEmail(u.email, u.is_guest ? "Guest account" : "No email")}
+                          </div>
+                        </div>
                       </div>
                     </td>
-                    <td className="py-3 px-4 font-mono text-xs" style={{ color: "var(--ink-secondary)" }}>
-                      {u.product_id || "—"}
+                    <td className="py-3 px-4">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <StatusPill
+                          label={u.tier === "pro" ? "Pro" : "Free"}
+                          tone={u.tier === "pro" ? "accent" : "neutral"}
+                        />
+                        {u.billing_issue ? <StatusPill label="Billing" tone="warning" /> : null}
+                      </div>
                     </td>
-                    <td className="py-3 px-4 text-right tabular-nums">{u.deck_count}</td>
-                    <td className="py-3 px-4 text-right tabular-nums">
-                      {formatMinutesShort(u.voice_seconds_7d)}
+                    <td
+                      className="py-3 px-4 font-mono-code text-xs"
+                      style={{ color: "var(--ink-secondary)" }}
+                    >
+                      {u.product_id || "-"}
+                    </td>
+                    <td className="py-3 px-4 text-right tabular-nums font-medium">
+                      {u.deck_count}
+                    </td>
+                    <td className="py-3 px-4 text-right tabular-nums text-xs font-medium">
+                      {u.voice_seconds_7d > 0 ? formatMinutesShort(u.voice_seconds_7d) : "-"}
                     </td>
                     <td
                       className="py-3 px-4 text-right text-xs tabular-nums"
@@ -163,15 +195,11 @@ export default function UsersPage() {
                     >
                       {formatShortDate(u.created_at)}
                     </td>
-                    <td className="py-3 px-3 text-right">
-                      <Link
-                        href={`/users/${u.id}`}
-                        aria-label={`Inspect ${u.name}`}
-                        className="inline-flex p-1.5 rounded-lg"
-                        style={{ color: "var(--ink-tertiary)" }}
-                      >
-                        <ChevronRight className="w-4 h-4" />
-                      </Link>
+                    <td className="py-3 px-4 text-right">
+                      <ChevronRight
+                        className="w-4 h-4 inline-block opacity-45 group-hover:opacity-100 transition-opacity"
+                        style={{ color: "var(--ink-secondary)" }}
+                      />
                     </td>
                   </tr>
                 );

@@ -45,49 +45,63 @@ export default async function LoginPage({
     : null;
 
   return (
-    <div className="min-h-screen flex items-center justify-center px-4">
-      <div className="card w-full max-w-sm p-8">
-        <div className="flex flex-col items-center text-center mb-7">
-          <div
-            className="w-12 h-12 rounded-2xl flex items-center justify-center text-white font-bold text-lg mb-3.5"
-            style={{ backgroundColor: "var(--accent)" }}
-          >
-            V
+    <div className="min-h-screen flex items-center justify-center px-4 py-12">
+      <div className="w-full max-w-sm">
+        <div className="card p-8 relative overflow-hidden">
+          <div className="flex flex-col items-center text-center mb-7">
+            <img
+              src="/images/icon.png"
+              alt="Veko"
+              className="w-14 h-14 rounded-2xl object-cover mb-4 border shadow-sm"
+              style={{ borderColor: "var(--border-strong)" }}
+            />
+            <div className="flex items-center gap-2">
+              <h1 className="font-display text-2xl font-bold tracking-tight">Veko Studio</h1>
+              <span
+                className="font-mono-code text-[10px] font-semibold px-1.5 py-0.5 rounded-md"
+                style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                OPS
+              </span>
+            </div>
+            <p className="text-sm mt-2 leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+              Sign in with your authorized Google account to manage Veko.
+            </p>
           </div>
-          <h1 className="text-xl font-bold tracking-tight">Veko Admin</h1>
-          <p className="text-sm mt-1.5" style={{ color: "var(--ink-secondary)" }}>
-            Sign in with your authorized Google account to manage Veko.
-          </p>
-        </div>
 
-        {errMsg ? (
-          <div
-            className="text-xs leading-relaxed px-3.5 py-3 rounded-xl mb-5"
-            style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
+          {errMsg ? (
+            <div
+              className="text-xs leading-relaxed px-3.5 py-3 rounded-xl mb-5 border"
+              style={{
+                backgroundColor: "var(--danger-soft)",
+                borderColor: "var(--danger)",
+                color: "var(--danger)",
+              }}
+            >
+              {errMsg}
+            </div>
+          ) : null}
+
+          <a
+            href="/api/auth/google"
+            className="btn-press w-full py-3 px-4 rounded-xl text-sm font-semibold flex items-center justify-center gap-2.5 border"
+            style={{
+              backgroundColor: "var(--surface-elevated)",
+              borderColor: "var(--border-strong)",
+              color: "var(--ink)",
+            }}
           >
-            {errMsg}
+            <GoogleMark />
+            <span>Continue with Google</span>
+          </a>
+
+          <div
+            className="flex items-center justify-center gap-1.5 text-[11px] mt-6"
+            style={{ color: "var(--ink-tertiary)" }}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+            <span>Restricted to allowlisted Veko operators</span>
           </div>
-        ) : null}
-
-        <a
-          href="/api/auth/google"
-          className="w-full py-3 px-4 rounded-xl text-sm font-semibold flex items-center justify-center gap-2.5 border transition-colors hover:opacity-90"
-          style={{
-            backgroundColor: "var(--surface-subtle)",
-            borderColor: "var(--border-strong)",
-            color: "var(--ink)",
-          }}
-        >
-          <GoogleMark />
-          <span>Continue with Google</span>
-        </a>
-
-        <div
-          className="flex items-center justify-center gap-1.5 text-[11px] mt-5"
-          style={{ color: "var(--ink-tertiary)" }}
-        >
-          <ShieldCheck className="w-3.5 h-3.5" />
-          <span>Restricted to allowlisted admin emails</span>
         </div>
       </div>
     </div>
