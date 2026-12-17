@@ -208,8 +208,16 @@ class UserPushTokenRow(Base):
 
 def build_engine(database_url: str | None = None):
     url = database_url or settings.effective_database_url
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-    return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+    if url.startswith("sqlite"):
+        return create_engine(url, pool_pre_ping=True, connect_args={"check_same_thread": False})
+    # Serverless Postgres (Neon / Render) tuning: recycle sockets before 5-min idle suspend
+    return create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_recycle=240,
+        pool_size=5,
+        max_overflow=10,
+    )
 
 
 engine = build_engine()

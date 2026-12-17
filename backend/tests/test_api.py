@@ -1010,6 +1010,104 @@ def test_rename_deck_endpoint_and_user_isolation() -> None:
         deck_store.delete(did, user_id=owner_id)
 
 
+def test_delete_account_endpoint_removes_user_and_decks() -> None:
+    import uuid
+    from app.models import StudyDeck, StudySection
+    from app.store import deck_store, user_store
+
+    # Unauthenticated delete must always be rejected
+    assert client.delete("/api/me").status_code == 401
+
+    email = f"delete_me_{uuid.uuid4().hex[:8]}@example.com"
+    reg = client.post(
+        "/api/auth/register",
+        json={"email": email, "password": "DeletePass123!", "name": "Temp User"},
+    )
+    assert reg.status_code == 200
+    tok = reg.json()["token"]
+    uid = reg.json()["user"]["id"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    did = f"del_deck_{uuid.uuid4().hex[:8]}"
+    deck_store.save(
+        StudyDeck(
+            deck_id=did,
+            filename="notes.pdf",
+            source_pages=1,
+            title="Temp Deck",
+            summary=["s1"],
+            sections=[StudySection(title="Sec 1", explanation="Content.")],
+        ),
+        user_id=uid,
+    )
+    assert deck_store.get(did, user_id=uid) is not None
+
+    del_resp = client.delete("/api/me", headers=headers)
+    assert del_resp.status_code == 200
+    assert del_resp.json() == {"deleted": uid}
+
+    assert user_store.get(uid) is None
+    assert deck_store.get(did, user_id=uid) is None
+    assert client.post("/api/auth/login", json={"email": email, "password": "DeletePass123!"}).status_code == 401
+
+
+def test_production_mode_security_lockdown_and_rate_limit(monkeypatch) -> None:
+    import pytest
+    from app.config import settings
+    from app.rate_limit import rate_limiter
+
+    # Legal URLs default to live landing domain
+    pub = client.get("/api/config/public")
+    assert pub.status_code == 200
+    assert pub.json()["terms_url"] == "https://veko.buildwithwinner.name.ng/terms"
+    assert pub.json()["privacy_url"] == "https://veko.buildwithwinner.name.ng/privacy"
+
+    # Enable PRODUCTION_MODE dynamically
+    monkeypatch.setattr(settings, "production_mode", True)
+
+    # Weak default JWT_SECRET must fail validation in production
+    monkeypatch.setattr(settings, "jwt_secret", "veko-dev-secret-change-in-production")
+    with pytest.raises(RuntimeError):
+        settings.validate_production_security()
+
+    monkeypatch.setattr(settings, "jwt_secret", "a-very-strong-production-secret-key-0123456789")
+    settings.validate_production_security()
+
+    # Unauthenticated endpoints must be rejected & /test-voice disabled
+    assert client.get("/api/decks").status_code == 401
+    assert client.get("/test-voice").status_code == 404
+    root_resp = client.get("/", follow_redirects=False)
+    assert root_resp.status_code == 200
+    assert root_resp.json()["status"] == "ok"
+
+    # Health hides internal saved_decks count in production
+    health_resp = client.get("/health")
+    assert health_resp.status_code == 200
+    assert "saved_decks" not in health_resp.json()
+
+    # Rate limit blocks brute-force bursts with 429 + Retry-After
+    rate_limiter.reset()
+    try:
+        headers = {"X-Forwarded-For": "203.0.113.77"}
+        for _ in range(15):
+            r = client.post(
+                "/api/auth/login",
+                json={"email": "nobody@example.com", "password": "wrong"},
+                headers=headers,
+            )
+            assert r.status_code == 401
+        blocked = client.post(
+            "/api/auth/login",
+            json={"email": "nobody@example.com", "password": "wrong"},
+            headers=headers,
+        )
+        assert blocked.status_code == 429
+        assert "retry-after" in {k.lower() for k in blocked.headers.keys()}
+    finally:
+        rate_limiter.reset()
+
+
+
 
 
 

@@ -21,6 +21,7 @@ interface AuthContextValue {
   loginWithApple: (identityToken: string, fullName?: string) => Promise<UserProfile>;
   loginWithToken: (jwtToken: string) => Promise<UserProfile>;
   signOut: () => Promise<void>;
+  deleteAccount: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -282,6 +283,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
   }, [clearPendingOnboarding, clearStoredAuth]);
 
+  const deleteAccount = useCallback(async () => {
+    if (!token) {
+      throw new Error('You must be signed in to delete your account.');
+    }
+    const uid = user?.id;
+    await api.deleteAccount(token);
+    sessionGenRef.current += 1;
+    if (uid) {
+      const safe = uid.replace(/[^a-zA-Z0-9._-]/g, '_');
+      await SecureStore.deleteItemAsync(`veko_entitlement_${safe}`).catch(() => {});
+    }
+    await clearStoredAuth();
+    await clearPendingOnboarding();
+    setToken(null);
+    setUser(null);
+  }, [clearPendingOnboarding, clearStoredAuth, token, user?.id]);
+
   const value = useMemo<AuthContextValue>(
     () => ({
       token,
@@ -297,6 +315,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       loginWithApple,
       loginWithToken,
       signOut,
+      deleteAccount,
     }),
     [
       token,
@@ -312,6 +331,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       loginWithApple,
       loginWithToken,
       signOut,
+      deleteAccount,
     ]
   );
 

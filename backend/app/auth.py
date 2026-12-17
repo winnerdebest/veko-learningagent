@@ -64,9 +64,11 @@ def get_current_user_id(
     authorization: str | None = Header(default=None),
     token: str | None = Query(default=None),
 ) -> str:
-    """Resolve the authenticated user ID, falling back to DEFAULT_DEV_USER_ID for /test-voice."""
+    """Resolve the authenticated user ID (strict 401 in production; dev fallback only when PRODUCTION_MODE=false)."""
     raw = _extract_token(authorization, token)
     if not raw:
+        if settings.production_mode:
+            raise HTTPException(status_code=401, detail="Authentication required.")
         return DEFAULT_DEV_USER_ID
     user_id = decode_access_token(raw)
     if not user_id:

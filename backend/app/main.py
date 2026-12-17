@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -48,6 +49,7 @@ from app.models import (
     UserOut,
 )
 from app.personas import PERSONAS, VOICE_OPTIONS
+from app.rate_limit import rate_limiter
 from app.services.billing import billing_service
 from app.services.gemini_live import run_voice_quiz_session
 from app.services.push import push_service
@@ -62,15 +64,28 @@ from app.store import deck_store, profile_store, section_session_store, user_sto
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    settings.validate_production_security()
+    if settings.production_mode and not settings.revenuecat_webhook_secret.strip():
+        logger.warning("PRODUCTION_MODE=true but REVENUECAT_WEBHOOK_SECRET is empty!")
+    yield
+
+
 app = FastAPI(
     title="Veko AI Voice Study & Quiz API",
     version="0.2.0",
+    lifespan=_lifespan,
+    docs_url=None if settings.production_mode else "/docs",
+    redoc_url=None if settings.production_mode else "/redoc",
+    openapi_url=None if settings.production_mode else "/openapi.json",
 )
 
+_cors_origins = settings.cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=bool(_cors_origins and _cors_origins != ["*"]),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -78,7 +93,9 @@ app.include_router(admin_router)
 
 
 @app.get("/", include_in_schema=False)
-async def root() -> RedirectResponse:
+async def root():
+    if settings.production_mode:
+        return {"app": "Veko API", "status": "ok"}
     return RedirectResponse(url="/test-voice")
 
 
@@ -88,16 +105,18 @@ async def health() -> dict:
         settings.gemini_api_key and not settings.gemini_api_key.startswith("your_")
     )
     db_backend = "postgres" if settings.effective_database_url.startswith("postgresql") else "sqlite"
-    return {
+    payload: dict[str, object] = {
         "status": "ok",
         "api_key_configured": has_key,
         "database": db_backend,
         "r2_configured": settings.r2_configured,
         "google_oauth_configured": settings.google_oauth_configured,
-        "extraction_model": settings.extraction_model,
-        "live_model": settings.live_model,
-        "saved_decks": deck_store.count_all(),
     }
+    if not settings.production_mode:
+        payload["extraction_model"] = settings.extraction_model
+        payload["live_model"] = settings.live_model
+        payload["saved_decks"] = deck_store.count_all()
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +125,8 @@ async def health() -> dict:
 
 
 @app.post("/api/auth/guest", response_model=AuthResponse)
-async def create_guest_session() -> AuthResponse:
+async def create_guest_session(request: Request) -> AuthResponse:
+    rate_limiter.check(request, "auth_guest", limit=10, window_seconds=3600)
     user = user_store.create_guest()
     token = create_access_token(user.id)
     return AuthResponse(token=token, user=user)
@@ -114,9 +134,11 @@ async def create_guest_session() -> AuthResponse:
 
 @app.post("/api/auth/register", response_model=AuthResponse)
 async def register_account(
+    request: Request,
     payload: RegisterRequest,
     current_user_id: str | None = Depends(get_optional_user_id),
 ) -> AuthResponse:
+    rate_limiter.check(request, "auth_register", limit=10, window_seconds=600)
     try:
         user = user_store.register(
             email=payload.email,
@@ -131,7 +153,8 @@ async def register_account(
 
 
 @app.post("/api/auth/login", response_model=AuthResponse)
-async def login_account(payload: LoginRequest) -> AuthResponse:
+async def login_account(request: Request, payload: LoginRequest) -> AuthResponse:
+    rate_limiter.check(request, "auth_login", limit=15, window_seconds=60)
     row = user_store.get_by_email(payload.email)
     if not row or not row.password_hash or not verify_password(payload.password, row.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
@@ -143,7 +166,8 @@ async def login_account(payload: LoginRequest) -> AuthResponse:
 
 
 @app.post("/api/auth/apple", response_model=AuthResponse)
-async def apple_sign_in(payload: AppleAuthRequest) -> AuthResponse:
+async def apple_sign_in(request: Request, payload: AppleAuthRequest) -> AuthResponse:
+    rate_limiter.check(request, "auth_apple", limit=20, window_seconds=60)
     claims = await asyncio.to_thread(verify_apple_identity_token, payload.identity_token)
     apple_sub = claims["sub"]
     assert apple_sub is not None
@@ -443,6 +467,19 @@ async def update_onboarding(
     return user_store.update_fields(user_id, **updates)
 
 
+@app.delete("/api/me")
+async def delete_my_account(
+    user_id: str | None = Depends(get_optional_user_id),
+) -> dict:
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    billing_service.preempt_voice_slot(user_id)
+    deleted = user_store.delete_user(user_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Account not found.")
+    return {"deleted": user_id}
+
+
 # ---------------------------------------------------------------------------
 # Personas, Options & Profile
 # ---------------------------------------------------------------------------
@@ -659,11 +696,13 @@ def _stream_deck_extraction(
 @app.post("/api/upload-pdf", response_model=StudyDeck)
 @app.post("/api/upload-material", response_model=StudyDeck)
 async def upload_pdf(
+    request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     stream: bool = Query(default=False),
     user_id: str = Depends(get_current_user_id),
 ):
+    rate_limiter.check(request, "upload", limit=20, window_seconds=600)
     allowed, limit_msg = billing_service.can_upload_deck(user_id)
     if not allowed:
         raise HTTPException(status_code=402, detail=limit_msg)
@@ -725,18 +764,24 @@ async def upload_pdf(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to generate study deck: {exc}"
-        ) from exc
+        logger.exception("Failed to generate study deck: %s", exc)
+        detail = (
+            "Failed to generate study deck. Please try again."
+            if settings.production_mode
+            else f"Failed to generate study deck: {exc}"
+        )
+        raise HTTPException(status_code=500, detail=detail) from exc
 
 
 @app.post("/api/upload-images", response_model=StudyDeck)
 async def upload_images(
+    request: Request,
     background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
     stream: bool = Query(default=False),
     user_id: str = Depends(get_current_user_id),
 ):
+    rate_limiter.check(request, "upload", limit=20, window_seconds=600)
     allowed, limit_msg = billing_service.can_upload_deck(user_id)
     if not allowed:
         raise HTTPException(status_code=402, detail=limit_msg)
@@ -798,9 +843,13 @@ async def upload_images(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to generate study deck from photos: {exc}"
-        ) from exc
+        logger.exception("Failed to generate study deck from photos: %s", exc)
+        detail = (
+            "Failed to generate study deck from photos. Please try again."
+            if settings.production_mode
+            else f"Failed to generate study deck from photos: {exc}"
+        )
+        raise HTTPException(status_code=500, detail=detail) from exc
 
 
 @app.get("/api/decks/{deck_id}/pages/{page_num}.png")
@@ -935,7 +984,7 @@ async def voice_quiz_ws(
             await websocket.send_json({"type": "error", "message": "Invalid or expired auth token."})
             await websocket.close(code=1008)
             return
-    elif settings.enforce_auth_on_ws:
+    elif settings.production_mode or settings.enforce_auth_on_ws:
         await websocket.send_json({"type": "error", "message": "Authentication required."})
         await websocket.close(code=1008)
         return
@@ -1002,4 +1051,6 @@ async def voice_quiz_ws(
 
 @app.get("/test-voice", include_in_schema=False)
 async def test_voice_page() -> FileResponse:
+    if settings.production_mode:
+        raise HTTPException(status_code=404, detail="Not found.")
     return FileResponse(STATIC_DIR / "test_voice.html")

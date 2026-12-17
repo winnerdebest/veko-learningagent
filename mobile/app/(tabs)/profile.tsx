@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Linking,
   Platform,
@@ -26,6 +27,7 @@ import {
   Pencil,
   ShieldCheck,
   Target,
+  Trash2,
   Zap,
 } from 'lucide-react-native';
 
@@ -78,11 +80,12 @@ const VIBES: {
 export default function ProfileScreen() {
   const router = useRouter();
   const { colors, mode, toggleMode } = useTheme();
-  const { token, user, saveOnboarding, signOut } = useAuth();
+  const { token, user, saveOnboarding, signOut, deleteAccount } = useAuth();
   const { entitlement, publicConfig, refreshEntitlement } = useSubscription();
 
   const [deckCount, setDeckCount] = useState(0);
   const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(DEFAULT_NOTIFICATION_PREFS);
+  const [deletingAccount, setDeletingAccount] = useState(false);
 
   useEffect(() => {
     loadNotificationPrefs().then(setNotifPrefs).catch(() => {});
@@ -206,6 +209,41 @@ export default function ProfileScreen() {
     await unregisterPushTokenOnSignOut(token);
     await signOut();
     router.replace('/auth?mode=login');
+  };
+
+  const confirmDeleteAccount = () => {
+    if (deletingAccount) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    const subNote = entitlement?.entitled
+      ? ' If you have an active Veko Pro subscription, cancel it in your device Settings so it does not renew.'
+      : '';
+    Alert.alert(
+      'Delete Account?',
+      `This permanently deletes your profile, study decks, session history, and progress. This cannot be undone.${subNote}`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete Permanently',
+          style: 'destructive',
+          onPress: async () => {
+            setDeletingAccount(true);
+            try {
+              await unregisterPushTokenOnSignOut(token);
+              await cancelAllScheduledReminders();
+              await deleteAccount();
+              router.replace('/auth?mode=login');
+            } catch (err) {
+              Alert.alert(
+                'Could not delete account',
+                err instanceof Error ? err.message : 'Please check your connection and try again.'
+              );
+            } finally {
+              setDeletingAccount(false);
+            }
+          },
+        },
+      ]
+    );
   };
 
   return (
@@ -526,10 +564,32 @@ export default function ProfileScreen() {
 
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
             <Pressable onPress={handleSignOut} style={styles.settingRow}>
-              <View style={[styles.iosIcon, { backgroundColor: colors.danger }]}>
+              <View style={[styles.iosIcon, { backgroundColor: colors.inkSecondary }]}>
                 <LogOut size={15} color="#FFFFFF" strokeWidth={2.2} />
               </View>
-              <Text style={[styles.settingTitle, { color: colors.danger }]}>Sign Out</Text>
+              <Text style={[styles.settingTitle, { color: colors.ink }]}>Sign Out</Text>
+            </Pressable>
+
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+            <Pressable
+              onPress={confirmDeleteAccount}
+              disabled={deletingAccount}
+              accessibilityRole="button"
+              accessibilityLabel="Delete Account"
+              style={({ pressed }) => [
+                styles.settingRow,
+                { opacity: deletingAccount ? 0.55 : pressed ? 0.7 : 1 },
+              ]}
+            >
+              <View style={[styles.iosIcon, { backgroundColor: colors.danger }]}>
+                <Trash2 size={14} color="#FFFFFF" strokeWidth={2.2} />
+              </View>
+              <Text style={[styles.settingTitle, { color: colors.danger }]}>
+                {deletingAccount ? 'Deleting Account...' : 'Delete Account'}
+              </Text>
+              {deletingAccount ? (
+                <ActivityIndicator size="small" color={colors.danger} />
+              ) : null}
             </Pressable>
           </GroupedCard>
         </Animated.View>

@@ -5,11 +5,12 @@ import uuid
 from typing import Any, Literal
 
 import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 
 from app.config import settings
+from app.rate_limit import rate_limiter
 from app.db import (
     DeckRow,
     PaywallEventRow,
@@ -84,11 +85,11 @@ def _estimate_mrr_for_product(product_id: str, recent_price_map: dict[str, float
     pid = (product_id or "").lower()
     base = recent_price_map.get(product_id, 0.0)
     if "year" in pid or "annual" in pid:
-        return (base or 59.99) / 12.0
+        return (base or 89.99) / 12.0
     if "month" in pid:
-        return base or 9.99
+        return base or 14.99
     if "week" in pid:
-        return (base or 3.99) * 4.33
+        return (base or 6.99) * 4.33
     return base
 
 
@@ -119,7 +120,8 @@ class AdminResetUsageRequest(BaseModel):
 
 
 @router.post("/login")
-async def admin_login(body: AdminLoginRequest) -> dict:
+async def admin_login(request: Request, body: AdminLoginRequest) -> dict:
+    rate_limiter.check(request, "admin_login", limit=10, window_seconds=60)
     configured_pw = settings.admin_password.strip()
     if not configured_pw:
         raise HTTPException(

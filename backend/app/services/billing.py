@@ -43,8 +43,8 @@ DEFAULT_APP_CONFIG: dict[str, object] = {
         "brainrot": "Wait no cap we were just locking in and the timer sniped us. Grab Pro so we can finish the speedrun.",
     },
     "deck_limit_line": "You've reached the free deck limit. Unlock Pro to upload unlimited PDFs and note photos.",
-    "terms_url": "https://veko.app/terms",
-    "privacy_url": "https://veko.app/privacy",
+    "terms_url": "https://veko.buildwithwinner.name.ng/terms",
+    "privacy_url": "https://veko.buildwithwinner.name.ng/privacy",
     # Editable quotas (seconds)
     "free_daily_voice_seconds": 300,      # 5 mins free trial per free_voice_window_days
     "free_voice_window_days": 7,          # 7-day rolling free window (set to 1 for daily)
@@ -114,6 +114,27 @@ class BillingService:
                             row.updated_at = _utcnow()
                             changed = True
                 db.add(AppConfigRow(key=migration_key, value_json=json.dumps(True)))
+                changed = True
+
+            # One-time migration: update legacy veko.app legal links to live landing domain
+            legal_migration_key = "_legal_urls_migration_v3"
+            if legal_migration_key not in rows:
+                legal_upgrades: dict[str, tuple[str, str]] = {
+                    "terms_url": ("https://veko.app/terms", "https://veko.buildwithwinner.name.ng/terms"),
+                    "privacy_url": ("https://veko.app/privacy", "https://veko.buildwithwinner.name.ng/privacy"),
+                }
+                for key, (old_val, new_val) in legal_upgrades.items():
+                    row = rows.get(key)
+                    if row is not None:
+                        try:
+                            cur = json.loads(row.value_json)
+                        except Exception:
+                            continue
+                        if cur == old_val:
+                            row.value_json = json.dumps(new_val)
+                            row.updated_at = _utcnow()
+                            changed = True
+                db.add(AppConfigRow(key=legal_migration_key, value_json=json.dumps(True)))
                 changed = True
 
             if changed:
@@ -392,6 +413,14 @@ class BillingService:
         existing = self._active_voice_users.get(user_id)
         if existing is not None and existing[0] == slot_id:
             self._active_voice_users.pop(user_id, None)
+
+    def preempt_voice_slot(self, user_id: str) -> None:
+        existing = self._active_voice_users.pop(user_id, None)
+        if existing is not None and existing[1] is not None:
+            try:
+                existing[1]()
+            except Exception:
+                pass
 
     # ---- Voice usage ledger ----
     def start_usage_session(self, user_id: str, deck_id: str) -> str:

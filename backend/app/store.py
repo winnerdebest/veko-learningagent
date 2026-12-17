@@ -5,11 +5,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth import DEFAULT_DEV_USER_ID
-from app.db import DeckProgressRow, DeckRow, SectionSessionRow, SessionLocal, UserRow, build_engine, init_db
+from app.db import (
+    DeckProgressRow,
+    DeckRow,
+    PaywallEventRow,
+    SectionSessionRow,
+    SessionLocal,
+    SubscriptionEventRow,
+    UserPushTokenRow,
+    UserRow,
+    UserSubscriptionRow,
+    VoiceUsageRow,
+    build_engine,
+    init_db,
+)
 from app.models import (
     DeckProgress,
     DeckSummary,
@@ -282,6 +295,39 @@ class UserStore:
                 row.updated_at = datetime.now(timezone.utc)
                 db.commit()
         return StudentProfile()
+
+    def delete_user(
+        self,
+        user_id: str,
+        storage: StorageService | None = None,
+    ) -> bool:
+        """Permanently delete a user and all associated data & uploaded files (Apple 5.1.1(v))."""
+        store = storage or storage_service
+        file_keys: list[str] = []
+        with self._session_factory() as db:
+            row = db.get(UserRow, user_id)
+            if row is None:
+                return False
+            decks = db.scalars(select(DeckRow).where(DeckRow.user_id == user_id)).all()
+            file_keys = [d.file_key for d in decks if d.file_key]
+
+            db.execute(delete(UserPushTokenRow).where(UserPushTokenRow.user_id == user_id))
+            db.execute(delete(SectionSessionRow).where(SectionSessionRow.user_id == user_id))
+            db.execute(delete(DeckProgressRow).where(DeckProgressRow.user_id == user_id))
+            db.execute(delete(DeckRow).where(DeckRow.user_id == user_id))
+            db.execute(delete(VoiceUsageRow).where(VoiceUsageRow.user_id == user_id))
+            db.execute(delete(UserSubscriptionRow).where(UserSubscriptionRow.user_id == user_id))
+            db.execute(delete(PaywallEventRow).where(PaywallEventRow.user_id == user_id))
+            db.execute(delete(SubscriptionEventRow).where(SubscriptionEventRow.user_id == user_id))
+            db.delete(row)
+            db.commit()
+
+        for key in file_keys:
+            try:
+                store.delete_object(key)
+            except Exception:
+                pass
+        return True
 
 
 class DeckStore:

@@ -542,6 +542,8 @@ export const api = {
       body: { identity_token: identityToken, full_name: fullName },
     }),
   getMe: (token: string) => request<UserProfile>('/api/me', { token }),
+  deleteAccount: (token: string) =>
+    request<{ deleted: string }>('/api/me', { method: 'DELETE', token }),
   updateOnboarding: (token: string, payload: OnboardingPayload) =>
     request<UserProfile>('/api/me/onboarding', {
       method: 'PATCH',

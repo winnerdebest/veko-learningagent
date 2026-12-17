@@ -1,4 +1,5 @@
 from pathlib import Path
+from urllib.parse import urlparse
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
@@ -54,6 +55,11 @@ class Settings(BaseSettings):
     revenuecat_entitlement_id: str = "veko_pro"
     enforce_auth_on_ws: bool = False
 
+    # Production security & environment switches (set PRODUCTION_MODE=true on Koyeb prod)
+    production_mode: bool = False
+    cors_allow_origins: str = ""
+    rate_limit_enabled: bool = True
+
     # Admin Portal Auth (Google OAuth + email allowlist; optional password fallback)
     admin_emails: str = "winnerbrown9@gmail.com"
     admin_portal_url: str = ""
@@ -103,6 +109,30 @@ class Settings(BaseSettings):
         extra = [a.strip() for a in self.apple_extra_audiences.split(",") if a.strip()]
         base = self.apple_bundle_id.strip() or "com.veko.studyapp"
         return list(dict.fromkeys([base, *extra]))
+
+    @property
+    def cors_origins(self) -> list[str]:
+        origins: list[str] = [
+            o.strip().rstrip("/") for o in self.cors_allow_origins.split(",") if o.strip()
+        ]
+        admin_url = self.admin_portal_url.strip()
+        if admin_url:
+            parsed = urlparse(admin_url)
+            if parsed.scheme and parsed.netloc:
+                origins.append(f"{parsed.scheme}://{parsed.netloc}")
+        deduped = list(dict.fromkeys(origins))
+        if deduped:
+            return deduped
+        return [] if self.production_mode else ["*"]
+
+    def validate_production_security(self) -> None:
+        if not self.production_mode:
+            return
+        secret = self.jwt_secret.strip()
+        if secret == "veko-dev-secret-change-in-production" or len(secret) < 24:
+            raise RuntimeError(
+                "PRODUCTION_MODE=true requires a strong JWT_SECRET (at least 24 random characters)."
+            )
 
 
 settings = Settings()
