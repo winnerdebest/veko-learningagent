@@ -1363,7 +1363,7 @@ export default function VoiceSessionScreen() {
             }
           : endReason === 'trial_exhausted'
           ? {
-              eyebrow: 'DAILY FREE VOICE COMPLETE',
+              eyebrow: 'FREE VOICE COMPLETE',
               title: 'Your free voice session wrapped up',
               body: `Your progress on ${activeSection?.title || `Section ${activeSectionIdx}`} is saved. Continue with Veko Pro whenever you’re ready.`,
               primaryLabel: 'Continue to Veko Pro',
@@ -1792,7 +1792,7 @@ export default function VoiceSessionScreen() {
           </Text>
           <Text style={[styles.wrapUpSubtitle, { color: colors.inkSecondary }]}>
             {quotaWrappingUp.reason === 'trial_exhausted'
-              ? 'Keep studying with unlimited voice sessions & quizzes on Veko Pro.'
+              ? 'Keep studying with longer voice sessions and quizzes on Veko Pro.'
               : `Voice opens back up ${formatReturnTime(quotaWrappingUp.returnsAt)}.`}
           </Text>
 

@@ -412,6 +412,7 @@ def test_public_config_entitlements_webhook_and_paywall_analytics(tmp_path) -> N
     assert cfg["paywall_headline"]
     assert isinstance(cfg["paywall_benefits"], list) and len(cfg["paywall_benefits"]) >= 3
     assert cfg["free_daily_voice_seconds"] == 300
+    assert cfg["voice_limit_hours"] == 3.0
     assert cfg["plan_badges"] == {}  # none rendered unless configured
 
     # 2. Isolated BillingService tests: free trial -> trial_exhausted -> Pro webhook -> grace -> cooldown -> pool
@@ -474,18 +475,18 @@ def test_public_config_entitlements_webhook_and_paywall_analytics(tmp_path) -> N
     assert ent3.billing_issue is True
     assert ent3.can_start_voice is True
 
-    # Hit rolling window cap (5400s) -> window_cooldown (NOT trial_exhausted)
+    # Hit rolling window cap (3600s) -> window_cooldown (NOT trial_exhausted)
     usg2 = svc.start_usage_session(u, "deck1")
-    svc.update_usage_session(usg2, seconds_used=5400, ended=True, end_reason="window_cooldown")
+    svc.update_usage_session(usg2, seconds_used=3600, ended=True, end_reason="window_cooldown")
     ent4 = svc.get_entitlement(u)
     assert ent4.entitled is True
     assert ent4.can_start_voice is False
     assert ent4.block_reason == "window_cooldown"
     assert ent4.voice_returns_at is not None
 
-    # Hit weekly pool cap (28800s) -> pool_exhausted
+    # Hit weekly pool cap (10800s) -> pool_exhausted
     usg3 = svc.start_usage_session(u, "deck1")
-    svc.update_usage_session(usg3, seconds_used=25000, ended=True, end_reason="pool_exhausted")
+    svc.update_usage_session(usg3, seconds_used=7500, ended=True, end_reason="pool_exhausted")
     ent5 = svc.get_entitlement(u)
     assert ent5.entitled is True
     assert ent5.can_start_voice is False

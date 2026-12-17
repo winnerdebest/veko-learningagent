@@ -12,6 +12,7 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com",
+        "EXPO_PUBLIC_REVENUECAT_IOS_KEY": "appl_ehIAzmPFBjUoTgkikTApdopDORp",
         "EXPO_PUBLIC_REVENUECAT_TEST_KEY": "test_gkxgZXWKexBaJRqzMktsWLujXqq",
         "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "veko_pro"
       }
@@ -23,6 +24,7 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com",
+        "EXPO_PUBLIC_REVENUECAT_IOS_KEY": "appl_ehIAzmPFBjUoTgkikTApdopDORp",
         "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "veko_pro"
       }
     },
@@ -30,6 +32,7 @@
       "autoIncrement": true,
       "env": {
         "EXPO_PUBLIC_API_URL": "https://veko-backend.onrender.com",
+        "EXPO_PUBLIC_REVENUECAT_IOS_KEY": "appl_ehIAzmPFBjUoTgkikTApdopDORp",
         "EXPO_PUBLIC_REVENUECAT_ENTITLEMENT_ID": "veko_pro"
       }
     }

@@ -396,7 +396,7 @@ export default function LibraryScreen() {
                   });
                 }}
                 accessibilityRole="button"
-                accessibilityLabel={`${freeMinutesLeft} minutes of free voice left today. Tap to upgrade to Veko Pro`}
+                accessibilityLabel={`${freeMinutesLeft} minutes of free voice left this week. Tap to upgrade to Veko Pro`}
                 style={[styles.freePill, { backgroundColor: colors.surfaceSubtle }]}
               >
                 <Text style={[styles.freePillText, { color: colors.inkSecondary }]}>

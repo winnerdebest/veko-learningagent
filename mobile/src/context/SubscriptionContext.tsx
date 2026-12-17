@@ -366,7 +366,7 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
             can_start_voice: true,
             block_reason: null,
             voice_returns_at: null,
-            remaining_seconds: (publicConfig?.voice_limit_hours || 8) * 3600,
+            remaining_seconds: (publicConfig?.voice_limit_hours || 3) * 3600,
             free_decks_used: entitlement?.free_decks_used ?? 0,
             free_decks_limit: null,
           };
@@ -464,7 +464,7 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
               can_start_voice: true,
               block_reason: null,
               voice_returns_at: null,
-              remaining_seconds: (publicConfig?.voice_limit_hours || 8) * 3600,
+              remaining_seconds: (publicConfig?.voice_limit_hours || 3) * 3600,
               free_decks_used: entitlement?.free_decks_used ?? 0,
               free_decks_limit: null,
             },

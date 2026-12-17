@@ -857,6 +857,7 @@ async def admin_update_config(
     int_keys = {
         "voice_limit_hours",
         "free_daily_voice_seconds",
+        "free_voice_window_days",
         "pro_window_seconds",
         "pro_window_hours",
         "pro_weekly_pool_seconds",

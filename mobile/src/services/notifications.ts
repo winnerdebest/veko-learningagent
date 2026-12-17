@@ -197,7 +197,7 @@ function voiceReadyCopy(
   const deckSuffix = deckTitle ? ` on “${deckTitle.slice(0, 34)}”` : '';
   if (reason === 'trial_exhausted') {
     return {
-      title: 'Your daily free voice is back',
+      title: 'Your free voice time is back',
       body: `Ready for another live study session${deckSuffix}? Veko is warmed up.`,
     };
   }

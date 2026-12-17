@@ -447,7 +447,7 @@ export default function ProfileScreen() {
                   });
                 }}
                 accessibilityRole="button"
-                accessibilityLabel={`Upgrade to Veko Pro. ${freeRemainingMins} minutes of free voice left today`}
+                accessibilityLabel={`Upgrade to Veko Pro. ${freeRemainingMins} minutes of free voice left this week`}
                 accessibilityHint="Opens Veko Pro plans and pricing"
                 style={({ pressed }) => [{ opacity: pressed ? 0.82 : 1 }]}
               >
@@ -456,8 +456,8 @@ export default function ProfileScreen() {
                     <Text style={[styles.proCardTitle, { color: colors.ink }]}>Veko Pro</Text>
                     <Text style={[styles.proStatusLabel, { color: colors.inkSecondary }]}>
                       {freeRemainingMins > 0
-                        ? `${freeRemainingMins} min left today`
-                        : 'Daily limit used'}
+                        ? `${freeRemainingMins} min left this week`
+                        : 'Free limit used'}
                     </Text>
                   </View>
 

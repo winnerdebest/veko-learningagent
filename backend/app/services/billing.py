@@ -34,7 +34,7 @@ DEFAULT_APP_CONFIG: dict[str, object] = {
         "Automatic per-chapter Coach Reviews and session memory",
         "Switch anytime between Chill, Savage, and Brainrot vibes",
     ],
-    "voice_limit_hours": 8,
+    "voice_limit_hours": 3,
     "voice_limit_period": "week",
     "plan_badges": {},
     "persona_trial_lines": {
@@ -46,11 +46,12 @@ DEFAULT_APP_CONFIG: dict[str, object] = {
     "terms_url": "https://veko.app/terms",
     "privacy_url": "https://veko.app/privacy",
     # Editable quotas (seconds)
-    "free_daily_voice_seconds": 300,      # 5 mins/day free trial
+    "free_daily_voice_seconds": 300,      # 5 mins free trial per free_voice_window_days
+    "free_voice_window_days": 7,          # 7-day rolling free window (set to 1 for daily)
     "free_max_decks": None,               # None = unlimited decks on free
-    "pro_window_seconds": 5400,           # 90 mins per rolling window
+    "pro_window_seconds": 3600,           # 60 mins per rolling window
     "pro_window_hours": 4,                # 4-hour rolling window
-    "pro_weekly_pool_seconds": 28800,     # 8 hours per 7-day rolling pool
+    "pro_weekly_pool_seconds": 10800,     # 3 hours per 7-day rolling pool
 }
 
 _ENTITLED_STATUSES = {"active", "trialing", "grace_period", "billing_issue", "admin_grant"}
@@ -86,13 +87,36 @@ class BillingService:
 
     def ensure_default_config(self) -> None:
         with self._session_factory() as db:
-            existing = set(db.scalars(select(AppConfigRow.key)).all())
-            added = False
+            rows = {r.key: r for r in db.scalars(select(AppConfigRow)).all()}
+            changed = False
             for k, v in DEFAULT_APP_CONFIG.items():
-                if k not in existing:
+                if k not in rows:
                     db.add(AppConfigRow(key=k, value_json=json.dumps(v)))
-                    added = True
-            if added:
+                    changed = True
+
+            # One-time migration: tighten untouched legacy launch defaults without overriding custom admin edits
+            migration_key = "_quota_migration_v2"
+            if migration_key not in rows:
+                legacy_upgrades: dict[str, tuple[tuple[object, ...], object]] = {
+                    "voice_limit_hours": ((8, 8.0), 3),
+                    "pro_weekly_pool_seconds": ((28800,), 10800),
+                    "pro_window_seconds": ((5400,), 3600),
+                }
+                for key, (old_vals, new_val) in legacy_upgrades.items():
+                    row = rows.get(key)
+                    if row is not None:
+                        try:
+                            cur = json.loads(row.value_json)
+                        except Exception:
+                            continue
+                        if cur in old_vals:
+                            row.value_json = json.dumps(new_val)
+                            row.updated_at = _utcnow()
+                            changed = True
+                db.add(AppConfigRow(key=migration_key, value_json=json.dumps(True)))
+                changed = True
+
+            if changed:
                 db.commit()
                 self._config_cache = None
 
@@ -104,6 +128,8 @@ class BillingService:
         with self._session_factory() as db:
             rows = db.scalars(select(AppConfigRow)).all()
             for r in rows:
+                if r.key.startswith("_"):
+                    continue
                 try:
                     merged[r.key] = json.loads(r.value_json)
                 except Exception:
@@ -139,7 +165,7 @@ class BillingService:
             paywall_headline=str(cfg.get("paywall_headline") or DEFAULT_APP_CONFIG["paywall_headline"]),
             paywall_subhead=str(cfg.get("paywall_subhead") or DEFAULT_APP_CONFIG["paywall_subhead"]),
             paywall_benefits=[str(b) for b in (cfg.get("paywall_benefits") or [])],
-            voice_limit_hours=float(cfg.get("voice_limit_hours") or 8),
+            voice_limit_hours=float(cfg.get("voice_limit_hours") or 3),
             voice_limit_period=str(cfg.get("voice_limit_period") or "week"),
             plan_badges=badges,
             persona_trial_lines={
@@ -161,11 +187,12 @@ class BillingService:
         cfg = self.get_all_config()
         now = _utcnow()
         free_daily_limit = int(cfg.get("free_daily_voice_seconds") or 300)
+        free_window_days = max(1, int(cfg.get("free_voice_window_days") or 7))
         free_max_decks_raw = cfg.get("free_max_decks")
         free_max_decks = int(free_max_decks_raw) if free_max_decks_raw is not None else None
-        pro_window_limit = int(cfg.get("pro_window_seconds") or 5400)
+        pro_window_limit = int(cfg.get("pro_window_seconds") or 3600)
         pro_window_hours = float(cfg.get("pro_window_hours") or 4)
-        pro_weekly_limit = int(cfg.get("pro_weekly_pool_seconds") or 28800)
+        pro_weekly_limit = int(cfg.get("pro_weekly_pool_seconds") or 10800)
 
         with self._session_factory() as db:
             sub = db.get(UserSubscriptionRow, user_id)
@@ -200,17 +227,33 @@ class BillingService:
                         billing_issue = False
 
             if not entitled:
-                day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                used_today = int(
-                    db.scalar(
-                        select(func.coalesce(func.sum(VoiceUsageRow.seconds_used), 0)).where(
-                            VoiceUsageRow.user_id == user_id,
-                            VoiceUsageRow.started_at >= day_start,
+                if free_window_days <= 1:
+                    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                    used_free = int(
+                        db.scalar(
+                            select(func.coalesce(func.sum(VoiceUsageRow.seconds_used), 0)).where(
+                                VoiceUsageRow.user_id == user_id,
+                                VoiceUsageRow.started_at >= day_start,
+                            )
                         )
+                        or 0
                     )
-                    or 0
-                )
-                remaining = max(0, free_daily_limit - used_today)
+                    free_returns_at = day_start + timedelta(days=1)
+                else:
+                    free_cutoff = now - timedelta(days=free_window_days)
+                    free_rows = db.scalars(
+                        select(VoiceUsageRow)
+                        .where(VoiceUsageRow.user_id == user_id, VoiceUsageRow.started_at >= free_cutoff)
+                        .order_by(VoiceUsageRow.started_at.asc())
+                    ).all()
+                    used_free = sum(r.seconds_used for r in free_rows)
+                    earliest_free = _as_utc(free_rows[0].started_at) if free_rows else now
+                    free_returns_at = (
+                        (earliest_free + timedelta(days=free_window_days))
+                        if earliest_free
+                        else (now + timedelta(days=free_window_days))
+                    )
+                remaining = max(0, free_daily_limit - used_free)
                 if remaining <= 0:
                     return UserEntitlement(
                         entitled=False,
@@ -221,7 +264,7 @@ class BillingService:
                         billing_issue=False,
                         can_start_voice=False,
                         block_reason="trial_exhausted",
-                        voice_returns_at=day_start + timedelta(days=1),
+                        voice_returns_at=free_returns_at,
                         remaining_seconds=0,
                         free_decks_used=decks_used,
                         free_decks_limit=free_max_decks,
