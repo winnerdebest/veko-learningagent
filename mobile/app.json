@@ -38,6 +38,7 @@
       "bundleIdentifier": "com.veko.studyapp",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
+        "LSApplicationQueriesSchemes": ["mailto"],
         "NSMicrophoneUsageDescription": "Veko uses your microphone for live back-and-forth voice study sessions.",
         "NSCameraUsageDescription": "Veko uses your camera so you can snap photos of lecture slides and notes.",
         "NSPhotoLibraryUsageDescription": "Veko accesses your photo library so you can upload slide photos."

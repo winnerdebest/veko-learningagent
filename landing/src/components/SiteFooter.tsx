@@ -37,7 +37,7 @@ export function SiteFooter() {
             Support
           </Link>
           <a
-            href={`mailto:${SITE.supportEmail}`}
+            href={`mailto:${SITE.supportEmail}?subject=Veko%20Support`}
             className="hover:underline underline-offset-4"
           >
             {SITE.supportEmail}

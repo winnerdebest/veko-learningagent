@@ -210,10 +210,18 @@ export default function ProfileScreen() {
   };
 
   const SUPPORT_EMAIL = 'winnerbrown9@gmail.com';
+  const SUPPORT_URL = 'https://veko.buildwithwinner.name.ng/support';
   const privacyUrl =
     publicConfig?.privacy_url || 'https://veko.buildwithwinner.name.ng/privacy';
   const termsUrl =
     publicConfig?.terms_url || 'https://veko.buildwithwinner.name.ng/terms';
+
+  const openLegalPage = (url: string) => {
+    Haptics.selectionAsync().catch(() => {});
+    WebBrowser.openBrowserAsync(url).catch(() => {
+      Linking.openURL(url).catch(() => {});
+    });
+  };
 
   const handleContactSupport = async () => {
     Haptics.selectionAsync().catch(() => {});
@@ -226,22 +234,23 @@ export default function ProfileScreen() {
     );
     const mailto = `mailto:${SUPPORT_EMAIL}?subject=${subject}&body=${body}`;
     try {
-      const supported = await Linking.canOpenURL(mailto);
-      if (supported) {
-        await Linking.openURL(mailto);
-        return;
-      }
+      await Linking.openURL(mailto);
     } catch {
-      // fall through to alert
+      Alert.alert(
+        'Contact Support',
+        `Email us anytime at ${SUPPORT_EMAIL}`,
+        [
+          {
+            text: 'Open Support Page',
+            onPress: () => openLegalPage(SUPPORT_URL),
+          },
+          {
+            text: 'OK',
+            style: 'cancel',
+          },
+        ]
+      );
     }
-    Alert.alert('Contact Support', `Email us anytime at ${SUPPORT_EMAIL}`);
-  };
-
-  const openLegalPage = (url: string) => {
-    Haptics.selectionAsync().catch(() => {});
-    WebBrowser.openBrowserAsync(url).catch(() => {
-      Linking.openURL(url).catch(() => {});
-    });
   };
 
   const handleSignOut = async () => {

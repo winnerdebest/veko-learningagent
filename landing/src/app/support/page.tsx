@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 import React from "react";
-import { Mail } from "lucide-react";
 import { SiteFooter } from "@/components/SiteFooter";
 import { SiteHeader } from "@/components/SiteHeader";
+import { SupportActions } from "@/components/SupportActions";
 import { SITE } from "@/lib/site";
 
 export const metadata: Metadata = {
@@ -52,15 +52,7 @@ export default function SupportPage() {
           to you as soon as possible.
         </p>
 
-        <div className="mt-6">
-          <a
-            href={`mailto:${SITE.supportEmail}?subject=Veko%20Support`}
-            className="veko-btn-primary px-6 py-3.5 text-sm"
-          >
-            <Mail className="w-4 h-4" />
-            <span>Email {SITE.supportEmail}</span>
-          </a>
-        </div>
+        <SupportActions />
 
         <div className="mt-12 space-y-4">
           <h2 className="text-lg font-bold tracking-tight">Quick answers</h2>
