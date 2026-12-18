@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   AppState,
+  Keyboard,
   Modal,
   PermissionsAndroid,
   Platform,
@@ -33,6 +34,7 @@ import {
   GitBranch,
   HelpCircle,
   Layers,
+  MessageSquare,
   Mic,
   MicOff,
   Phone,
@@ -56,6 +58,7 @@ import {
 } from '@/api/client';
 import { MiniWaveform } from '@/components/onboarding/MiniWaveform';
 import { ActiveQuizCard, QuizCard } from '@/components/session/QuizCard';
+import { InCallChatMessage, InCallChatSheet } from '@/components/session/InCallChatSheet';
 import { SectionRecapContent } from '@/components/session/SectionRecapSheet';
 import { LiveVisual, VisualCard } from '@/components/session/VisualCard';
 import { GroupedCard } from '@/components/ui/GroupedCard';
@@ -223,6 +226,10 @@ export default function VoiceSessionScreen() {
   const [visual, setVisual] = useState<LiveVisual | null>(null);
   const [quizCard, setQuizCard] = useState<ActiveQuizCard | null>(null);
   const [sectionsOpen, setSectionsOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState<InCallChatMessage[]>([]);
+  const [streamingVekoText, setStreamingVekoText] = useState('');
+  const [unreadChat, setUnreadChat] = useState(false);
 
   // Post-session AI Coach Report & Fallback state
   const [endReason, setEndReason] = useState<EndReason>(null);
@@ -293,6 +300,10 @@ export default function VoiceSessionScreen() {
   const sectionStartedAtRef = useRef<number>(Date.now());
   const sessionStartedAtRef = useRef<number>(Date.now());
   const pendingVekoTurnRef = useRef<string>('');
+  const chatOpenRef = useRef<boolean>(false);
+  const hasUsedChatRef = useRef<boolean>(false);
+  const chatSeqRef = useRef<number>(1);
+  const sentChatIdsRef = useRef<Set<string>>(new Set());
   const wrapUpTargetRef = useRef<WrapUpTarget | null>(null);
   const deckRef = useRef<StudyDeck | null>(null);
   const entitlementRef = useRef(entitlement);
@@ -302,6 +313,10 @@ export default function VoiceSessionScreen() {
   useEffect(() => {
     deckRef.current = deck;
   }, [deck]);
+
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+  }, [chatOpen]);
 
   useEffect(() => {
     entitlementRef.current = entitlement;
@@ -351,6 +366,22 @@ export default function VoiceSessionScreen() {
     }
     transcriptBySectionRef.current[secIdx] = nextList;
   }, []);
+
+  const pushChatMessage = useCallback(
+    (role: 'user' | 'veko', text: string, opts?: { id?: string; via?: 'voice' | 'chat' }) => {
+      const clean = text.trim();
+      if (!clean) return;
+      const msgId = opts?.id || `${role}-${Date.now()}-${chatSeqRef.current++}`;
+      setChatMessages((prev) => {
+        const next = [...prev, { id: msgId, role, text: clean, via: opts?.via }];
+        return next.length > 100 ? next.slice(next.length - 100) : next;
+      });
+      if (role === 'veko' && !chatOpenRef.current && hasUsedChatRef.current) {
+        setUnreadChat(true);
+      }
+    },
+    []
+  );
 
   const markSectionActivity = useCallback((secIdx: number) => {
     const order = studiedOrderRef.current.filter((n) => n !== secIdx);
@@ -756,6 +787,10 @@ export default function VoiceSessionScreen() {
           } else if (msg.type === 'quiz_question') {
             setVisual(null);
             setQuizCard(msg as ActiveQuizCard);
+            if (chatOpenRef.current) {
+              Keyboard.dismiss();
+              setChatOpen(false);
+            }
             Haptics.selectionAsync().catch(() => {});
           } else if (msg.type === 'quiz_reveal') {
             setQuizCard((prev) => {
@@ -816,6 +851,10 @@ export default function VoiceSessionScreen() {
             setQuizCard(null);
             setVisual(null);
             setUsageWarningSec(null);
+            if (chatOpenRef.current) {
+              Keyboard.dismiss();
+              setChatOpen(false);
+            }
             setQuotaWrappingUp({
               reason: normReason,
               returnsAt: msg.voice_returns_at || null,
@@ -827,6 +866,8 @@ export default function VoiceSessionScreen() {
             setQuizCard(null);
             setUsageWarningSec(null);
             setQuotaWrappingUp(null);
+            setChatOpen(false);
+            Keyboard.dismiss();
             cleanup().catch(() => {});
             setStatus('ended');
             refreshEntitlement();
@@ -883,14 +924,26 @@ export default function VoiceSessionScreen() {
           } else if (msg.type === 'ai_transcript' && msg.text) {
             const nextText = `${pendingVekoTurnRef.current}${msg.text}`;
             pendingVekoTurnRef.current = nextText;
-            setVekoCaption(nextText.trim());
+            const trimmed = nextText.trim();
+            setVekoCaption(trimmed);
+            setStreamingVekoText(trimmed);
           } else if (msg.type === 'user_transcript' && msg.text) {
-            if (pendingVekoTurnRef.current.trim()) {
-              const prevVeko = pendingVekoTurnRef.current.trim();
-              appendTurn(activeSectionRef.current, 'veko', prevVeko);
-              pendingVekoTurnRef.current = '';
+            const clientId = typeof msg.client_msg_id === 'string' ? msg.client_msg_id : '';
+            if (clientId && sentChatIdsRef.current.has(clientId)) {
+              sentChatIdsRef.current.delete(clientId);
+            } else {
+              if (pendingVekoTurnRef.current.trim()) {
+                const prevVeko = pendingVekoTurnRef.current.trim();
+                appendTurn(activeSectionRef.current, 'veko', prevVeko);
+                pushChatMessage('veko', prevVeko);
+                setStreamingVekoText('');
+                pendingVekoTurnRef.current = '';
+              }
+              appendTurn(activeSectionRef.current, 'user', msg.text);
+              pushChatMessage('user', msg.text, {
+                via: msg.via === 'chat' ? 'chat' : 'voice',
+              });
             }
-            appendTurn(activeSectionRef.current, 'user', msg.text);
           } else if (msg.type === 'turn_complete') {
             if (!holdingToTalkRef.current) {
               suppressIncomingAudioRef.current = false;
@@ -898,7 +951,9 @@ export default function VoiceSessionScreen() {
             if (pendingVekoTurnRef.current.trim()) {
               const full = pendingVekoTurnRef.current.trim();
               appendTurn(activeSectionRef.current, 'veko', full);
+              pushChatMessage('veko', full);
               setVekoCaption(full);
+              setStreamingVekoText('');
               pendingVekoTurnRef.current = '';
             }
           } else if (msg.type === 'transcript') {
@@ -907,7 +962,9 @@ export default function VoiceSessionScreen() {
                 const full = msg.text.trim();
                 pendingVekoTurnRef.current = '';
                 setVekoCaption(full);
+                setStreamingVekoText('');
                 appendTurn(activeSectionRef.current, 'veko', full);
+                pushChatMessage('veko', full);
               } else {
                 const nextText =
                   pendingVekoTurnRef.current.length > 420
@@ -915,14 +972,18 @@ export default function VoiceSessionScreen() {
                     : `${pendingVekoTurnRef.current}${msg.text}`;
                 pendingVekoTurnRef.current = nextText;
                 setVekoCaption(nextText);
+                setStreamingVekoText(nextText.trim());
               }
             } else if (msg.role === 'user' && msg.text) {
               if (pendingVekoTurnRef.current.trim()) {
                 const prevVeko = pendingVekoTurnRef.current.trim();
                 appendTurn(activeSectionRef.current, 'veko', prevVeko);
+                pushChatMessage('veko', prevVeko);
+                setStreamingVekoText('');
                 pendingVekoTurnRef.current = '';
               }
               appendTurn(activeSectionRef.current, 'user', msg.text);
+              pushChatMessage('user', msg.text, { via: 'voice' });
             }
           } else if (msg.type === 'interrupted') {
             if (__DEV__) console.log('[VekoVoice] server interrupted');
@@ -933,7 +994,10 @@ export default function VoiceSessionScreen() {
             VekoAudio.flushPlayback();
             setVekoSpeaking(false);
             if (pendingVekoTurnRef.current.trim()) {
-              appendTurn(activeSectionRef.current, 'veko', pendingVekoTurnRef.current.trim());
+              const partial = pendingVekoTurnRef.current.trim();
+              appendTurn(activeSectionRef.current, 'veko', partial);
+              pushChatMessage('veko', partial);
+              setStreamingVekoText('');
               pendingVekoTurnRef.current = '';
             }
           } else if (msg.type === 'deck_progress' && msg.progress) {
@@ -979,6 +1043,10 @@ export default function VoiceSessionScreen() {
               page_number: msg.page_number,
               page_url: msg.page_url,
             });
+            if (chatOpenRef.current) {
+              Keyboard.dismiss();
+              setChatOpen(false);
+            }
             Haptics.selectionAsync().catch(() => {});
           } else if (msg.type === 'error') {
             setStatus('error');
@@ -1040,7 +1108,7 @@ export default function VoiceSessionScreen() {
       playbackSub?.remove();
       cleanup();
     };
-  }, [appendTurn, cleanup, finalizeSessionEnd, id, markSectionActivity, micConsentState, micLevel, rawTitle, recordQuizAttempt, router, sessionKey, token, triggerChapterCelebration, vibe]);
+  }, [appendTurn, cleanup, finalizeSessionEnd, id, markSectionActivity, micConsentState, micLevel, pushChatMessage, rawTitle, recordQuizAttempt, router, sessionKey, token, triggerChapterCelebration, vibe]);
 
   const handleToggleMute = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -1127,6 +1195,12 @@ export default function VoiceSessionScreen() {
     setEndReason(null);
     setCoachReport(null);
     setQuizCard(null);
+    setChatOpen(false);
+    setChatMessages([]);
+    setStreamingVekoText('');
+    setUnreadChat(false);
+    sentChatIdsRef.current.clear();
+    hasUsedChatRef.current = false;
     setStatus('connecting');
     setStatusNote('Connecting to Veko...');
     setSessionKey((k) => k + 1);
@@ -1154,6 +1228,8 @@ export default function VoiceSessionScreen() {
     setQuizCard(null);
     setUsageWarningSec(null);
     setQuotaWrappingUp(null);
+    setChatOpen(false);
+    Keyboard.dismiss();
     sendEvent({ type: 'end' });
     await cleanup();
     setStatus('ended');
@@ -1170,6 +1246,54 @@ export default function VoiceSessionScreen() {
       sendEvent({ type });
     }
   };
+
+  const handleToggleChat = useCallback(() => {
+    Haptics.selectionAsync().catch(() => {});
+    setChatOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        hasUsedChatRef.current = true;
+        setUnreadChat(false);
+        setSectionsOpen(false);
+        setNotesOpen(false);
+        // Auto-mute mic in Quiet Mode so bus/library background noise never leaks in
+        setMuted((wasMuted) => {
+          if (!wasMuted) {
+            VekoAudio.setMuted(true);
+          }
+          return true;
+        });
+      } else {
+        Keyboard.dismiss();
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSendChatMessage = useCallback(
+    (rawText: string) => {
+      const trimmed = rawText.replace(/\s+/g, ' ').trim().slice(0, 500);
+      if (!trimmed || statusRef.current !== 'live' || quotaWrappingUp) return;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      VekoAudio.flushPlayback();
+      setVekoSpeaking(false);
+      suppressIncomingAudioRef.current = false;
+      if (pendingVekoTurnRef.current.trim()) {
+        const partial = pendingVekoTurnRef.current.trim();
+        appendTurn(activeSectionRef.current, 'veko', partial);
+        pushChatMessage('veko', partial);
+        setStreamingVekoText('');
+        pendingVekoTurnRef.current = '';
+      }
+      const clientMsgId = `chat-${Date.now()}-${chatSeqRef.current++}`;
+      sentChatIdsRef.current.add(clientMsgId);
+      pushChatMessage('user', trimmed, { id: clientMsgId, via: 'chat' });
+      appendTurn(activeSectionRef.current, 'user', trimmed);
+      markSectionActivity(activeSectionRef.current);
+      sendEvent({ type: 'text', text: trimmed, client_msg_id: clientMsgId });
+    },
+    [appendTurn, markSectionActivity, pushChatMessage, quotaWrappingUp, sendEvent]
+  );
 
   const handleJumpSection = (sectionIndex: number) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -1740,7 +1864,9 @@ export default function VoiceSessionScreen() {
                 {activeSection?.title || rawTitle || 'Live Study Session'}
               </Text>
               <Text style={[styles.topicHint, { color: colors.inkTertiary }]}>
-                Speak naturally anytime, or press and hold below to cut in immediately.
+                {muted
+                  ? 'Mic muted. Tap Chat below to type to Veko quietly.'
+                  : 'Speak naturally anytime, or tap Chat below to type quietly.'}
               </Text>
             </View>
           ) : null}
@@ -1939,7 +2065,7 @@ export default function VoiceSessionScreen() {
         </View>
       ) : null}
 
-      {/* Bottom FaceTime-Style Liquid Glass Call Dock (Mute · Speaker/Earpiece · End · Sections) */}
+      {/* Bottom FaceTime-Style Liquid Glass Call Dock (Mute · Speaker/Earpiece · End · Chat) */}
       <View style={[styles.callDock, isCompactScreen && (quizCard || visual) ? styles.callDockCompact : null]}>
         <View style={styles.dockItem}>
           <Pressable
@@ -1994,15 +2120,39 @@ export default function VoiceSessionScreen() {
 
         <View style={styles.dockItem}>
           <Pressable
-            onPress={() => {
-              Haptics.selectionAsync().catch(() => {});
-              setSectionsOpen(true);
-            }}
-            style={[styles.callBtn, { backgroundColor: colors.surface, borderColor: colors.borderStrong }]}
+            onPress={handleToggleChat}
+            accessibilityRole="button"
+            accessibilityLabel="Chat with Veko"
+            style={[
+              styles.callBtn,
+              {
+                backgroundColor: chatOpen ? colors.accentSoft : colors.surface,
+                borderColor: chatOpen ? colors.accent : colors.borderStrong,
+              },
+            ]}
           >
-            <Layers size={21} color={colors.ink} strokeWidth={2} />
+            <MessageSquare
+              size={21}
+              color={chatOpen ? colors.accent : colors.ink}
+              strokeWidth={2}
+            />
+            {unreadChat && !chatOpen ? (
+              <View
+                style={[
+                  styles.chatUnreadDot,
+                  { backgroundColor: colors.accent, borderColor: colors.bg },
+                ]}
+              />
+            ) : null}
           </Pressable>
-          <Text style={[styles.dockLabel, { color: colors.inkSecondary }]}>Sections</Text>
+          <Text
+            style={[
+              styles.dockLabel,
+              { color: chatOpen || unreadChat ? colors.accent : colors.inkSecondary },
+            ]}
+          >
+            Chat
+          </Text>
         </View>
       </View>
 
@@ -2181,6 +2331,24 @@ export default function VoiceSessionScreen() {
           </View>
         </View>
       </Modal>
+
+      {/* In-Call Chat Sheet (Quiet / Bus Mode) */}
+      <InCallChatSheet
+        visible={chatOpen}
+        onClose={() => setChatOpen(false)}
+        messages={chatMessages}
+        streamingVekoText={streamingVekoText}
+        vekoSpeaking={vekoSpeaking}
+        muted={muted}
+        onToggleMute={handleToggleMute}
+        onSend={handleSendChatMessage}
+        disabled={status !== 'live' || Boolean(quotaWrappingUp)}
+        sectionLabel={
+          progress && progress.total_sections > 0
+            ? `Part ${activeSectionIdx} of ${progress.total_sections}`
+            : activeSection?.title || undefined
+        }
+      />
     </SafeAreaView>
   );
 }
@@ -2640,6 +2808,15 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  chatUnreadDot: {
+    position: 'absolute',
+    top: 4,
+    right: 4,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    borderWidth: 2,
   },
   endBtn: {
     width: 60,

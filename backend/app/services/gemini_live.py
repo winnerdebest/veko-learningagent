@@ -37,6 +37,35 @@ def _text_requests_quiz(text: str) -> bool:
     return bool(text and _EXPLICIT_QUIZ_REQUEST_RE.search(text))
 
 
+MAX_CHAT_TEXT_CHARS = 500
+
+_TYPED_QUIZ_OPTION_RE = re.compile(
+    r"^(?:(?:option|choice|letter|answer)\s+)?([abcd])[\.\)\!\?]?$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_chat_text(raw: object, max_chars: int = MAX_CHAT_TEXT_CHARS) -> str:
+    """Normalize an in-call chat message: strip control chars, collapse whitespace, enforce cap."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = "".join(ch if (ch >= " " or ch in "\n\t") else " " for ch in raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip()
+    return cleaned
+
+
+def _parse_typed_quiz_choice(text: str) -> int | None:
+    """Match a standalone typed quiz choice ('A', 'option b', 'c.') without false positives on sentences."""
+    if not text:
+        return None
+    m = _TYPED_QUIZ_OPTION_RE.match(text.strip())
+    if not m:
+        return None
+    return OPTION_LETTERS.index(m.group(1).upper())
+
+
 def compute_verdict(answered: int, readiness_pct: int) -> str:
     if answered == 0:
         return "Warming Up"
@@ -1151,12 +1180,101 @@ async def run_voice_quiz_session(
                         f"Acknowledge the jump briefly and start walking them through {sec_label}.)"
                     )
                 elif event_type == "text":
-                    user_text = (event.get("text") or "").strip()
-                    if user_text:
-                        if _text_requests_quiz(user_text):
-                            last_user_quiz_request_at = time.monotonic()
-                        reset_idle()
-                        await send_text_turn(user_text)
+                    if quota_ending or ai_ending:
+                        continue
+                    user_text = _sanitize_chat_text(event.get("text"))
+                    if not user_text:
+                        continue
+                    client_msg_id = event.get("client_msg_id")
+                    reset_idle()
+                    greeting_done = True
+                    mic_ready_at = 0.0
+                    ptt_active = False
+                    suppress_veko_turn = False
+                    is_veko_speaking = False
+                    last_user_speech_at = time.monotonic()
+                    # Brief shield so ambient mic audio doesn't collide with send_client_content
+                    mic_pause_until = time.monotonic() + 0.6
+
+                    _flush_veko_tx(active_section_idx)
+                    echo_payload: dict = {
+                        "type": "user_transcript",
+                        "text": user_text,
+                        "via": "chat",
+                    }
+                    if isinstance(client_msg_id, str) and client_msg_id:
+                        echo_payload["client_msg_id"] = client_msg_id
+                    await _safe_send_json(websocket, echo_payload)
+
+                    # If an unanswered quiz card is active and student typed purely A/B/C/D,
+                    # route through the deterministic quiz grader so score & reveal stay in sync.
+                    rnd = tracker.active_round
+                    typed_choice = (
+                        _parse_typed_quiz_choice(user_text)
+                        if (
+                            rnd is not None
+                            and not rnd.completed
+                            and rnd.is_unanswered_on_screen
+                            and rnd.current_question is not None
+                        )
+                        else None
+                    )
+                    if typed_choice is not None and rnd is not None and rnd.current_question is not None:
+                        graded = rnd.grade(rnd.current_question.question_id, typed_choice, via="tap")
+                        if graded is not None:
+                            attempt, reveal = graded
+                            tracker.record_attempt(active_section_idx, attempt)
+                            _append_section_turn(
+                                active_section_idx,
+                                "user",
+                                f"Quiz answer ({'Right' if attempt.correct else 'Wrong'}): {attempt.student_answer}",
+                            )
+                            record = _apply_score(
+                                attempt.question_id,
+                                attempt.correct,
+                                confidence="high" if attempt.time_taken_ms < 7000 else "medium",
+                                note=attempt.student_answer,
+                            )
+                            await _safe_send_json(websocket, reveal)
+                            await _safe_send_json(
+                                websocket,
+                                {
+                                    "type": "score_update",
+                                    "latest": record.model_dump(),
+                                    "score": score_state.model_dump(),
+                                },
+                            )
+                            if attempt.correct:
+                                verdict_prompt = (
+                                    f"(The student typed {attempt.student_answer} on Question "
+                                    f"{reveal['question_number']} of {reveal['total_in_round']}. "
+                                    "That is CORRECT. Do NOT call record_answer and do NOT ask the next question yet. "
+                                    "Give a short 1-sentence in-character reaction, then stop talking.)"
+                                )
+                            else:
+                                verdict_prompt = (
+                                    f"(The student typed {attempt.student_answer} on Question "
+                                    f"{reveal['question_number']} of {reveal['total_in_round']}. "
+                                    f"That is WRONG — the correct answer is {attempt.correct_answer}. "
+                                    f"Why: {reveal['explanation']} "
+                                    "Do NOT call record_answer and do NOT ask the next question yet. "
+                                    "React in character and briefly explain why the right answer is correct in 1-2 short sentences, then stop talking.)"
+                                )
+                            verdict_sent_at = time.monotonic()
+                            reaction_seen = False
+                            await send_text_turn(verdict_prompt)
+                            _schedule_quiz_advance_watchdog(
+                                rnd.round_id,
+                                attempt.question_id,
+                                delay_sec=4.5,
+                                reason="chat_quiz_watchdog",
+                            )
+                            continue
+
+                    _append_section_turn(active_section_idx, "user", user_text)
+                    if _text_requests_quiz(user_text):
+                        last_user_quiz_request_at = time.monotonic()
+                    await send_text_turn(user_text)
                 elif control_prompt(event_type, SessionMode.STUDY, vibe):
                     if event_type not in ("nudge", "idle_goodbye"):
                         reset_idle()

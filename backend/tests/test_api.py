@@ -1274,6 +1274,259 @@ def test_admin_delete_user_wipes_all_data(monkeypatch) -> None:
     assert client.post("/api/auth/login", json={"email": email, "password": "TestUserPass123!"}).status_code == 401
 
 
+def test_in_call_chat_helpers() -> None:
+    from app.services.gemini_live import (
+        MAX_CHAT_TEXT_CHARS,
+        _parse_typed_quiz_choice,
+        _sanitize_chat_text,
+    )
+
+    assert _sanitize_chat_text("  hello\x00   world\n\tthere  ") == "hello world there"
+    assert _sanitize_chat_text("   ") == ""
+    assert _sanitize_chat_text(None) == ""
+    assert len(_sanitize_chat_text("x" * 900)) == MAX_CHAT_TEXT_CHARS
+
+    # Standalone quiz option answers match cleanly
+    assert _parse_typed_quiz_choice("A") == 0
+    assert _parse_typed_quiz_choice("option b") == 1
+    assert _parse_typed_quiz_choice("c.") == 2
+    assert _parse_typed_quiz_choice("Answer D!") == 3
+
+    # Full sentences starting with A/B/C/D must NOT be misclassified as quiz choices
+    assert _parse_typed_quiz_choice("A quick question about ATP") is None
+    assert _parse_typed_quiz_choice("B is confusing, why?") is None
+    assert _parse_typed_quiz_choice("Can you explain simpler?") is None
+
+
+def test_in_call_chat_text_turn_and_quiz_grading(monkeypatch) -> None:
+    import asyncio
+    import json
+    import types as pytypes
+    import uuid
+
+    from app.config import settings
+    from app.models import StudyDeck, StudySection, TutorVibe, UserEntitlement
+    from app.services import gemini_live as gl
+    from app.services.quiz_engine import MCQItem
+    from app.store import deck_store, section_session_store
+
+    async def _run() -> None:
+        uid = client.post("/api/auth/guest").json()["user"]["id"]
+        did = f"chat-{uuid.uuid4().hex[:8]}"
+        deck = StudyDeck(
+            deck_id=did,
+            user_id=uid,
+            filename="bio.pdf",
+            source_pages=2,
+            title="Cell Biology",
+            summary=["ATP synthesis"],
+            sections=[
+                StudySection(
+                    title="ATP Synthase",
+                    explanation="Proton gradient drives ATP synthesis across the inner membrane.",
+                    key_points=["Proton gradient", "Oxidative phosphorylation"],
+                )
+            ],
+            source_text="Proton gradient drives ATP synthesis.",
+        )
+        deck_store.save(deck, user_id=uid)
+
+        sent_messages: list[dict] = []
+        client_contents: list[str] = []
+        incoming: asyncio.Queue = asyncio.Queue()
+
+        class FakeWebSocket:
+            async def send_text(self, data: str) -> None:
+                sent_messages.append(json.loads(data))
+
+            async def send_bytes(self, data: bytes) -> None:
+                pass
+
+            async def receive(self) -> dict:
+                return await incoming.get()
+
+            async def close(self, code: int = 1000) -> None:
+                pass
+
+        class FakeLiveSession:
+            def __init__(self) -> None:
+                self._queue: asyncio.Queue = asyncio.Queue()
+                self._closed = False
+
+            async def send_client_content(self, **kwargs) -> None:
+                turns = kwargs.get("turns")
+                text_val = ""
+                if turns and getattr(turns, "parts", None):
+                    text_val = getattr(turns.parts[0], "text", "") or ""
+                client_contents.append(text_val)
+                await self._queue.put(
+                    pytypes.SimpleNamespace(
+                        server_content=pytypes.SimpleNamespace(
+                            output_transcription=pytypes.SimpleNamespace(text="Sure, here is the simple version."),
+                            turn_complete=True,
+                        )
+                    )
+                )
+
+            async def send_tool_response(self, **kwargs) -> None:
+                pass
+
+            async def send_realtime_input(self, **kwargs) -> None:
+                pass
+
+            async def receive(self):
+                while not self._closed:
+                    try:
+                        item = await asyncio.wait_for(self._queue.get(), timeout=0.05)
+                    except asyncio.TimeoutError:
+                        continue
+                    if item is None:
+                        break
+                    yield item
+
+            async def close(self) -> None:
+                self._closed = True
+                await self._queue.put(None)
+
+        class FakeConnectCtx:
+            def __init__(self) -> None:
+                self.sess = FakeLiveSession()
+
+            async def __aenter__(self):
+                return self.sess
+
+            async def __aexit__(self, exc_type, exc, tb):
+                await self.sess.close()
+
+        class FakeGenAIClient:
+            def __init__(self, **kwargs) -> None:
+                self.aio = pytypes.SimpleNamespace(
+                    live=pytypes.SimpleNamespace(connect=lambda **kw: FakeConnectCtx())
+                )
+
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(delay: float):
+            await real_sleep(min(delay, 0.02))
+
+        monkeypatch.setattr(settings, "gemini_api_key", "test-key-12345")
+        monkeypatch.setattr(gl.genai, "Client", FakeGenAIClient)
+        monkeypatch.setattr(gl, "prefetch_section_mcqs", lambda *a, **kw: None)
+        monkeypatch.setattr(gl.billing_service, "start_usage_session", lambda u, d: "usage-chat-test")
+        monkeypatch.setattr(gl.billing_service, "update_usage_session", lambda *a, **kw: None)
+        monkeypatch.setattr(gl.asyncio, "sleep", fast_sleep)
+
+        async def _drive_client() -> None:
+            # Wait until server emits ready
+            for _ in range(50):
+                if any(m.get("type") == "ready" for m in sent_messages):
+                    break
+                await real_sleep(0.02)
+
+            # 1. Send normal typed question with messy spacing + client_msg_id
+            await incoming.put(
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps(
+                        {
+                            "type": "text",
+                            "text": "  Can you explain   ATP simply?  ",
+                            "client_msg_id": "chat-msg-1",
+                        }
+                    ),
+                }
+            )
+            await real_sleep(0.05)
+
+            # 2. Seed an active quiz card and answer it by typing "option b"
+            tracker = gl.quiz_registry.get_or_create(uid, did)
+            rnd = tracker.start_round(
+                scope="section",
+                section_index=1,
+                questions=[
+                    MCQItem(
+                        question_id="q_atp_1",
+                        question="What drives ATP synthase?",
+                        options=["Glucose diffusion", "Proton gradient", "RNA splicing", "Mitosis"],
+                        correct_index=1,
+                        explanation="Protons flowing down their electrochemical gradient spin ATP synthase.",
+                        section_index=1,
+                    )
+                ],
+            )
+            rnd.mark_card_shown("q_atp_1")
+
+            await incoming.put(
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps(
+                        {
+                            "type": "text",
+                            "text": "option b",
+                            "client_msg_id": "chat-msg-2",
+                        }
+                    ),
+                }
+            )
+            await real_sleep(0.08)
+
+            # 3. End cleanly
+            await incoming.put(
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps({"type": "end", "skip_feedback": True}),
+                }
+            )
+
+        ws = FakeWebSocket()
+        driver = asyncio.create_task(_drive_client())
+        try:
+            await gl.run_voice_quiz_session(
+                websocket=ws,  # type: ignore[arg-type]
+                deck=deck,
+                vibe=TutorVibe.CHILL,
+                user_id=uid,
+                entitlement=UserEntitlement(entitled=True, can_start_voice=True, remaining_seconds=3600),
+            )
+            await driver
+
+            user_tx = [m for m in sent_messages if m.get("type") == "user_transcript"]
+            assert any(
+                m.get("text") == "Can you explain ATP simply?"
+                and m.get("via") == "chat"
+                and m.get("client_msg_id") == "chat-msg-1"
+                for m in user_tx
+            )
+            assert any(
+                m.get("text") == "option b"
+                and m.get("via") == "chat"
+                and m.get("client_msg_id") == "chat-msg-2"
+                for m in user_tx
+            )
+            assert "Can you explain ATP simply?" in client_contents
+
+            reveals = [m for m in sent_messages if m.get("type") == "quiz_reveal"]
+            assert len(reveals) == 1
+            assert reveals[0]["question_id"] == "q_atp_1"
+            assert reveals[0]["correct"] is True
+            assert reveals[0]["selected_index"] == 1
+
+            reports = section_session_store.list_for_deck(uid, did)
+            assert len(reports) == 1
+            assert any(
+                t.role == "user" and "Can you explain ATP simply?" in t.text
+                for t in reports[0].transcript
+            )
+            assert any(q.question_id == "q_atp_1" and q.correct for q in reports[0].quiz_log)
+        finally:
+            if not driver.done():
+                driver.cancel()
+            deck_store.delete(did, user_id=uid)
+
+    asyncio.run(_run())
+
+
+
 
 
 
