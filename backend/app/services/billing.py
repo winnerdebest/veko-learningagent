@@ -13,6 +13,7 @@ from app.config import settings
 from app.db import (
     AppConfigRow,
     DeckRow,
+    LlmUsageRow,
     PaywallEventRow,
     SessionLocal,
     SubscriptionEventRow,
@@ -24,6 +25,72 @@ from app.db import (
 from app.models import PaywallEventIn, PlanBadgeConfig, PublicAppConfig, UserEntitlement
 
 logger = logging.getLogger("veko.billing")
+
+# Gemini rate card (USD per 1M tokens) for near-exact modality-split cost telemetry
+VOICE_TEXT_INPUT_PER_1M = 0.50
+VOICE_AUDIO_INPUT_PER_1M = 3.00
+VOICE_TEXT_OUTPUT_PER_1M = 2.00
+VOICE_AUDIO_OUTPUT_PER_1M = 12.00
+VOICE_THOUGHTS_PER_1M = 2.00
+
+FLASH_LITE_INPUT_PER_1M = 0.10
+FLASH_LITE_OUTPUT_PER_1M = 0.40
+FLASH_INPUT_PER_1M = 0.30
+FLASH_OUTPUT_PER_1M = 2.50
+
+
+def estimate_voice_cost_usd(
+    *,
+    prompt_tokens: int,
+    response_tokens: int,
+    thoughts_tokens: int = 0,
+    prompt_text_tokens: int = 0,
+    prompt_audio_tokens: int = 0,
+    response_text_tokens: int = 0,
+    response_audio_tokens: int = 0,
+    audio_in_per_1m: float = VOICE_AUDIO_INPUT_PER_1M,
+    audio_out_per_1m: float = VOICE_AUDIO_OUTPUT_PER_1M,
+    text_in_per_1m: float = VOICE_TEXT_INPUT_PER_1M,
+    text_out_per_1m: float = VOICE_TEXT_OUTPUT_PER_1M,
+) -> float:
+    """Compute modality-split Gemini Live cost, falling back to audio rates for legacy rows."""
+    if prompt_text_tokens > 0 or prompt_audio_tokens > 0:
+        untracked_in = max(0, prompt_tokens - prompt_text_tokens - prompt_audio_tokens)
+        in_cost = (
+            (prompt_text_tokens / 1_000_000) * text_in_per_1m
+            + ((prompt_audio_tokens + untracked_in) / 1_000_000) * audio_in_per_1m
+        )
+    else:
+        in_cost = (max(0, prompt_tokens) / 1_000_000) * audio_in_per_1m
+
+    if response_text_tokens > 0 or response_audio_tokens > 0:
+        untracked_out = max(0, response_tokens - response_text_tokens - response_audio_tokens)
+        out_cost = (
+            (response_text_tokens / 1_000_000) * text_out_per_1m
+            + ((response_audio_tokens + untracked_out) / 1_000_000) * audio_out_per_1m
+            + (max(0, thoughts_tokens) / 1_000_000) * VOICE_THOUGHTS_PER_1M
+        )
+    else:
+        out_cost = (max(0, response_tokens + thoughts_tokens) / 1_000_000) * audio_out_per_1m
+    return in_cost + out_cost
+
+
+def estimate_non_voice_cost_usd(
+    model: str,
+    prompt_tokens: int,
+    response_tokens: int,
+    thoughts_tokens: int = 0,
+) -> float:
+    """Estimate USD cost for standard non-voice Gemini calls (extraction, MCQ, Coach)."""
+    low = (model or "").lower()
+    if "flash-lite" in low or "lite" in low:
+        in_rate, out_rate = FLASH_LITE_INPUT_PER_1M, FLASH_LITE_OUTPUT_PER_1M
+    else:
+        in_rate, out_rate = FLASH_INPUT_PER_1M, FLASH_OUTPUT_PER_1M
+    return (
+        (max(0, prompt_tokens) / 1_000_000) * in_rate
+        + (max(0, response_tokens + thoughts_tokens) / 1_000_000) * out_rate
+    )
 
 DEFAULT_APP_CONFIG: dict[str, object] = {
     "paywall_headline": "Study out loud, without the timer",
@@ -447,6 +514,10 @@ class BillingService:
         prompt_tokens: int = 0,
         response_tokens: int = 0,
         thoughts_tokens: int = 0,
+        prompt_text_tokens: int = 0,
+        prompt_audio_tokens: int = 0,
+        response_text_tokens: int = 0,
+        response_audio_tokens: int = 0,
         ended: bool = False,
         end_reason: str = "",
     ) -> None:
@@ -458,11 +529,54 @@ class BillingService:
             row.prompt_tokens = max(row.prompt_tokens, max(0, int(prompt_tokens)))
             row.response_tokens = max(row.response_tokens, max(0, int(response_tokens)))
             row.thoughts_tokens = max(row.thoughts_tokens, max(0, int(thoughts_tokens)))
+            row.prompt_text_tokens = max(row.prompt_text_tokens, max(0, int(prompt_text_tokens)))
+            row.prompt_audio_tokens = max(row.prompt_audio_tokens, max(0, int(prompt_audio_tokens)))
+            row.response_text_tokens = max(row.response_text_tokens, max(0, int(response_text_tokens)))
+            row.response_audio_tokens = max(row.response_audio_tokens, max(0, int(response_audio_tokens)))
             if ended:
                 row.ended_at = _utcnow()
             if end_reason:
                 row.end_reason = end_reason
             db.commit()
+
+    def log_llm_usage(
+        self,
+        *,
+        feature: str,
+        model: str,
+        prompt_tokens: int,
+        response_tokens: int,
+        thoughts_tokens: int = 0,
+        user_id: str | None = None,
+        deck_id: str = "",
+    ) -> None:
+        """Persist non-voice Gemini token usage (PDF/image extraction, MCQs, Coach reviews)."""
+        p_tok = max(0, int(prompt_tokens or 0))
+        r_tok = max(0, int(response_tokens or 0))
+        t_tok = max(0, int(thoughts_tokens or 0))
+        if p_tok == 0 and r_tok == 0 and t_tok == 0:
+            return
+        cost_usd = estimate_non_voice_cost_usd(model, p_tok, r_tok, t_tok)
+        micros = max(0, int(round(cost_usd * 1_000_000)))
+        try:
+            with self._session_factory() as db:
+                db.add(
+                    LlmUsageRow(
+                        id=uuid.uuid4().hex,
+                        user_id=user_id,
+                        deck_id=(deck_id or "")[:64],
+                        feature=(feature or "other")[:32],
+                        model=(model or "")[:120],
+                        prompt_tokens=p_tok,
+                        response_tokens=r_tok,
+                        thoughts_tokens=t_tok,
+                        est_cost_micros=micros,
+                        created_at=_utcnow(),
+                    )
+                )
+                db.commit()
+        except Exception as exc:
+            logger.debug("LLM usage telemetry skipped: %s", exc)
 
     # ---- Paywall funnel analytics ----
     def log_paywall_event(self, user_id: str, payload: PaywallEventIn) -> str:

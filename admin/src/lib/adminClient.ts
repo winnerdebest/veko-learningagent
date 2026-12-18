@@ -17,6 +17,14 @@ export interface AdminOverview {
     prompt_tokens_30d: number;
     response_tokens_30d: number;
     thoughts_tokens_30d: number;
+    prompt_text_tokens_30d?: number;
+    prompt_audio_tokens_30d?: number;
+    response_text_tokens_30d?: number;
+    response_audio_tokens_30d?: number;
+    voice_cost_30d_usd?: number;
+    non_voice_cost_30d_usd?: number;
+    total_ai_cost_30d_usd?: number;
+    gross_margin_pct?: number | null;
     unresolved_crashes?: number;
   };
   daily_series: {
@@ -168,6 +176,19 @@ export interface AdminUsageResponse {
     prompt_tokens: number;
     response_tokens: number;
     thoughts_tokens: number;
+    prompt_text_tokens?: number;
+    prompt_audio_tokens?: number;
+    response_text_tokens?: number;
+    response_audio_tokens?: number;
+    voice_cost_usd?: number;
+    non_voice_cost_usd?: number;
+    total_ai_cost_usd?: number;
+    cost_per_voice_min_usd?: number;
+    non_voice_calls?: number;
+    non_voice_by_feature?: Record<
+      string,
+      { calls: number; prompt_tokens: number; response_tokens: number; est_cost_usd: number }
+    >;
     prompt_tokens_per_min: number;
     response_tokens_per_min: number;
     end_reasons: Record<string, number>;
@@ -180,6 +201,7 @@ export interface AdminUsageResponse {
     sessions: number;
     prompt_tokens: number;
     response_tokens: number;
+    est_cost_usd?: number;
   }[];
   recent_sessions: {
     id: string;
@@ -192,6 +214,11 @@ export interface AdminUsageResponse {
     prompt_tokens: number;
     response_tokens: number;
     thoughts_tokens: number;
+    prompt_text_tokens?: number;
+    prompt_audio_tokens?: number;
+    response_text_tokens?: number;
+    response_audio_tokens?: number;
+    est_cost_usd?: number;
     started_at: string | null;
     end_reason: string;
   }[];

@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import hmac
 import json
 import logging
@@ -695,12 +696,29 @@ def _schedule_file_upload(
         )
 
 
+def _stream_existing_deck(deck: StudyDeck) -> StreamingResponse:
+    """Emit an immediate NDJSON completion event for a per-user SHA-256 deduplicated re-upload."""
+
+    async def generator():
+        yield json.dumps({"type": "done", "deck": deck.model_dump(mode="json")}) + "\n"
+
+    return StreamingResponse(
+        generator(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 def _stream_deck_extraction(
     extract_coro,
     *,
     user_id: str,
     file_bytes_fn,
     file_mime: str,
+    content_hash: str | None = None,
 ) -> StreamingResponse:
     """Stream NDJSON heartbeats every 2s so Android OkHttp's 10s readTimeout never trips."""
 
@@ -726,6 +744,7 @@ def _stream_deck_extraction(
                 file_mime=file_mime,
                 defer_storage_upload=True,
                 has_stored_file=bool(file_bytes_fn),
+                content_hash=content_hash,
             )
             if saved.file_key and file_bytes_fn:
                 asyncio.create_task(
@@ -795,31 +814,39 @@ async def upload_pdf(
         )
 
     mime = "application/pdf" if is_pdf else (img_mime or "image/jpeg")
+    content_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+    # Strictly per-user SHA-256 dedupe: re-uploading the same file returns existing deck at 0 LLM cost
+    existing = deck_store.find_by_content_hash(user_id, content_hash)
+    if existing is not None:
+        return _stream_existing_deck(existing) if stream else existing
 
     if stream:
         coro = (
-            build_study_deck_from_pdf(raw_bytes, filename)
+            build_study_deck_from_pdf(raw_bytes, filename, user_id=user_id)
             if is_pdf
-            else build_study_deck_from_image(raw_bytes, filename, mime)
+            else build_study_deck_from_image(raw_bytes, filename, mime, user_id=user_id)
         )
         return _stream_deck_extraction(
             coro,
             user_id=user_id,
             file_bytes_fn=raw_bytes,
             file_mime=mime,
+            content_hash=content_hash,
         )
 
     try:
         if is_pdf:
-            deck = await build_study_deck_from_pdf(raw_bytes, filename)
+            deck = await build_study_deck_from_pdf(raw_bytes, filename, user_id=user_id)
         else:
-            deck = await build_study_deck_from_image(raw_bytes, filename, mime)
+            deck = await build_study_deck_from_image(raw_bytes, filename, mime, user_id=user_id)
         saved = deck_store.save(
             deck,
             user_id=user_id,
             file_bytes=raw_bytes,
             file_mime=mime,
             defer_storage_upload=True,
+            content_hash=content_hash,
         )
         _schedule_file_upload(background_tasks, saved, raw_bytes, mime)
         return saved
@@ -886,17 +913,27 @@ async def upload_images(
 
     label = f"{len(images)}_note_pages.pdf" if len(images) > 1 else (files[0].filename or "note.jpg")
     out_mime = "application/pdf" if len(images) > 1 else images[0][1]
+    hasher = hashlib.sha256()
+    for data, _ in images:
+        hasher.update(len(data).to_bytes(8, "big"))
+        hasher.update(data)
+    content_hash = hasher.hexdigest()
+
+    existing = deck_store.find_by_content_hash(user_id, content_hash)
+    if existing is not None:
+        return _stream_existing_deck(existing) if stream else existing
 
     if stream:
         return _stream_deck_extraction(
-            build_study_deck_from_images(images, label=label),
+            build_study_deck_from_images(images, label=label, user_id=user_id),
             user_id=user_id,
             file_bytes_fn=(lambda: combine_images_to_pdf(images)) if len(images) > 1 else images[0][0],
             file_mime=out_mime,
+            content_hash=content_hash,
         )
 
     try:
-        deck = await build_study_deck_from_images(images, label=label)
+        deck = await build_study_deck_from_images(images, label=label, user_id=user_id)
         builder = (lambda: combine_images_to_pdf(images)) if len(images) > 1 else images[0][0]
         saved = deck_store.save(
             deck,
@@ -905,6 +942,7 @@ async def upload_images(
             file_mime=out_mime,
             defer_storage_upload=True,
             has_stored_file=True,
+            content_hash=content_hash,
         )
         _schedule_file_upload(background_tasks, saved, builder, out_mime)
         return saved
@@ -939,7 +977,10 @@ async def render_deck_page(
         return Response(
             content=raw_bytes,
             media_type=mime,
-            headers={"X-Content-Type-Options": "nosniff"},
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=86400",
+            },
         )
     if mime.startswith("image/"):
         raise HTTPException(status_code=400, detail="Unsupported image format.")
@@ -948,11 +989,14 @@ async def render_deck_page(
     try:
         if page_num < 1 or page_num > len(doc):
             raise HTTPException(status_code=404, detail=f"Page {page_num} out of range (1-{len(doc)}).")
-        pix = doc[page_num - 1].get_pixmap(dpi=150)
+        pix = doc[page_num - 1].get_pixmap(dpi=120)
         return Response(
             content=pix.tobytes("png"),
             media_type="image/png",
-            headers={"X-Content-Type-Options": "nosniff"},
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=86400",
+            },
         )
     finally:
         doc.close()

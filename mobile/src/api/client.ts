@@ -108,6 +108,8 @@ export interface DeckSummary {
   source_pages: number;
   section_count: number;
   question_count: number;
+  completion_pct?: number;
+  current_section?: number;
   created_at: string;
 }
 

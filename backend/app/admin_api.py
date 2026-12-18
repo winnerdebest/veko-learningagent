@@ -14,6 +14,7 @@ from app.rate_limit import rate_limiter
 from app.db import (
     CrashReportRow,
     DeckRow,
+    LlmUsageRow,
     PaywallEventRow,
     SessionLocal,
     SubscriptionEventRow,
@@ -21,7 +22,13 @@ from app.db import (
     UserSubscriptionRow,
     VoiceUsageRow,
 )
-from app.services.billing import DEFAULT_APP_CONFIG, _ENTITLED_STATUSES, _as_utc, billing_service
+from app.services.billing import (
+    DEFAULT_APP_CONFIG,
+    _ENTITLED_STATUSES,
+    _as_utc,
+    billing_service,
+    estimate_voice_cost_usd,
+)
 from app.store import user_store
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -219,15 +226,49 @@ async def admin_overview(
         prompt_tokens_30d = 0
         response_tokens_30d = 0
         thoughts_tokens_30d = 0
+        prompt_text_tokens_30d = 0
+        prompt_audio_tokens_30d = 0
+        response_text_tokens_30d = 0
+        response_audio_tokens_30d = 0
+        voice_cost_30d = 0.0
         for u in usage_30d:
             voice_sec_30d += u.seconds_used
             prompt_tokens_30d += u.prompt_tokens
             response_tokens_30d += u.response_tokens
             thoughts_tokens_30d += u.thoughts_tokens
+            prompt_text_tokens_30d += u.prompt_text_tokens
+            prompt_audio_tokens_30d += u.prompt_audio_tokens
+            response_text_tokens_30d += u.response_text_tokens
+            response_audio_tokens_30d += u.response_audio_tokens
+            voice_cost_30d += estimate_voice_cost_usd(
+                prompt_tokens=u.prompt_tokens,
+                response_tokens=u.response_tokens,
+                thoughts_tokens=u.thoughts_tokens,
+                prompt_text_tokens=u.prompt_text_tokens,
+                prompt_audio_tokens=u.prompt_audio_tokens,
+                response_text_tokens=u.response_text_tokens,
+                response_audio_tokens=u.response_audio_tokens,
+            )
             u_dt = _as_utc(u.started_at)
             if u_dt and u_dt >= since_7d:
                 voice_sec_7d += u.seconds_used
                 voice_sessions_7d += 1
+
+        llm_30d_micros = int(
+            db.scalar(
+                select(func.coalesce(func.sum(LlmUsageRow.est_cost_micros), 0)).where(
+                    LlmUsageRow.created_at >= since_30d
+                )
+            )
+            or 0
+        )
+        non_voice_cost_30d = llm_30d_micros / 1_000_000.0
+        total_ai_cost_30d = voice_cost_30d + non_voice_cost_30d
+        gross_margin_pct = (
+            round(((estimated_mrr - total_ai_cost_30d) / estimated_mrr) * 100.0, 1)
+            if estimated_mrr > 0
+            else None
+        )
 
         # Build daily trend series
         day_buckets: dict[str, dict[str, Any]] = {}
@@ -316,6 +357,14 @@ async def admin_overview(
             "prompt_tokens_30d": prompt_tokens_30d,
             "response_tokens_30d": response_tokens_30d,
             "thoughts_tokens_30d": thoughts_tokens_30d,
+            "prompt_text_tokens_30d": prompt_text_tokens_30d,
+            "prompt_audio_tokens_30d": prompt_audio_tokens_30d,
+            "response_text_tokens_30d": response_text_tokens_30d,
+            "response_audio_tokens_30d": response_audio_tokens_30d,
+            "voice_cost_30d_usd": round(voice_cost_30d, 4),
+            "non_voice_cost_30d_usd": round(non_voice_cost_30d, 4),
+            "total_ai_cost_30d_usd": round(total_ai_cost_30d, 4),
+            "gross_margin_pct": gross_margin_pct,
             "unresolved_crashes": unresolved_crashes,
         },
         "daily_series": list(day_buckets.values()),
@@ -774,23 +823,62 @@ async def admin_usage(
         total_prompt = 0
         total_response = 0
         total_thoughts = 0
+        total_prompt_text = 0
+        total_prompt_audio = 0
+        total_response_text = 0
+        total_response_audio = 0
+        total_voice_cost_usd = 0.0
         end_reasons: dict[str, int] = {}
-        user_totals: dict[str, dict[str, int]] = {}
+        user_totals: dict[str, dict[str, Any]] = {}
 
         for r in rows:
             total_seconds += r.seconds_used
             total_prompt += r.prompt_tokens
             total_response += r.response_tokens
             total_thoughts += r.thoughts_tokens
+            total_prompt_text += r.prompt_text_tokens
+            total_prompt_audio += r.prompt_audio_tokens
+            total_response_text += r.response_text_tokens
+            total_response_audio += r.response_audio_tokens
+            row_cost = estimate_voice_cost_usd(
+                prompt_tokens=r.prompt_tokens,
+                response_tokens=r.response_tokens,
+                thoughts_tokens=r.thoughts_tokens,
+                prompt_text_tokens=r.prompt_text_tokens,
+                prompt_audio_tokens=r.prompt_audio_tokens,
+                response_text_tokens=r.response_text_tokens,
+                response_audio_tokens=r.response_audio_tokens,
+            )
+            total_voice_cost_usd += row_cost
             er = r.end_reason or "unknown"
             end_reasons[er] = end_reasons.get(er, 0) + 1
             ut = user_totals.setdefault(
-                r.user_id, {"seconds": 0, "sessions": 0, "prompt_tokens": 0, "response_tokens": 0}
+                r.user_id,
+                {"seconds": 0, "sessions": 0, "prompt_tokens": 0, "response_tokens": 0, "est_cost_usd": 0.0},
             )
             ut["seconds"] += r.seconds_used
             ut["sessions"] += 1
             ut["prompt_tokens"] += r.prompt_tokens
             ut["response_tokens"] += r.response_tokens
+            ut["est_cost_usd"] += row_cost
+
+        llm_rows = db.scalars(
+            select(LlmUsageRow).where(LlmUsageRow.created_at >= since)
+        ).all()
+        non_voice_micros = 0
+        non_voice_by_feature: dict[str, dict[str, Any]] = {}
+        for lr in llm_rows:
+            non_voice_micros += lr.est_cost_micros
+            fb = non_voice_by_feature.setdefault(
+                lr.feature or "other",
+                {"calls": 0, "prompt_tokens": 0, "response_tokens": 0, "est_cost_usd": 0.0},
+            )
+            fb["calls"] += 1
+            fb["prompt_tokens"] += lr.prompt_tokens
+            fb["response_tokens"] += lr.response_tokens
+            fb["est_cost_usd"] = round(fb["est_cost_usd"] + lr.est_cost_micros / 1_000_000.0, 5)
+        total_non_voice_cost_usd = non_voice_micros / 1_000_000.0
+        total_ai_cost_usd = total_voice_cost_usd + total_non_voice_cost_usd
 
         top_uids = [
             uid for uid, _ in sorted(user_totals.items(), key=lambda kv: kv[1]["seconds"], reverse=True)[:15]
@@ -823,6 +911,16 @@ async def admin_usage(
             "prompt_tokens": total_prompt,
             "response_tokens": total_response,
             "thoughts_tokens": total_thoughts,
+            "prompt_text_tokens": total_prompt_text,
+            "prompt_audio_tokens": total_prompt_audio,
+            "response_text_tokens": total_response_text,
+            "response_audio_tokens": total_response_audio,
+            "voice_cost_usd": round(total_voice_cost_usd, 4),
+            "non_voice_cost_usd": round(total_non_voice_cost_usd, 4),
+            "total_ai_cost_usd": round(total_ai_cost_usd, 4),
+            "cost_per_voice_min_usd": round(total_voice_cost_usd / total_minutes, 4) if total_minutes > 0 else 0.0,
+            "non_voice_calls": len(llm_rows),
+            "non_voice_by_feature": non_voice_by_feature,
             "prompt_tokens_per_min": int(total_prompt / total_minutes) if total_minutes > 0 else 0,
             "response_tokens_per_min": int(total_response / total_minutes) if total_minutes > 0 else 0,
             "end_reasons": end_reasons,
@@ -836,6 +934,7 @@ async def admin_usage(
                 "sessions": user_totals[uid]["sessions"],
                 "prompt_tokens": user_totals[uid]["prompt_tokens"],
                 "response_tokens": user_totals[uid]["response_tokens"],
+                "est_cost_usd": round(float(user_totals[uid]["est_cost_usd"]), 4),
             }
             for uid in top_uids
         ],
@@ -851,6 +950,22 @@ async def admin_usage(
                 "prompt_tokens": r.prompt_tokens,
                 "response_tokens": r.response_tokens,
                 "thoughts_tokens": r.thoughts_tokens,
+                "prompt_text_tokens": r.prompt_text_tokens,
+                "prompt_audio_tokens": r.prompt_audio_tokens,
+                "response_text_tokens": r.response_text_tokens,
+                "response_audio_tokens": r.response_audio_tokens,
+                "est_cost_usd": round(
+                    estimate_voice_cost_usd(
+                        prompt_tokens=r.prompt_tokens,
+                        response_tokens=r.response_tokens,
+                        thoughts_tokens=r.thoughts_tokens,
+                        prompt_text_tokens=r.prompt_text_tokens,
+                        prompt_audio_tokens=r.prompt_audio_tokens,
+                        response_text_tokens=r.response_text_tokens,
+                        response_audio_tokens=r.response_audio_tokens,
+                    ),
+                    4,
+                ),
                 "started_at": _iso(r.started_at),
                 "end_reason": r.end_reason or "active",
             }

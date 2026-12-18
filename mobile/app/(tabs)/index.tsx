@@ -228,6 +228,24 @@ export default function LibraryScreen() {
     try {
       const list = await api.listDecks(token);
       setDecks(list);
+      // Backend embeds completion_pct directly in GET /api/decks (eliminates N+1 requests).
+      // Only fall back to per-deck progress fetches if talking to an older backend.
+      const hasEmbedded = list.every((d) => typeof d.completion_pct === 'number');
+      if (hasEmbedded) {
+        const nextMap: Record<string, DeckProgress> = {};
+        for (const d of list) {
+          nextMap[d.deck_id] = {
+            deck_id: d.deck_id,
+            current_section: d.current_section || 0,
+            total_sections: d.section_count || 0,
+            completion_pct: d.completion_pct || 0,
+            sections: [],
+            updated_at: d.created_at,
+          };
+        }
+        setProgressMap(nextMap);
+        return;
+      }
       const entries = await Promise.all(
         list.slice(0, 10).map(async (d) => {
           try {

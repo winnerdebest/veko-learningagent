@@ -50,7 +50,8 @@ export default function OverviewPage() {
 
   const kpis = data?.kpis;
   const estVoiceCost30d = kpis
-    ? estimateTokenCostUsd(kpis.prompt_tokens_30d, kpis.response_tokens_30d, kpis.thoughts_tokens_30d)
+    ? kpis.total_ai_cost_30d_usd ??
+      estimateTokenCostUsd(kpis.prompt_tokens_30d, kpis.response_tokens_30d, kpis.thoughts_tokens_30d)
     : 0;
   const estMargin30d = kpis ? kpis.revenue_30d_usd - estVoiceCost30d : 0;
   const proRatePct =

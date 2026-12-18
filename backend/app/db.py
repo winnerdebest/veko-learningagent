@@ -63,9 +63,10 @@ class DeckRow(Base):
     questions_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     source_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
 
-    # Cloudflare R2 object key + MIME type
+    # Cloudflare R2 object key + MIME type + per-user SHA-256 upload dedupe hash
     file_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     file_mime: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
@@ -161,6 +162,10 @@ class VoiceUsageRow(Base):
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     response_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     thoughts_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    prompt_text_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    prompt_audio_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    response_text_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    response_audio_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     end_reason: Mapped[str] = mapped_column(String(64), default="", nullable=False)
@@ -223,6 +228,40 @@ class CrashReportRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
 
 
+class LlmUsageRow(Base):
+    """Lightweight ledger for non-voice LLM calls (PDF/image extraction, MCQ generation, Coach reviews)."""
+
+    __tablename__ = "llm_usage_events"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    deck_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    feature: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    model: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    response_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    thoughts_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    est_cost_micros: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
+
+
+class McqCacheRow(Base):
+    """Persistent per-deck MCQ pool cache so re-studying a chapter after restarts costs zero tokens."""
+
+    __tablename__ = "mcq_cache"
+
+    cache_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    deck_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("decks.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    section_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    scope: Mapped[str] = mapped_column(String(32), default="section", nullable=False)
+    items_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
 def build_engine(database_url: str | None = None):
     url = database_url or settings.effective_database_url
     if url.startswith("sqlite"):
@@ -260,6 +299,29 @@ def init_db(target_engine=None) -> None:
             with eng.begin() as conn:
                 conn.execute(text("ALTER TABLE users ADD COLUMN apple_sub VARCHAR(128)"))
                 conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_apple_sub ON users (apple_sub)"))
+    except Exception:
+        pass
+    try:
+        deck_cols = {c["name"] for c in inspect(eng).get_columns("decks")}
+        if "content_hash" not in deck_cols:
+            with eng.begin() as conn:
+                conn.execute(text("ALTER TABLE decks ADD COLUMN content_hash VARCHAR(64)"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_decks_content_hash ON decks (content_hash)"))
+    except Exception:
+        pass
+    try:
+        vu_cols = {c["name"] for c in inspect(eng).get_columns("voice_usage_ledger")}
+        for col in (
+            "prompt_text_tokens",
+            "prompt_audio_tokens",
+            "response_text_tokens",
+            "response_audio_tokens",
+        ):
+            if col not in vu_cols:
+                with eng.begin() as conn:
+                    conn.execute(
+                        text(f"ALTER TABLE voice_usage_ledger ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+                    )
     except Exception:
         pass
 

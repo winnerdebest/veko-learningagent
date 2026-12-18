@@ -8,15 +8,16 @@ from google.genai import types
 
 from app.config import settings
 from app.models import StudyDeck, StudyDeckDraft, StudySection
+from app.services.billing import billing_service
 
 logger = logging.getLogger("veko.extract")
 
-MAX_PROMPT_CHARS = 180_000     # handles large 50-150 page PDFs comfortably in Gemini Flash
+MAX_PROMPT_CHARS = 90_000      # balanced page sampling keeps extraction tokens ~50% lower on long PDFs
 MAX_SOURCE_CHARS = 250_000     # full searchable text kept on disk for lookup_pdf_section
 MIN_TEXT_THRESHOLD = 120
-HEDGE_DELAY_SECONDS = 3.5      # hedge with next fast model after 3.5s instead of waiting 10s
+MODEL_TIMEOUT_SECONDS = 32.0   # sequential failover avoids double-billing concurrent hedge calls
 TOTAL_TIMEOUT_SECONDS = 75
-VISION_MAX_IMAGE_DIM = 1400    # crisp handwriting/formulas while cutting vision payload 5x-8x
+VISION_MAX_IMAGE_DIM = 1280    # crisp handwriting/formulas while minimizing vision token tiles
 VISION_JPEG_QUALITY = 75
 FAST_EXTRACTION_PRIORITY = (
     "gemini-3.1-flash-lite",
@@ -142,7 +143,7 @@ def extract_pdf_text(pdf_bytes: bytes) -> tuple[str, int]:
             page_text = (page.get_text("text") or "").strip()
             if not page_text:
                 continue
-            remaining = MAX_PROMPT_CHARS - total_chars
+            remaining = MAX_SOURCE_CHARS - total_chars
             if remaining <= 0:
                 break
             snippet = (f"\n--- Page {idx} ---\n" + page_text)[:remaining]
@@ -152,6 +153,69 @@ def extract_pdf_text(pdf_bytes: bytes) -> tuple[str, int]:
         return "".join(chunks).strip(), page_count
     finally:
         doc.close()
+
+
+def _sample_text_for_prompt(full_text: str, max_chars: int = MAX_PROMPT_CHARS) -> str:
+    """For very long textbooks, sample start, evenly-spaced middle, and end pages within max_chars."""
+    if len(full_text) <= max_chars:
+        return full_text
+    raw_pages = full_text.split("--- Page ")
+    pages = [f"--- Page {p.strip()}" for p in raw_pages if p.strip()]
+    if len(pages) <= 4:
+        return full_text[:max_chars]
+
+    # Reserve ~35% for opening pages, ~35% for evenly-spaced middle pages, ~30% for closing pages
+    head_budget = int(max_chars * 0.35)
+    mid_budget = int(max_chars * 0.35)
+    tail_budget = max_chars - head_budget - mid_budget
+
+    picked: list[str] = []
+    used_indices: set[int] = set()
+
+    acc = 0
+    for i, page in enumerate(pages):
+        if acc + len(page) > head_budget and picked:
+            break
+        picked.append(page[:head_budget - acc] if not picked else page)
+        used_indices.add(i)
+        acc += len(picked[-1])
+
+    tail_items: list[tuple[int, str]] = []
+    acc = 0
+    for i in range(len(pages) - 1, -1, -1):
+        if i in used_indices:
+            break
+        page = pages[i]
+        if acc + len(page) > tail_budget and tail_items:
+            break
+        chunk = page[:tail_budget - acc] if not tail_items else page
+        tail_items.append((i, chunk))
+        used_indices.add(i)
+        acc += len(chunk)
+    tail_items.reverse()
+
+    remaining_indices = [i for i in range(len(pages)) if i not in used_indices]
+    mid_items: list[str] = []
+    if remaining_indices and mid_budget > 500:
+        avg_len = max(400, sum(len(pages[i]) for i in remaining_indices) // len(remaining_indices))
+        target_count = max(1, min(len(remaining_indices), mid_budget // avg_len))
+        step = max(1, len(remaining_indices) // target_count)
+        acc = 0
+        for idx in remaining_indices[::step]:
+            page = pages[idx]
+            if acc + len(page) > mid_budget:
+                break
+            mid_items.append(page)
+            acc += len(page)
+
+    parts = [*picked]
+    if mid_items:
+        parts.append("[... evenly sampled middle pages ...]")
+        parts.extend(mid_items)
+    if tail_items:
+        parts.append("[... closing pages ...]")
+        parts.extend(chunk for _, chunk in tail_items)
+    return "\n\n".join(parts)[:max_chars]
 
 
 def _candidate_models() -> list[str]:
@@ -167,14 +231,21 @@ def _candidate_models() -> list[str]:
 
 def _thinking_config_for(model: str) -> types.ThinkingConfig | None:
     low = (model or "").lower()
-    if "flash-lite" in low:
+    if "flash-lite" in low or low.startswith("gemini-3") or low.startswith("gemini-4") or "hydrogen" in low:
         return types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
-    if "hydrogen" in low or low.startswith("gemini-4"):
-        return types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+    if low.startswith("gemini-2.5"):
+        return types.ThinkingConfig(thinking_budget=0)
     return None
 
 
-async def _try_model(client: genai.Client, model: str, contents: list[object]) -> tuple[str, StudyDeckDraft]:
+async def _try_model(
+    client: genai.Client,
+    model: str,
+    contents: list[object],
+    *,
+    feature: str = "extract_pdf",
+    user_id: str | None = None,
+) -> tuple[str, StudyDeckDraft]:
     cfg_kwargs: dict[str, object] = {
         "response_mime_type": "application/json",
         "response_schema": StudyDeckDraft,
@@ -189,54 +260,46 @@ async def _try_model(client: genai.Client, model: str, contents: list[object]) -
         contents=contents,
         config=types.GenerateContentConfig(**cfg_kwargs),
     )
+    usage = getattr(response, "usage_metadata", None)
+    if usage is not None:
+        billing_service.log_llm_usage(
+            feature=feature,
+            model=model,
+            prompt_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
+            response_tokens=int(getattr(usage, "candidates_token_count", 0) or getattr(usage, "response_token_count", 0) or 0),
+            thoughts_tokens=int(getattr(usage, "thoughts_token_count", 0) or 0),
+            user_id=user_id,
+        )
     if not response or not response.text:
         raise RuntimeError(f"{model} returned an empty response")
     return model, StudyDeckDraft.model_validate_json(response.text)
 
 
-async def _race_models(client: genai.Client, contents: list[object]) -> tuple[str, StudyDeckDraft]:
-    """Hedged requests: start the primary model, and if it is slow or fails, start the next one.
-    The first valid answer wins and everything else is cancelled."""
+async def _race_models(
+    client: genai.Client,
+    contents: list[object],
+    *,
+    feature: str = "extract_pdf",
+    user_id: str | None = None,
+) -> tuple[str, StudyDeckDraft]:
+    """Sequential model failover: never fires overlapping duplicate Gemini calls for the same PDF."""
     models = _candidate_models()
-    pending: set[asyncio.Task] = set()
     errors: list[str] = []
-    next_idx = 0
-
-    def launch_next() -> None:
-        nonlocal next_idx
-        if next_idx < len(models):
-            pending.add(asyncio.create_task(_try_model(client, models[next_idx], contents)))
-            next_idx += 1
-
-    launch_next()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TOTAL_TIMEOUT_SECONDS
 
-    try:
-        while pending:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
-            done, _ = await asyncio.wait(
-                pending,
-                timeout=min(HEDGE_DELAY_SECONDS, remaining),
-                return_when=asyncio.FIRST_COMPLETED,
+    for model in models:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        try:
+            return await asyncio.wait_for(
+                _try_model(client, model, contents, feature=feature, user_id=user_id),
+                timeout=min(MODEL_TIMEOUT_SECONDS, remaining),
             )
-            if not done:
-                launch_next()  # primary is slow: hedge with the next model
-                continue
-            for task in done:
-                pending.discard(task)
-                try:
-                    return task.result()
-                except Exception as exc:
-                    errors.append(str(exc)[:200])
-                    logger.warning("Extraction model failed: %s", exc)
-            if not pending:
-                launch_next()  # everything in flight failed: move on immediately
-    finally:
-        for task in pending:
-            task.cancel()
+        except Exception as exc:
+            errors.append(f"{model}: {str(exc)[:180]}")
+            logger.warning("Extraction model failed (%s): %s", model, exc)
 
     raise RuntimeError("All extraction models failed or timed out: " + " | ".join(errors or ["timeout"]))
 
@@ -284,7 +347,12 @@ def _build_local_fallback_sections(pdf_bytes: bytes, page_count: int) -> list[St
     return sections
 
 
-async def build_study_deck_from_pdf(pdf_bytes: bytes, filename: str) -> StudyDeck:
+async def build_study_deck_from_pdf(
+    pdf_bytes: bytes,
+    filename: str,
+    *,
+    user_id: str | None = None,
+) -> StudyDeck:
     """Parse PDF via PyMuPDF (multimodal fallback for scans) and build a StudyDeck."""
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
         raise RuntimeError(
@@ -297,9 +365,10 @@ async def build_study_deck_from_pdf(pdf_bytes: bytes, filename: str) -> StudyDec
     prompt = _build_extraction_prompt(page_count)
     if len(extracted_text) >= MIN_TEXT_THRESHOLD:
         extraction_mode = "text"
+        prompt_text = _sample_text_for_prompt(extracted_text, MAX_PROMPT_CHARS)
         contents: list[object] = [
             prompt,
-            f"Lecture material ({filename}, {page_count} pages):\n\n{extracted_text}",
+            f"Lecture material ({filename}, {page_count} pages):\n\n{prompt_text}",
         ]
     else:
         extraction_mode = "multimodal_pdf"
@@ -309,7 +378,9 @@ async def build_study_deck_from_pdf(pdf_bytes: bytes, filename: str) -> StudyDec
         ]
 
     try:
-        model_used, draft = await _race_models(client, contents)
+        model_used, draft = await _race_models(
+            client, contents, feature="extract_pdf", user_id=user_id
+        )
     except RuntimeError:
         if not extracted_text:
             raise
@@ -350,6 +421,8 @@ async def build_study_deck_from_image(
     image_bytes: bytes,
     filename: str,
     mime_type: str,
+    *,
+    user_id: str | None = None,
 ) -> StudyDeck:
     """Build a StudyDeck from a snapped photo of lecture slides, whiteboard, or handwritten notes."""
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
@@ -368,7 +441,9 @@ async def build_study_deck_from_image(
         types.Part.from_bytes(data=opt_bytes, mime_type=opt_mime),
     ]
 
-    model_used, draft = await _race_models(client, contents)
+    model_used, draft = await _race_models(
+        client, contents, feature="extract_image", user_id=user_id
+    )
 
     for idx, q in enumerate(draft.questions, start=1):
         if not q.id:
@@ -419,12 +494,14 @@ def combine_images_to_pdf(images: list[tuple[bytes, str]]) -> bytes:
 async def build_study_deck_from_images(
     images: list[tuple[bytes, str]],
     label: str = "notes_photos.pdf",
+    *,
+    user_id: str | None = None,
 ) -> StudyDeck:
     """Build a single StudyDeck from multiple snapped photos of notes or lecture slides."""
     if not images:
         raise ValueError("Please provide at least one image.")
     if len(images) == 1:
-        return await build_study_deck_from_image(images[0][0], label, images[0][1])
+        return await build_study_deck_from_image(images[0][0], label, images[0][1], user_id=user_id)
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
         raise RuntimeError(
             "GEMINI_API_KEY is not configured. Copy backend/.env.example to backend/.env and add your key."
@@ -445,7 +522,9 @@ async def build_study_deck_from_images(
         contents.append(f"--- Photo Page {idx} ---")
         contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
 
-    model_used, draft = await _race_models(client, contents)
+    model_used, draft = await _race_models(
+        client, contents, feature="extract_image", user_id=user_id
+    )
 
     for idx, q in enumerate(draft.questions, start=1):
         if not q.id:

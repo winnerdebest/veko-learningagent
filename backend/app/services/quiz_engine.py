@@ -1,5 +1,7 @@
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
 import logging
 import random
 import re
@@ -11,7 +13,9 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from app.config import settings
+from app.db import DeckRow, McqCacheRow, SessionLocal
 from app.models import QuizAttemptLog, StudyDeck
+from app.services.billing import billing_service
 
 logger = logging.getLogger("veko.quiz")
 
@@ -218,6 +222,85 @@ def _section_keyword_set(deck: StudyDeck, section_index: int) -> set[str]:
 
 def _normalize_dedup_key(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _mcq_thinking_config(model: str) -> types.ThinkingConfig | None:
+    low = (model or "").lower()
+    if "flash-lite" in low or low.startswith("gemini-3") or low.startswith("gemini-4") or "hydrogen" in low:
+        return types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
+    if low.startswith("gemini-2.5"):
+        return types.ThinkingConfig(thinking_budget=0)
+    return None
+
+
+def _mcq_db_key(deck_id: str, section_index: int, scope: str) -> str:
+    return f"{deck_id}:{section_index}:{scope}"[:128]
+
+
+def _load_db_mcq_pool(deck_id: str, section_index: int, scope: str) -> list[MCQItem] | None:
+    try:
+        cache_key = _mcq_db_key(deck_id, section_index, scope)
+        with SessionLocal() as db:
+            row = db.get(McqCacheRow, cache_key)
+            if row is None:
+                return None
+            raw = json.loads(row.items_json or "[]")
+            items = [
+                MCQItem(
+                    question_id=str(it["question_id"]),
+                    section_index=int(it["section_index"]),
+                    question=str(it["question"]),
+                    options=list(it["options"]),
+                    correct_index=int(it["correct_index"]),
+                    explanation=str(it["explanation"]),
+                )
+                for it in raw
+                if isinstance(it, dict) and it.get("question") and it.get("options")
+            ]
+            return items or None
+    except Exception:
+        return None
+
+
+def _save_db_mcq_pool(deck_id: str, section_index: int, scope: str, items: list[MCQItem]) -> None:
+    if not deck_id or not items:
+        return
+    try:
+        cache_key = _mcq_db_key(deck_id, section_index, scope)
+        payload = json.dumps(
+            [
+                {
+                    "question_id": it.question_id,
+                    "section_index": it.section_index,
+                    "question": it.question,
+                    "options": it.options,
+                    "correct_index": it.correct_index,
+                    "explanation": it.explanation,
+                }
+                for it in items
+            ]
+        )
+        with SessionLocal() as db:
+            if db.get(DeckRow, deck_id) is None:
+                return
+            row = db.get(McqCacheRow, cache_key)
+            if row is None:
+                db.add(
+                    McqCacheRow(
+                        cache_key=cache_key,
+                        deck_id=deck_id,
+                        section_index=section_index,
+                        scope=scope[:32],
+                        items_json=payload,
+                        updated_at=datetime.now(timezone.utc),
+                    )
+                )
+            else:
+                row.items_json = payload
+                row.updated_at = datetime.now(timezone.utc)
+            db.commit()
+    except Exception as exc:
+        logger.debug("MCQ DB cache save skipped: %s", exc)
 
 
 def _mcq_model_chain() -> list[str]:
@@ -528,15 +611,34 @@ STUDENT MATERIAL (FACT-CHECK REFERENCE):
 
     for model_name in models_to_try:
         try:
+            cfg_kwargs: dict[str, object] = {
+                "response_mime_type": "application/json",
+                "response_schema": _RawMCQBatch,
+                "temperature": 0.35,
+            }
+            t_cfg = _mcq_thinking_config(model_name)
+            if t_cfg is not None:
+                cfg_kwargs["thinking_config"] = t_cfg
             resp = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=_RawMCQBatch,
-                    temperature=0.35,
-                ),
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
+            usage = getattr(resp, "usage_metadata", None)
+            if usage is not None:
+                billing_service.log_llm_usage(
+                    feature="mcq",
+                    model=model_name,
+                    prompt_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
+                    response_tokens=int(
+                        getattr(usage, "candidates_token_count", 0)
+                        or getattr(usage, "response_token_count", 0)
+                        or 0
+                    ),
+                    thoughts_tokens=int(getattr(usage, "thoughts_token_count", 0) or 0),
+                    user_id=deck.user_id or None,
+                    deck_id=deck.deck_id,
+                )
             parsed = _RawMCQBatch.model_validate_json(resp.text or "{}")
             validated: list[MCQItem] = []
             seen_q: set[str] = set(avoid_keys)
@@ -647,6 +749,16 @@ async def get_or_generate_mcqs(
         if len(fresh_cached) >= min(2, count):
             return _reshuffle_clone(fresh_cached[:count], section_index, scope)
 
+    # Check persistent Postgres MCQ cache across restarts / return visits
+    db_cached = await asyncio.to_thread(_load_db_mcq_pool, key[0], key[1], key[2])
+    if db_cached:
+        _MCQ_POOL_CACHE[key] = (now, db_cached)
+        fresh_db = [
+            it for it in db_cached if _normalize_dedup_key(it.question) not in avoid_keys
+        ]
+        if len(fresh_db) >= min(2, count):
+            return _reshuffle_clone(fresh_db[:count], section_index, scope)
+
     in_flight = _PREFETCH_TASKS.get(key)
     if in_flight and not in_flight.done() and not avoid_keys:
         try:
@@ -661,6 +773,7 @@ async def get_or_generate_mcqs(
     )
     if items and not avoid_list:
         _MCQ_POOL_CACHE[key] = (time.monotonic(), items)
+        await asyncio.to_thread(_save_db_mcq_pool, key[0], key[1], key[2], items)
     return _reshuffle_clone(items[:count], section_index, scope)
 
 
@@ -676,10 +789,15 @@ def prefetch_section_mcqs(deck: StudyDeck, section_index: int) -> None:
 
     async def _run() -> list[MCQItem]:
         try:
+            db_cached = await asyncio.to_thread(_load_db_mcq_pool, key[0], key[1], key[2])
+            if db_cached:
+                _MCQ_POOL_CACHE[key] = (time.monotonic(), db_cached)
+                return db_cached
             count = compute_section_round_size(deck, section_index)
             items = await asyncio.to_thread(_generate_mcqs_sync, deck, section_index, count, "section")
             if items:
                 _MCQ_POOL_CACHE[key] = (time.monotonic(), items)
+                await asyncio.to_thread(_save_db_mcq_pool, key[0], key[1], key[2], items)
             return items
         except Exception:
             return []

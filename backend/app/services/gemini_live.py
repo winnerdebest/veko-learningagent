@@ -66,6 +66,28 @@ def _parse_typed_quiz_choice(text: str) -> int | None:
     return OPTION_LETTERS.index(m.group(1).upper())
 
 
+LAZY_QUIZ_PREFETCH_DELAY_SEC = 35.0
+
+
+def _split_modality_tokens(details: object) -> tuple[int, int]:
+    """Split Gemini ModalityTokenCount list into (text_tokens, audio_tokens)."""
+    if not details:
+        return 0, 0
+    text_toks = 0
+    audio_toks = 0
+    for item in details:  # type: ignore[union-attr]
+        count = int(getattr(item, "token_count", 0) or 0)
+        if count <= 0:
+            continue
+        mod = getattr(item, "modality", None)
+        mod_str = str(getattr(mod, "value", mod) or "").upper()
+        if "AUDIO" in mod_str:
+            audio_toks += count
+        else:
+            text_toks += count
+    return text_toks, audio_toks
+
+
 def compute_verdict(answered: int, readiness_pct: int) -> str:
     if answered == 0:
         return "Warming Up"
@@ -422,6 +444,31 @@ async def run_voice_quiz_session(
     total_prompt_tokens = 0
     total_response_tokens = 0
     total_thoughts_tokens = 0
+    total_prompt_text_tokens = 0
+    total_prompt_audio_tokens = 0
+    total_response_text_tokens = 0
+    total_response_audio_tokens = 0
+    lazy_prefetch_task: list[asyncio.Task | None] = [None]
+
+    def _cancel_lazy_prefetch() -> None:
+        t = lazy_prefetch_task[0]
+        if t and not t.done():
+            t.cancel()
+        lazy_prefetch_task[0] = None
+
+    def _schedule_lazy_prefetch(sec_idx: int) -> None:
+        """Delay MCQ prefetch so skipped chapters or quick drop-offs waste zero LLM calls."""
+        _cancel_lazy_prefetch()
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(LAZY_QUIZ_PREFETCH_DELAY_SEC)
+                if not client_closed.is_set() and active_section_idx == sec_idx:
+                    prefetch_section_mcqs(deck, sec_idx)
+            except asyncio.CancelledError:
+                pass
+
+        lazy_prefetch_task[0] = asyncio.create_task(_delayed())
     quota_ending = False
     quota_bye_sent = False
     quota_bye_audio_seen = False
@@ -503,7 +550,7 @@ async def run_voice_quiz_session(
             section_started_at = now
             section_veko_teaching_chars = 0
             section_veko_teaching_turns = 0
-            prefetch_section_mcqs(deck, new_sec)
+            _schedule_lazy_prefetch(new_sec)
             _schedule_bg_section_review(prev_sec)
         if mark_completed_sec and mark_completed_sec != active_section_idx:
             _schedule_bg_section_review(mark_completed_sec)
@@ -537,7 +584,8 @@ async def run_voice_quiz_session(
             output_audio_transcription=types.AudioTranscriptionConfig(),
             tools=[RECORD_ANSWER_TOOL],
             context_window_compression=types.ContextWindowCompressionConfig(
-                sliding_window=types.SlidingWindow(),
+                trigger_tokens=16_000,
+                sliding_window=types.SlidingWindow(target_tokens=8_000),
             ),
             session_resumption=types.SessionResumptionConfig(handle=handle),
             realtime_input_config=types.RealtimeInputConfig(
@@ -549,11 +597,14 @@ async def run_voice_quiz_session(
                 )
             ),
         )
-        # Gemini 4 Live supports minimal thinking for noticeably faster Time-to-First-Audio
-        if model_name.startswith("gemini-4"):
+        # Keep hidden reasoning minimal/off on Live voice to cut latency and $12/1M thought burn
+        low_model = (model_name or "").lower()
+        if low_model.startswith("gemini-4") or low_model.startswith("gemini-3"):
             kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_level=types.ThinkingLevel.MINIMAL
             )
+        elif low_model.startswith("gemini-2.5"):
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         return types.LiveConnectConfig(**kwargs)
 
     client_closed = asyncio.Event()
@@ -936,6 +987,7 @@ async def run_voice_quiz_session(
                         and not tool_in_flight
                         and mic_unlocked
                         and tap_shield_clear
+                        and idle_stage < 3
                         and not quota_ending
                         and not ai_ending
                     ):
@@ -1375,6 +1427,10 @@ async def run_voice_quiz_session(
                         prompt_tokens=total_prompt_tokens,
                         response_tokens=total_response_tokens,
                         thoughts_tokens=total_thoughts_tokens,
+                        prompt_text_tokens=total_prompt_text_tokens,
+                        prompt_audio_tokens=total_prompt_audio_tokens,
+                        response_text_tokens=total_response_text_tokens,
+                        response_audio_tokens=total_response_audio_tokens,
                     )
                 if quota_ending or ai_ending:
                     continue
@@ -1533,8 +1589,8 @@ async def run_voice_quiz_session(
                         )
                         if not client_closed.is_set():
                             await send_text_turn(first_prompt)
-                        # Warm MCQ pool AFTER opening greeting is kicked off so startup stays snappy
-                        prefetch_section_mcqs(deck, active_section_idx)
+                        # Delay MCQ prefetch so quick drop-offs / skipped sections waste zero LLM calls
+                        _schedule_lazy_prefetch(active_section_idx)
                         logger.info(
                             "Voice ready: db=%.2fs gemini_connect=%.2fs total=%.2fs model=%s prompt_chars=%d",
                             t_db_done - t_session_init,
@@ -1563,6 +1619,16 @@ async def run_voice_quiz_session(
                                 total_prompt_tokens += int(getattr(usage, "prompt_token_count", 0) or 0)
                                 total_response_tokens += int(getattr(usage, "response_token_count", 0) or 0)
                                 total_thoughts_tokens += int(getattr(usage, "thoughts_token_count", 0) or 0)
+                                p_txt, p_aud = _split_modality_tokens(
+                                    getattr(usage, "prompt_tokens_details", None)
+                                )
+                                r_txt, r_aud = _split_modality_tokens(
+                                    getattr(usage, "response_tokens_details", None)
+                                )
+                                total_prompt_text_tokens += p_txt
+                                total_prompt_audio_tokens += p_aud
+                                total_response_text_tokens += r_txt
+                                total_response_audio_tokens += r_aud
 
                             tool_call = getattr(response, "tool_call", None)
                             if tool_call and getattr(tool_call, "function_calls", None):
@@ -2276,6 +2342,7 @@ async def run_voice_quiz_session(
 
         cancel_idle_timer()
         cancel_quiz_advance_watchdog()
+        _cancel_lazy_prefetch()
         qt = quota_close_task[0]
         if qt and not qt.done():
             qt.cancel()
@@ -2306,6 +2373,10 @@ async def run_voice_quiz_session(
                 prompt_tokens=total_prompt_tokens,
                 response_tokens=total_response_tokens,
                 thoughts_tokens=total_thoughts_tokens,
+                prompt_text_tokens=total_prompt_text_tokens,
+                prompt_audio_tokens=total_prompt_audio_tokens,
+                response_text_tokens=total_response_text_tokens,
+                response_audio_tokens=total_response_audio_tokens,
                 ended=True,
                 end_reason=final_end_reason,
             )

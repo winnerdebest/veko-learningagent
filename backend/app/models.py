@@ -106,6 +106,8 @@ class DeckSummary(BaseModel):
     source_pages: int
     section_count: int = 0
     question_count: int
+    completion_pct: int = 0
+    current_section: int = 0
     created_at: datetime
 
 

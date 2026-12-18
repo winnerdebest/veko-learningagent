@@ -1526,6 +1526,208 @@ def test_in_call_chat_text_turn_and_quiz_grading(monkeypatch) -> None:
     asyncio.run(_run())
 
 
+def test_cost_optimization_per_user_dedupe_and_security(monkeypatch) -> None:
+    import uuid
+    import pymupdf
+    from app import main as app_main
+    from app.models import StudyDeck, StudySection
+    from app.rate_limit import rate_limiter
+    from app.store import deck_store
+
+    rate_limiter.reset()
+
+    # Build a tiny real 1-page PDF in memory
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Mitochondria generate ATP via oxidative phosphorylation.")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    extract_calls: list[str] = []
+
+    async def fake_build_pdf(raw: bytes, filename: str, *, user_id: str | None = None) -> StudyDeck:
+        extract_calls.append(user_id or "")
+        return StudyDeck(
+            deck_id=f"dedup-{uuid.uuid4().hex[:8]}",
+            filename=filename,
+            source_pages=1,
+            title="Mitochondria Notes",
+            summary=["ATP synthesis"],
+            sections=[StudySection(title="ATP", explanation="ATP generation.", page_start=1, page_end=1)],
+            source_text="Mitochondria generate ATP.",
+        )
+
+    monkeypatch.setattr(app_main, "build_study_deck_from_pdf", fake_build_pdf)
+    mem_files: dict[str, bytes] = {}
+    monkeypatch.setattr(deck_store._storage, "upload_bytes", lambda k, b, content_type="": mem_files.__setitem__(k, b))
+    monkeypatch.setattr(deck_store._storage, "download_bytes", lambda k: mem_files.get(k))
+    monkeypatch.setattr(deck_store._storage, "delete_object", lambda k: mem_files.pop(k, None))
+
+    user_a = client.post("/api/auth/guest").json()
+    user_b = client.post("/api/auth/guest").json()
+    headers_a = {"Authorization": f"Bearer {user_a['token']}"}
+    headers_b = {"Authorization": f"Bearer {user_b['token']}"}
+
+    # 1. User A uploads -> runs extraction once
+    r1 = client.post(
+        "/api/upload-pdf",
+        files={"file": ("bio.pdf", pdf_bytes, "application/pdf")},
+        headers=headers_a,
+    )
+    assert r1.status_code == 200
+    deck_a1 = r1.json()["deck_id"]
+    assert len(extract_calls) == 1
+
+    # 2. User A re-uploads exact same PDF -> deduped at 0 LLM cost!
+    r2 = client.post(
+        "/api/upload-pdf",
+        files={"file": ("bio_copy.pdf", pdf_bytes, "application/pdf")},
+        headers=headers_a,
+    )
+    assert r2.status_code == 200
+    assert r2.json()["deck_id"] == deck_a1
+    assert len(extract_calls) == 1
+
+    # 3. SECURITY: User B uploading exact same PDF must NEVER receive User A's deck!
+    r3 = client.post(
+        "/api/upload-pdf",
+        files={"file": ("bio.pdf", pdf_bytes, "application/pdf")},
+        headers=headers_b,
+    )
+    assert r3.status_code == 200
+    deck_b1 = r3.json()["deck_id"]
+    assert deck_b1 != deck_a1
+    assert len(extract_calls) == 2
+
+    # 4. SECURITY: Slide PNG endpoint sets private Cache-Control (never public) + nosniff
+    # Persist file synchronously so render_deck_page can serve it in test
+    deck_obj = deck_store.get(deck_a1, user_id=user_a["user"]["id"])
+    assert deck_obj is not None
+    deck_store.save(deck_obj, user_id=user_a["user"]["id"], file_bytes=pdf_bytes, file_mime="application/pdf")
+    r_png = client.get(f"/api/decks/{deck_a1}/pages/1.png", headers=headers_a)
+    assert r_png.status_code == 200
+    assert r_png.headers.get("cache-control") == "private, max-age=86400"
+    assert r_png.headers.get("x-content-type-options") == "nosniff"
+    # Cross-user slide access remains strictly blocked
+    assert client.get(f"/api/decks/{deck_a1}/pages/1.png", headers=headers_b).status_code == 404
+
+    # 5. Embedded completion_pct in GET /api/decks eliminates N+1 progress calls
+    deck_store.update_progress(deck_obj, current_section_index=1, mark_section_index=1, mark_status="mastered")
+    r_list = client.get("/api/decks", headers=headers_a)
+    assert r_list.status_code == 200
+    item = next(d for d in r_list.json() if d["deck_id"] == deck_a1)
+    assert item["completion_pct"] == 100
+    assert item["current_section"] == 1
+
+    deck_store.delete(deck_a1, user_id=user_a["user"]["id"])
+    deck_store.delete(deck_b1, user_id=user_b["user"]["id"])
+
+
+def test_cost_optimization_modality_telemetry_sampling_and_mcq_cache(monkeypatch) -> None:
+    import types as pytypes
+    import uuid
+    from app.config import settings
+    from app.db import LlmUsageRow, McqCacheRow, SessionLocal
+    from app.models import StudyDeck, StudySection
+    from app.rate_limit import rate_limiter
+    from app.services.billing import billing_service, estimate_voice_cost_usd
+    from app.services.gemini_live import _split_modality_tokens
+    from app.services.pdf_extractor import _sample_text_for_prompt
+    from app.services.quiz_engine import MCQItem, _load_db_mcq_pool, _save_db_mcq_pool
+    from app.store import deck_store, user_store
+
+    rate_limiter.reset()
+
+    # 1. Balanced long-PDF sampling keeps opening, middle, and closing pages under budget
+    long_pdf = "\n\n".join(f"--- Page {i} ---\n" + ("Content " * 120) for i in range(1, 80))
+    sampled = _sample_text_for_prompt(long_pdf, max_chars=12_000)
+    assert len(sampled) <= 12_000
+    assert "--- Page 1 ---" in sampled
+    assert "--- Page 79 ---" in sampled
+
+    # 2. Modality token split & accurate cost math
+    p_txt, p_aud = _split_modality_tokens(
+        [
+            pytypes.SimpleNamespace(modality="TEXT", token_count=100_000),
+            pytypes.SimpleNamespace(modality="AUDIO", token_count=50_000),
+        ]
+    )
+    assert (p_txt, p_aud) == (100_000, 50_000)
+    split_cost = estimate_voice_cost_usd(
+        prompt_tokens=150_000,
+        response_tokens=40_000,
+        prompt_text_tokens=100_000,
+        prompt_audio_tokens=50_000,
+        response_text_tokens=10_000,
+        response_audio_tokens=30_000,
+    )
+    flat_cost = estimate_voice_cost_usd(prompt_tokens=150_000, response_tokens=40_000)
+    assert round(split_cost, 4) == round(0.05 + 0.15 + 0.02 + 0.36, 4)
+    assert split_cost < flat_cost
+
+    # 3. Non-voice LLM usage telemetry + Postgres MCQ cache + full wipe on user delete
+    guest = client.post("/api/auth/guest").json()
+    uid = guest["user"]["id"]
+    did = f"opt-{uuid.uuid4().hex[:8]}"
+    deck = StudyDeck(
+        deck_id=did,
+        user_id=uid,
+        filename="notes.pdf",
+        source_pages=1,
+        title="Opt Deck",
+        summary=["s"],
+        sections=[StudySection(title="S1", explanation="Exp")],
+    )
+    deck_store.save(deck, user_id=uid)
+
+    billing_service.log_llm_usage(
+        feature="extract_pdf",
+        model="gemini-3.1-flash-lite",
+        prompt_tokens=50_000,
+        response_tokens=2_000,
+        user_id=uid,
+        deck_id=did,
+    )
+    _save_db_mcq_pool(
+        did,
+        1,
+        "section",
+        [
+            MCQItem(
+                question_id="q1",
+                section_index=1,
+                question="What is X?",
+                options=["A1", "B1", "C1", "D1"],
+                correct_index=2,
+                explanation="Because C1.",
+            )
+        ],
+    )
+    loaded = _load_db_mcq_pool(did, 1, "section")
+    assert loaded is not None and len(loaded) == 1 and loaded[0].correct_index == 2
+
+    # Admin /usage reports non-voice breakdown & modality cost fields cleanly
+    monkeypatch.setattr(settings, "admin_email", "boss@veko.app")
+    monkeypatch.setattr(settings, "admin_password", "super-secret-admin-pw")
+    admin_tok = client.post(
+        "/api/admin/login",
+        json={"email": "boss@veko.app", "password": "super-secret-admin-pw"},
+    ).json()["token"]
+    u_res = client.get("/api/admin/usage?days=30", headers={"Authorization": f"Bearer {admin_tok}"})
+    assert u_res.status_code == 200
+    summary = u_res.json()["summary"]
+    assert "voice_cost_usd" in summary
+    assert "non_voice_cost_usd" in summary
+    assert "extract_pdf" in summary["non_voice_by_feature"]
+
+    # Deleting user wipes both LlmUsageRow and McqCacheRow cleanly (zero orphan data)
+    assert user_store.delete_user(uid) is True
+    with SessionLocal() as db:
+        assert db.query(LlmUsageRow).filter(LlmUsageRow.user_id == uid).count() == 0
+        assert db.query(McqCacheRow).filter(McqCacheRow.deck_id == did).count() == 0
+
+
+
 
 
 

@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.models import QuizAttemptLog, SectionSessionReport, StudyDeck, TranscriptTurn
+from app.services.billing import billing_service
 from app.store import section_session_store
 
 logger = logging.getLogger("veko")
@@ -139,15 +140,39 @@ SESSION TRANSCRIPT FOR SECTION {section_index}:
     models_to_try = list(dict.fromkeys(m for m in models_to_try if m))[:6]
 
     def _call(model_name: str) -> _CoachSummaryPayload:
+        low = (model_name or "").lower()
+        cfg_kwargs: dict[str, object] = {
+            "response_mime_type": "application/json",
+            "response_schema": _CoachSummaryPayload,
+            "temperature": 0.35,
+        }
+        if "flash-lite" in low or low.startswith("gemini-3") or low.startswith("gemini-4") or "hydrogen" in low:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.MINIMAL
+            )
+        elif low.startswith("gemini-2.5"):
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
         resp = client.models.generate_content(
             model=model_name,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=_CoachSummaryPayload,
-                temperature=0.35,
-            ),
+            config=types.GenerateContentConfig(**cfg_kwargs),
         )
+        usage = getattr(resp, "usage_metadata", None)
+        if usage is not None:
+            billing_service.log_llm_usage(
+                feature="coach",
+                model=model_name,
+                prompt_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
+                response_tokens=int(
+                    getattr(usage, "candidates_token_count", 0)
+                    or getattr(usage, "response_token_count", 0)
+                    or 0
+                ),
+                thoughts_tokens=int(getattr(usage, "thoughts_token_count", 0) or 0),
+                user_id=deck.user_id or None,
+                deck_id=deck.deck_id,
+            )
         raw = resp.text or "{}"
         return _CoachSummaryPayload.model_validate_json(raw)
 

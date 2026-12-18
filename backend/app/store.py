@@ -13,6 +13,8 @@ from app.db import (
     CrashReportRow,
     DeckProgressRow,
     DeckRow,
+    LlmUsageRow,
+    McqCacheRow,
     PaywallEventRow,
     SectionSessionRow,
     SessionLocal,
@@ -311,12 +313,16 @@ class UserStore:
                 return False
             decks = db.scalars(select(DeckRow).where(DeckRow.user_id == user_id)).all()
             file_keys = [d.file_key for d in decks if d.file_key]
+            deck_ids = [d.id for d in decks]
 
+            if deck_ids:
+                db.execute(delete(McqCacheRow).where(McqCacheRow.deck_id.in_(deck_ids)))
             db.execute(delete(UserPushTokenRow).where(UserPushTokenRow.user_id == user_id))
             db.execute(delete(SectionSessionRow).where(SectionSessionRow.user_id == user_id))
             db.execute(delete(DeckProgressRow).where(DeckProgressRow.user_id == user_id))
             db.execute(delete(DeckRow).where(DeckRow.user_id == user_id))
             db.execute(delete(VoiceUsageRow).where(VoiceUsageRow.user_id == user_id))
+            db.execute(delete(LlmUsageRow).where(LlmUsageRow.user_id == user_id))
             db.execute(delete(UserSubscriptionRow).where(UserSubscriptionRow.user_id == user_id))
             db.execute(delete(PaywallEventRow).where(PaywallEventRow.user_id == user_id))
             db.execute(delete(SubscriptionEventRow).where(SubscriptionEventRow.user_id == user_id))
@@ -374,6 +380,7 @@ class DeckStore:
         file_mime: str | None = None,
         defer_storage_upload: bool = False,
         has_stored_file: bool = False,
+        content_hash: str | None = None,
     ) -> StudyDeck:
         owner_id = user_id or deck.user_id or DEFAULT_DEV_USER_ID
         raw_bytes = file_bytes if file_bytes is not None else pdf_bytes
@@ -411,10 +418,27 @@ class DeckStore:
                 row.file_key = file_key
             if mime:
                 row.file_mime = mime
+            if content_hash:
+                row.content_hash = content_hash[:64]
             row.created_at = deck.created_at
             db.commit()
             db.refresh(row)
             return _row_to_deck(row)
+
+    def find_by_content_hash(self, user_id: str, content_hash: str) -> StudyDeck | None:
+        """Strictly per-user SHA-256 upload lookup so re-uploads cost 0 tokens without cross-user leakage."""
+        clean_uid = (user_id or "").strip()
+        clean_hash = (content_hash or "").strip()[:64]
+        if not clean_uid or not clean_hash:
+            return None
+        with self._session_factory() as db:
+            row = db.scalar(
+                select(DeckRow)
+                .where(DeckRow.user_id == clean_uid, DeckRow.content_hash == clean_hash)
+                .order_by(DeckRow.created_at.desc())
+                .limit(1)
+            )
+            return _row_to_deck(row) if row is not None else None
 
     def get(self, deck_id: str, user_id: str | None = None) -> StudyDeck | None:
         with self._session_factory() as db:
@@ -445,6 +469,13 @@ class DeckStore:
             if user_id:
                 stmt = stmt.where(DeckRow.user_id == user_id)
             rows = db.scalars(stmt).all()
+            deck_ids = [r.id for r in rows]
+            prog_map: dict[str, DeckProgressRow] = {}
+            if deck_ids:
+                for p in db.scalars(
+                    select(DeckProgressRow).where(DeckProgressRow.deck_id.in_(deck_ids))
+                ).all():
+                    prog_map[p.deck_id] = p
             return [
                 DeckSummary(
                     deck_id=r.id,
@@ -453,6 +484,8 @@ class DeckStore:
                     source_pages=r.source_pages,
                     section_count=len(json.loads(r.sections_json or "[]")),
                     question_count=len(json.loads(r.questions_json or "[]")),
+                    completion_pct=int(prog_map[r.id].completion_pct) if r.id in prog_map else 0,
+                    current_section=int(prog_map[r.id].current_section) if r.id in prog_map else 0,
                     created_at=r.created_at,
                 )
                 for r in rows
@@ -485,7 +518,8 @@ class DeckStore:
             if user_id and row.user_id != user_id:
                 return False
             file_key = row.file_key
-            # Remove progress explicitly for SQLite setups where FK cascade may not be enabled
+            # Remove progress & cached MCQs explicitly for SQLite setups where FK cascade may not be enabled
+            db.execute(delete(McqCacheRow).where(McqCacheRow.deck_id == deck_id))
             prog = db.scalar(select(DeckProgressRow).where(DeckProgressRow.deck_id == deck_id))
             if prog is not None:
                 db.delete(prog)

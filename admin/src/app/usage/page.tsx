@@ -48,11 +48,30 @@ export default function UsagePage() {
 
   const inPer1M = Math.max(0, parseFloat(inputRate) || 0);
   const outPer1M = Math.max(0, parseFloat(outputRate) || 0);
+  const usingDefaultRates = Math.abs(inPer1M - 3.0) < 0.001 && Math.abs(outPer1M - 12.0) < 0.001;
   const s = data?.summary;
-  const totalCost = s
-    ? estimateTokenCostUsd(s.prompt_tokens, s.response_tokens, s.thoughts_tokens, inPer1M, outPer1M)
+  const hasModalitySplit = Boolean(
+    s &&
+      ((s.prompt_text_tokens || 0) > 0 ||
+        (s.prompt_audio_tokens || 0) > 0 ||
+        (s.response_text_tokens || 0) > 0 ||
+        (s.response_audio_tokens || 0) > 0)
+  );
+  const voiceCost = s
+    ? usingDefaultRates && typeof s.voice_cost_usd === "number"
+      ? s.voice_cost_usd
+      : estimateTokenCostUsd(s.prompt_tokens, s.response_tokens, s.thoughts_tokens, inPer1M, outPer1M)
     : 0;
-  const costPerMin = s && s.total_minutes > 0 ? totalCost / s.total_minutes : 0;
+  const nonVoiceCost = s?.non_voice_cost_usd ?? 0;
+  const totalCost = voiceCost + nonVoiceCost;
+  const costPerMin = s && s.total_minutes > 0 ? voiceCost / s.total_minutes : 0;
+  const nonVoiceEntries = Object.entries(s?.non_voice_by_feature || {});
+  const featureLabels: Record<string, string> = {
+    extract_pdf: "PDF Extraction",
+    extract_image: "Photo / Slide Vision",
+    mcq: "MCQ Quizzes",
+    coach: "Coach Reviews",
+  };
 
   return (
     <AdminShell
@@ -100,9 +119,15 @@ export default function UsagePage() {
       {/* Editable Gemini Rate Bar */}
       <div className="card p-4 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <div className="text-xs font-semibold">Gemini Live Cost Calculator</div>
+          <div className="text-xs font-semibold">
+            {hasModalitySplit && usingDefaultRates
+              ? "Gemini Cost Calculator (Modality-Split Active)"
+              : "Gemini Live Cost Calculator"}
+          </div>
           <div className="text-xs" style={{ color: "var(--ink-tertiary)" }}>
-            Adjust per-1M token rates to recalculate live voice cost per minute instantly.
+            {hasModalitySplit && usingDefaultRates
+              ? "Pricing text tokens ($0.50/$2) and audio tokens ($3/$12) separately plus Flash-Lite calls."
+              : "Adjust per-1M audio token rates to recalculate live voice cost per minute instantly."}
           </div>
         </div>
         <div className="flex items-center gap-3">
@@ -142,7 +167,11 @@ export default function UsagePage() {
           loading={loading && !s}
           label="Est. Cost / Voice Min"
           value={s ? formatMoney(costPerMin) : "-"}
-          sub={s ? `Total est. ${formatMoney(totalCost)}` : undefined}
+          sub={
+            s
+              ? `Voice ${formatMoney(voiceCost)} · Non-voice ${formatMoney(nonVoiceCost)} · Total ${formatMoney(totalCost)}`
+              : undefined
+          }
         />
         <KpiCard
           loading={loading && !s}
@@ -244,6 +273,44 @@ export default function UsagePage() {
         </div>
       </div>
 
+      {/* Non-Voice LLM Breakdown (PDF/Image Extraction, MCQs, Coach Reviews) */}
+      {nonVoiceEntries.length > 0 ? (
+        <div className="card p-5 mb-6">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h2 className="font-display text-base font-bold tracking-tight">
+                Non-Voice AI Spend ({days}d)
+              </h2>
+              <p className="text-xs" style={{ color: "var(--ink-tertiary)" }}>
+                {s?.non_voice_calls ?? 0} calls across extraction, MCQ quizzes, and Coach reviews.
+              </p>
+            </div>
+            <span className="font-mono-code text-sm font-bold tabular-nums">
+              {formatMoney(nonVoiceCost)}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {nonVoiceEntries.map(([feat, stats]) => (
+              <div
+                key={feat}
+                className="rounded-xl p-3 border"
+                style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
+              >
+                <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--ink-tertiary)" }}>
+                  {featureLabels[feat] || feat}
+                </div>
+                <div className="font-mono-code text-base font-bold mt-1 tabular-nums">
+                  {formatMoney(stats.est_cost_usd)}
+                </div>
+                <div className="text-[11px] mt-0.5 tabular-nums" style={{ color: "var(--ink-secondary)" }}>
+                  {stats.calls} call{stats.calls === 1 ? "" : "s"} · {((stats.prompt_tokens + stats.response_tokens) / 1000).toFixed(1)}k tok
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
       {/* Recent Sessions */}
       <h2 className="font-display text-base font-bold tracking-tight mb-3">
         Recent Voice Sessions
@@ -270,13 +337,16 @@ export default function UsagePage() {
             </thead>
             <tbody>
               {data.recent_sessions.map((sess) => {
-                const sessCost = estimateTokenCostUsd(
-                  sess.prompt_tokens,
-                  sess.response_tokens,
-                  sess.thoughts_tokens,
-                  inPer1M,
-                  outPer1M
-                );
+                const sessCost =
+                  usingDefaultRates && typeof sess.est_cost_usd === "number"
+                    ? sess.est_cost_usd
+                    : estimateTokenCostUsd(
+                        sess.prompt_tokens,
+                        sess.response_tokens,
+                        sess.thoughts_tokens,
+                        inPer1M,
+                        outPer1M
+                      );
                 return (
                   <tr
                     key={sess.id}
