@@ -61,6 +61,7 @@ from app.services.pdf_extractor import (
     build_study_deck_from_images,
     build_study_deck_from_pdf,
     combine_images_to_pdf,
+    enrich_deck_sections_in_background,
 )
 from app.services.session_coach import generate_section_coach_report, summarize_and_save_section_once
 from app.store import deck_store, profile_store, section_session_store, user_store
@@ -695,6 +696,23 @@ def _schedule_file_upload(
         )
 
 
+_BG_ENRICH_TASKS: set[asyncio.Task] = set()
+
+
+def _schedule_deck_enrichment(saved_deck: StudyDeck, user_id: str) -> None:
+    """Kick off quiet Phase-2 bit-by-bit chapter enrichment for large progressive PDFs."""
+    if saved_deck.extraction_mode != "progressive_text" or len(saved_deck.sections) < 2:
+        return
+    try:
+        task = asyncio.create_task(
+            enrich_deck_sections_in_background(saved_deck, user_id, deck_store)
+        )
+        _BG_ENRICH_TASKS.add(task)
+        task.add_done_callback(_BG_ENRICH_TASKS.discard)
+    except RuntimeError:
+        pass
+
+
 def _stream_deck_extraction(
     extract_coro,
     *,
@@ -719,7 +737,8 @@ def _stream_deck_extraction(
 
             deck = task.result()
             yield json.dumps({"type": "progress", "stage": "saving", "pct": 92}) + "\n"
-            saved = deck_store.save(
+            saved = await asyncio.to_thread(
+                deck_store.save,
                 deck,
                 user_id=user_id,
                 file_bytes=None if callable(file_bytes_fn) else file_bytes_fn,
@@ -736,6 +755,7 @@ def _stream_deck_extraction(
                         file_mime,
                     )
                 )
+            _schedule_deck_enrichment(saved, user_id)
             yield json.dumps({"type": "done", "deck": saved.model_dump(mode="json")}) + "\n"
         except Exception as exc:
             logger.exception("Streaming deck extraction failed: %s", exc)
@@ -814,7 +834,8 @@ async def upload_pdf(
             deck = await build_study_deck_from_pdf(raw_bytes, filename)
         else:
             deck = await build_study_deck_from_image(raw_bytes, filename, mime)
-        saved = deck_store.save(
+        saved = await asyncio.to_thread(
+            deck_store.save,
             deck,
             user_id=user_id,
             file_bytes=raw_bytes,
@@ -822,6 +843,7 @@ async def upload_pdf(
             defer_storage_upload=True,
         )
         _schedule_file_upload(background_tasks, saved, raw_bytes, mime)
+        _schedule_deck_enrichment(saved, user_id)
         return saved
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

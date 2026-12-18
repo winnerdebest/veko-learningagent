@@ -477,6 +477,44 @@ class DeckStore:
             db.refresh(row)
             return _row_to_deck(row)
 
+    def update_enriched_sections(
+        self,
+        deck_id: str,
+        user_id: str,
+        updates: dict[int, tuple[str, list[str]]],
+    ) -> int:
+        """Atomically enrich explanation & key_points on existing sections without altering order, titles, or progress."""
+        if not deck_id or not user_id or not updates:
+            return 0
+        with self._session_factory() as db:
+            row = db.get(DeckRow, deck_id)
+            if row is None or row.user_id != user_id:
+                return 0
+            try:
+                sections = json.loads(row.sections_json or "[]")
+            except Exception:
+                return 0
+            if not isinstance(sections, list):
+                return 0
+            changed = 0
+            for sec_idx, (expl, kps) in updates.items():
+                if not isinstance(sec_idx, int) or sec_idx < 1 or sec_idx > len(sections):
+                    continue
+                item = sections[sec_idx - 1]
+                if not isinstance(item, dict):
+                    continue
+                clean_expl = (expl or "").strip()
+                if clean_expl:
+                    item["explanation"] = clean_expl
+                clean_kps = [str(k).strip() for k in (kps or []) if str(k).strip()][:5]
+                if clean_kps:
+                    item["key_points"] = clean_kps
+                changed += 1
+            if changed:
+                row.sections_json = json.dumps(sections)
+                db.commit()
+            return changed
+
     def delete(self, deck_id: str, user_id: str | None = None) -> bool:
         with self._session_factory() as db:
             row = db.get(DeckRow, deck_id)

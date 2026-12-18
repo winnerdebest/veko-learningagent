@@ -1274,6 +1274,124 @@ def test_admin_delete_user_wipes_all_data(monkeypatch) -> None:
     assert client.post("/api/auth/login", json={"email": email, "password": "TestUserPass123!"}).status_code == 401
 
 
+def test_progressive_pdf_extraction_and_background_enrichment(monkeypatch) -> None:
+    import asyncio
+    import types as pytypes
+    import uuid
+    import pymupdf
+
+    from app.config import settings
+    from app.models import StudyDeckDraft, StudySection
+    from app.services import pdf_extractor as pe
+    from app.store import deck_store
+
+    # Build a synthetic multi-page PDF with real TOC and > 30k chars of wrapped text
+    doc = pymupdf.open()
+    for p in range(1, 36):
+        page = doc.new_page()
+        body = f"Chapter {(p - 1) // 5 + 1} Page {p} content. " + ("Python functions loops lists dicts classes. " * 32)
+        page.insert_textbox(pymupdf.Rect(36, 36, 560, 800), body, fontsize=9)
+    doc.set_toc([
+        [1, "Chapter 1: Basics", 1],
+        [1, "Chapter 2: Control Flow", 6],
+        [1, "Chapter 3: Functions", 11],
+        [1, "Chapter 4: Data Structures", 16],
+        [1, "Chapter 5: Classes", 21],
+    ])
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    extracted, page_count, toc = pe.extract_pdf_text_and_toc(pdf_bytes)
+    assert page_count == 35
+    assert len(toc) == 5
+    assert len(extracted) > pe.FAST_OUTLINE_THRESHOLD_CHARS
+
+    digest = pe._build_fast_outline_digest(extracted, page_count, toc)
+    assert len(digest) <= pe.FAST_OUTLINE_MAX_CHARS
+    assert "PDF TABLE OF CONTENTS" in digest
+    assert "--- Page 1 ---" in digest
+    assert "--- Page 35 ---" in digest
+
+    # Phase 1: build_study_deck_from_pdf must send the compact digest, NOT the full raw text
+    seen_prompt_lens: list[int] = []
+
+    async def fake_race(client_obj, contents):
+        seen_prompt_lens.append(sum(len(c) for c in contents if isinstance(c, str)))
+        return (
+            "gemini-3.1-flash-lite",
+            StudyDeckDraft(
+                title="Python Textbook",
+                summary=["Covers Python fundamentals."],
+                sections=[
+                    StudySection(title="Basics", explanation="Full Part 1.", key_points=["Vars"], page_start=1, page_end=5),
+                    StudySection(title="Control Flow", explanation="Brief Part 2.", key_points=["If"], page_start=6, page_end=10),
+                    StudySection(title="Functions", explanation="Brief Part 3.", key_points=["Def"], page_start=11, page_end=15),
+                ],
+            ),
+        )
+
+    monkeypatch.setattr(settings, "gemini_api_key", "test-key-12345")
+    monkeypatch.setattr(pe, "_race_models", fake_race)
+
+    deck = asyncio.run(pe.build_study_deck_from_pdf(pdf_bytes, "python_book.pdf"))
+    assert deck.extraction_mode == "progressive_text"
+    assert deck.source_pages == 35
+    assert len(deck.source_text) > pe.FAST_OUTLINE_THRESHOLD_CHARS
+    assert seen_prompt_lens and seen_prompt_lens[0] < len(extracted)
+
+    # Phase 2: quiet background enrichment updates Parts 2..N cleanly & honors strict user ownership
+    guest = client.post("/api/auth/guest").json()
+    other = client.post("/api/auth/guest").json()
+    uid = guest["user"]["id"]
+    other_uid = other["user"]["id"]
+    saved = deck_store.save(deck, user_id=uid)
+
+    # Wrong user must never be able to modify sections
+    assert deck_store.update_enriched_sections(saved.deck_id, other_uid, {2: ("Hacked", ["No"])}) == 0
+
+    class FakeModels:
+        async def generate_content(self, **kwargs):
+            payload = pe._SectionEnrichmentBatch(
+                sections=[
+                    pe._EnrichedSectionItem(
+                        section_index=2,
+                        explanation="Deep enriched explanation of Control Flow grounded in pages 6-10.",
+                        key_points=["If/elif/else branching", "For and while loops"],
+                    ),
+                    pe._EnrichedSectionItem(
+                        section_index=3,
+                        explanation="Deep enriched explanation of Functions grounded in pages 11-15.",
+                        key_points=["def syntax and parameters", "Return values and scope"],
+                    ),
+                ]
+            )
+            return pytypes.SimpleNamespace(text=payload.model_dump_json())
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.aio = pytypes.SimpleNamespace(models=FakeModels())
+
+    monkeypatch.setattr(pe.genai, "Client", FakeClient)
+
+    try:
+        updated = asyncio.run(pe.enrich_deck_sections_in_background(saved, uid, deck_store))
+        assert updated == 2
+        refreshed = deck_store.get(saved.deck_id, user_id=uid)
+        assert refreshed is not None
+        assert len(refreshed.sections) == 3
+        # Titles, order, and page bounds preserved intact
+        assert [s.title for s in refreshed.sections] == ["Basics", "Control Flow", "Functions"]
+        assert refreshed.sections[0].explanation == "Full Part 1."
+        assert "Deep enriched explanation of Control Flow" in refreshed.sections[1].explanation
+        assert "For and while loops" in refreshed.sections[1].key_points
+        assert refreshed.sections[1].page_start == 6 and refreshed.sections[1].page_end == 10
+    finally:
+        deck_store.delete(saved.deck_id, user_id=uid)
+        # Deleted deck safely no-ops
+        assert deck_store.update_enriched_sections(saved.deck_id, uid, {2: ("Late", ["No"])}) == 0
+
+
+
 
 
 

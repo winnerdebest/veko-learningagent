@@ -1,28 +1,45 @@
 import asyncio
 import logging
+import re
+import time
 import uuid
 
 import pymupdf
 from google import genai
 from google.genai import types
+from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.models import StudyDeck, StudyDeckDraft, StudySection
 
 logger = logging.getLogger("veko.extract")
 
-MAX_PROMPT_CHARS = 180_000     # handles large 50-150 page PDFs comfortably in Gemini Flash
-MAX_SOURCE_CHARS = 250_000     # full searchable text kept on disk for lookup_pdf_section
+MAX_PROMPT_CHARS = 180_000          # backwards-compatible constant
+FAST_OUTLINE_THRESHOLD_CHARS = 28_000  # PDFs above ~20-25 pages use instant outline + background chunk fill
+FAST_OUTLINE_MAX_CHARS = 24_000     # ~6k input tokens -> 2-4s Gemini outline instead of 11-25s on 122k chars
+ENRICH_BATCH_SIZE = 3               # enrich 3 chapters per tiny background call
+ENRICH_BATCH_MAX_CHARS = 12_000     # keeps background chunk calls small, fast, and 503-resistant
+MAX_SOURCE_CHARS = 250_000          # full searchable text kept on disk/DB for lookup_pdf_section
 MIN_TEXT_THRESHOLD = 120
-HEDGE_DELAY_SECONDS = 3.5      # hedge with next fast model after 3.5s instead of waiting 10s
+HEDGE_DELAY_SECONDS = 6.0           # 24k outline finishes in ~2-4s on primary; hedge only if primary truly stalls
 TOTAL_TIMEOUT_SECONDS = 75
-VISION_MAX_IMAGE_DIM = 1400    # crisp handwriting/formulas while cutting vision payload 5x-8x
+VISION_MAX_IMAGE_DIM = 1400         # crisp handwriting/formulas while cutting vision payload 5x-8x
 VISION_JPEG_QUALITY = 75
 FAST_EXTRACTION_PRIORITY = (
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
 )
+
+
+class _EnrichedSectionItem(BaseModel):
+    section_index: int = Field(..., description="1-based index of the chapter being enriched.")
+    explanation: str = Field(..., description="2 to 4 clear, friendly sentences grounded in that chapter's actual pages.")
+    key_points: list[str] = Field(default_factory=list, description="2 to 4 exam-worthy key points from those pages.")
+
+
+class _SectionEnrichmentBatch(BaseModel):
+    sections: list[_EnrichedSectionItem] = Field(default_factory=list)
 
 
 def optimize_image_for_vision(
@@ -124,8 +141,8 @@ Stay faithful to the material. Be concise; do not pad.
 EXTRACTION_PROMPT = _build_extraction_prompt(10)
 
 
-def extract_pdf_text(pdf_bytes: bytes) -> tuple[str, int]:
-    """Extract selectable text and page count from a PDF using PyMuPDF."""
+def extract_pdf_text_and_toc(pdf_bytes: bytes) -> tuple[str, int, list[tuple[int, str, int]]]:
+    """Extract full selectable text, page count, and PDF Table of Contents in a single PyMuPDF pass."""
     try:
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     except Exception as exc:
@@ -136,22 +153,141 @@ def extract_pdf_text(pdf_bytes: bytes) -> tuple[str, int]:
         if page_count == 0:
             raise ValueError("The uploaded PDF has 0 pages.")
 
+        toc_entries: list[tuple[int, str, int]] = []
+        try:
+            for item in doc.get_toc():
+                if len(item) >= 3:
+                    lvl, title, pno = int(item[0]), str(item[1] or "").strip(), int(item[2])
+                    if lvl <= 2 and title and 1 <= pno <= page_count:
+                        toc_entries.append((lvl, title[:120], pno))
+        except Exception:
+            pass
+
         chunks: list[str] = []
         total_chars = 0
         for idx, page in enumerate(doc, start=1):
             page_text = (page.get_text("text") or "").strip()
             if not page_text:
                 continue
-            remaining = MAX_PROMPT_CHARS - total_chars
+            remaining = MAX_SOURCE_CHARS - total_chars
             if remaining <= 0:
                 break
             snippet = (f"\n--- Page {idx} ---\n" + page_text)[:remaining]
             chunks.append(snippet)
             total_chars += len(snippet)
 
-        return "".join(chunks).strip(), page_count
+        return "".join(chunks).strip(), page_count, toc_entries
     finally:
         doc.close()
+
+
+def extract_pdf_text(pdf_bytes: bytes) -> tuple[str, int]:
+    """Extract selectable text and page count from a PDF using PyMuPDF."""
+    text_out, page_count, _ = extract_pdf_text_and_toc(pdf_bytes)
+    return text_out, page_count
+
+
+def _parse_page_map(full_text: str) -> list[tuple[int, str]]:
+    """Split `--- Page N ---` formatted source_text into ordered (page_num, page_text) tuples."""
+    pages: list[tuple[int, str]] = []
+    for chunk in full_text.split("--- Page "):
+        stripped = chunk.strip()
+        if not stripped:
+            continue
+        m = re.match(r"^(\d+)\s*---\s*(.*)$", stripped, re.DOTALL)
+        if m:
+            pages.append((int(m.group(1)), m.group(2).strip()))
+    return pages
+
+
+def _build_fast_outline_digest(
+    full_text: str,
+    page_count: int,
+    toc_entries: list[tuple[int, str, int]],
+    max_chars: int = FAST_OUTLINE_MAX_CHARS,
+) -> str:
+    """Build a compact ~24k-char digest (TOC + full opening pages + sampled glimpses) for 2-4s Phase-1 outlines."""
+    if len(full_text) <= max_chars:
+        return full_text
+
+    parts: list[str] = []
+    used = 0
+
+    # 1. Include embedded PDF Table of Contents when present (gives exact 1-based chapter boundaries)
+    if len(toc_entries) >= 3:
+        toc_lines = ["PDF TABLE OF CONTENTS (exact 1-based PDF page numbers):"]
+        for lvl, title, pno in toc_entries[:80]:
+            indent = "  " if lvl > 1 else ""
+            toc_lines.append(f"{indent}- {title} (Page {pno})")
+        toc_block = "\n".join(toc_lines)[:4_000]
+        parts.append(toc_block)
+        used += len(toc_block)
+
+    pages = _parse_page_map(full_text)
+    if not pages:
+        return full_text[:max_chars]
+
+    # 2. Keep opening pages in full (~11k chars) so Part 1 is rich and immediately ready to study
+    open_budget = min(11_000, max(4_000, (max_chars - used) // 2))
+    open_chunks: list[str] = []
+    open_acc = 0
+    last_open_idx = -1
+    for i, (pno, body) in enumerate(pages):
+        entry = f"--- Page {pno} ---\n{body}"
+        if open_acc + len(entry) > open_budget and open_chunks:
+            break
+        open_chunks.append(entry[: max(500, open_budget - open_acc)])
+        open_acc += len(open_chunks[-1])
+        last_open_idx = i
+    if open_chunks:
+        parts.append("OPENING PAGES (full text for Part 1):\n" + "\n\n".join(open_chunks))
+        used += open_acc + 40
+
+    # 3. Evenly sample short glimpses across the rest of the PDF so every chapter has real context
+    rest = pages[last_open_idx + 1 :]
+    rem_budget = max_chars - used - 120
+    if rest and rem_budget > 800:
+        max_samples = min(len(rest), max(8, rem_budget // 520))
+        step = max(1, len(rest) // max_samples)
+        sampled_indices = list(range(0, len(rest), step))
+        if (len(rest) - 1) not in sampled_indices:
+            sampled_indices.append(len(rest) - 1)
+        per_page_cap = max(180, min(600, (rem_budget // max(1, len(sampled_indices))) - 32))
+        glimpses: list[str] = []
+        acc = 0
+        for idx in sampled_indices:
+            pno, body = rest[idx]
+            snippet = f"--- Page {pno} ---\n{body[:per_page_cap].strip()}"
+            if acc + len(snippet) > rem_budget:
+                break
+            glimpses.append(snippet)
+            acc += len(snippet) + 2
+        if glimpses:
+            parts.append(
+                f"SAMPLED GLIMPSES ACROSS REMAINING PAGES (through page {page_count}):\n"
+                + "\n\n".join(glimpses)
+            )
+
+    return "\n\n".join(parts)[:max_chars]
+
+
+def _extract_pages_excerpt(pages: list[tuple[int, str]], p_start: int, p_end: int, max_chars: int) -> str:
+    """Slice exact `--- Page N ---` text for a chapter range within max_chars."""
+    if not pages:
+        return ""
+    if p_start <= 0:
+        return ""
+    hi = max(p_start, p_end or p_start)
+    matched = [f"--- Page {pno} ---\n{body}" for pno, body in pages if p_start <= pno <= hi]
+    if not matched:
+        return ""
+    joined = "\n\n".join(matched)
+    if len(joined) <= max_chars:
+        return joined
+    # Keep start + end of the chapter slice so conclusions aren't lost
+    head = int(max_chars * 0.65)
+    tail = max_chars - head - 30
+    return joined[:head] + "\n[...]\n" + joined[-tail:]
 
 
 def _candidate_models() -> list[str]:
@@ -205,9 +341,13 @@ async def _race_models(client: genai.Client, contents: list[object]) -> tuple[st
     def launch_next() -> None:
         nonlocal next_idx
         if next_idx < len(models):
-            pending.add(asyncio.create_task(_try_model(client, models[next_idx], contents)))
+            model_name = models[next_idx]
+            task = asyncio.create_task(_try_model(client, model_name, contents))
+            task_models[task] = model_name
+            pending.add(task)
             next_idx += 1
 
+    task_models: dict[asyncio.Task, str] = {}
     launch_next()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TOTAL_TIMEOUT_SECONDS
@@ -227,11 +367,12 @@ async def _race_models(client: genai.Client, contents: list[object]) -> tuple[st
                 continue
             for task in done:
                 pending.discard(task)
+                m_name = task_models.pop(task, "unknown")
                 try:
                     return task.result()
                 except Exception as exc:
-                    errors.append(str(exc)[:200])
-                    logger.warning("Extraction model failed: %s", exc)
+                    errors.append(f"{m_name}: {str(exc)[:180]}")
+                    logger.warning("Extraction model failed (%s): %s", m_name, exc)
             if not pending:
                 launch_next()  # everything in flight failed: move on immediately
     finally:
@@ -285,22 +426,36 @@ def _build_local_fallback_sections(pdf_bytes: bytes, page_count: int) -> list[St
 
 
 async def build_study_deck_from_pdf(pdf_bytes: bytes, filename: str) -> StudyDeck:
-    """Parse PDF via PyMuPDF (multimodal fallback for scans) and build a StudyDeck."""
+    """Parse PDF off the event loop and build a StudyDeck (fast progressive outline for large PDFs)."""
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("your_"):
         raise RuntimeError(
             "GEMINI_API_KEY is not configured. Copy backend/.env.example to backend/.env and add your key."
         )
 
-    extracted_text, page_count = extract_pdf_text(pdf_bytes)
+    t0 = time.monotonic()
+    extracted_text, page_count, toc_entries = await asyncio.to_thread(extract_pdf_text_and_toc, pdf_bytes)
+    t_parse = time.monotonic() - t0
     client = genai.Client(api_key=settings.gemini_api_key)
 
     prompt = _build_extraction_prompt(page_count)
+    prompt_chars = 0
     if len(extracted_text) >= MIN_TEXT_THRESHOLD:
-        extraction_mode = "text"
-        contents: list[object] = [
-            prompt,
-            f"Lecture material ({filename}, {page_count} pages):\n\n{extracted_text}",
-        ]
+        if len(extracted_text) > FAST_OUTLINE_THRESHOLD_CHARS:
+            extraction_mode = "progressive_text"
+            digest = _build_fast_outline_digest(extracted_text, page_count, toc_entries)
+            prompt_chars = len(digest)
+            contents: list[object] = [
+                prompt
+                + "\nNOTE: For this large book, you are given the Table of Contents, full opening pages (make Part 1 rich and thorough), and sampled glimpses across the rest of the book. Build accurate chapter titles, exact 1-based page_start/page_end ranges covering the whole book, and clear explanations.",
+                f"Lecture material ({filename}, {page_count} pages):\n\n{digest}",
+            ]
+        else:
+            extraction_mode = "text"
+            prompt_chars = len(extracted_text)
+            contents = [
+                prompt,
+                f"Lecture material ({filename}, {page_count} pages):\n\n{extracted_text}",
+            ]
     else:
         extraction_mode = "multimodal_pdf"
         contents = [
@@ -308,6 +463,7 @@ async def build_study_deck_from_pdf(pdf_bytes: bytes, filename: str) -> StudyDec
             types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
         ]
 
+    t_ai_start = time.monotonic()
     try:
         model_used, draft = await _race_models(client, contents)
     except RuntimeError:
@@ -319,8 +475,9 @@ async def build_study_deck_from_pdf(pdf_bytes: bytes, filename: str) -> StudyDec
         draft = StudyDeckDraft(
             title=filename.rsplit(".", 1)[0],
             summary=["Gemini extraction models were temporarily busy (503), so Veko built the outline directly from your PDF."],
-            sections=_build_local_fallback_sections(pdf_bytes, page_count),
+            sections=await asyncio.to_thread(_build_local_fallback_sections, pdf_bytes, page_count),
         )
+    t_ai = time.monotonic() - t_ai_start
 
     for idx, q in enumerate(draft.questions, start=1):
         if not q.id:
@@ -335,6 +492,19 @@ async def build_study_deck_from_pdf(pdf_bytes: bytes, filename: str) -> StudyDec
         elif sec.page_start and sec.page_end < sec.page_start:
             sec.page_end = sec.page_start
 
+    logger.info(
+        "PDF extracted: file=%s pages=%d mode=%s model=%s sections=%d parse=%.2fs ai=%.2fs prompt_chars=%d/%d",
+        filename,
+        page_count,
+        extraction_mode,
+        model_used,
+        len(draft.sections),
+        t_parse,
+        t_ai,
+        prompt_chars,
+        len(extracted_text),
+    )
+
     return StudyDeck(
         deck_id=uuid.uuid4().hex[:10],
         filename=filename,
@@ -344,6 +514,129 @@ async def build_study_deck_from_pdf(pdf_bytes: bytes, filename: str) -> StudyDec
         source_text=extracted_text[:MAX_SOURCE_CHARS],
         **draft.model_dump(),
     )
+
+
+async def _enrich_section_batch(
+    client: genai.Client,
+    deck_title: str,
+    batch_items: list[tuple[int, StudySection, str]],
+) -> list[_EnrichedSectionItem]:
+    """Enrich 1-3 chapters from their real page excerpts using small fast Gemini calls."""
+    blocks: list[str] = []
+    for sec_idx, sec, excerpt in batch_items:
+        pages_lbl = f" (PDF pages {sec.page_start}-{sec.page_end})" if sec.page_start else ""
+        blocks.append(
+            f"=== Section {sec_idx}: {sec.title}{pages_lbl} ===\n"
+            f"Current summary: {sec.explanation}\n"
+            f"Actual chapter text:\n{excerpt}"
+        )
+
+    prompt = (
+        f'You are enriching study notes for "{deck_title}". '
+        "For each numbered section below, write a clear, friendly 2-4 sentence explanation and 2-4 crisp exam-worthy "
+        "key_points grounded strictly in that section's actual chapter text. Return matching section_index values."
+    )
+    contents: list[object] = [prompt, "\n\n".join(blocks)]
+    models = _candidate_models()
+    for model in models[:3]:
+        try:
+            cfg_kwargs: dict[str, object] = {
+                "response_mime_type": "application/json",
+                "response_schema": _SectionEnrichmentBatch,
+                "temperature": 0.3,
+            }
+            thinking_cfg = _thinking_config_for(model)
+            if thinking_cfg is not None:
+                cfg_kwargs["thinking_config"] = thinking_cfg
+            resp = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                ),
+                timeout=20.0,
+            )
+            if resp and resp.text:
+                parsed = _SectionEnrichmentBatch.model_validate_json(resp.text)
+                if parsed.sections:
+                    return parsed.sections
+        except Exception as exc:
+            logger.warning("Background chapter enrichment failed (%s): %s", model, exc)
+    return []
+
+
+async def enrich_deck_sections_in_background(
+    deck: StudyDeck,
+    user_id: str,
+    store,
+) -> int:
+    """Phase 2 of Progressive Ingestion: enrich Parts 2..N in small parallel batches after deck returns."""
+    if (
+        deck.extraction_mode != "progressive_text"
+        or len(deck.sections) < 2
+        or not deck.source_text
+        or not settings.gemini_api_key
+        or settings.gemini_api_key.startswith("your_")
+    ):
+        return 0
+
+    t0 = time.monotonic()
+    pages = _parse_page_map(deck.source_text)
+    if not pages:
+        return 0
+
+    # Prepare chapter slices for Parts 2..N (Part 1 already had full opening text in Phase 1)
+    candidates: list[tuple[int, StudySection, str]] = []
+    per_sec_cap = max(2_500, ENRICH_BATCH_MAX_CHARS // ENRICH_BATCH_SIZE)
+    for sec_idx, sec in enumerate(deck.sections[1:], start=2):
+        excerpt = _extract_pages_excerpt(pages, sec.page_start, sec.page_end, per_sec_cap)
+        if len(excerpt) >= 160:
+            candidates.append((sec_idx, sec, excerpt))
+
+    if not candidates:
+        return 0
+
+    batches = [
+        candidates[i : i + ENRICH_BATCH_SIZE]
+        for i in range(0, len(candidates), ENRICH_BATCH_SIZE)
+    ]
+    client = genai.Client(api_key=settings.gemini_api_key)
+    sem = asyncio.Semaphore(2)
+
+    async def _run_batch(batch: list[tuple[int, StudySection, str]]) -> list[_EnrichedSectionItem]:
+        async with sem:
+            return await _enrich_section_batch(client, deck.title, batch)
+
+    try:
+        results = await asyncio.gather(*(_run_batch(b) for b in batches), return_exceptions=True)
+    except Exception:
+        return 0
+
+    updates: dict[int, tuple[str, list[str]]] = {}
+    for res in results:
+        if isinstance(res, Exception):
+            continue
+        for item in res:
+            expl = (item.explanation or "").strip()
+            kps = [k.strip() for k in (item.key_points or []) if k and k.strip()][:5]
+            if item.section_index >= 2 and expl:
+                updates[item.section_index] = (expl, kps)
+
+    if not updates:
+        return 0
+
+    updated_count = await asyncio.to_thread(
+        store.update_enriched_sections, deck.deck_id, user_id, updates
+    )
+    logger.info(
+        "Background chapter enrichment done: deck=%s updated=%d/%d batches=%d in %.2fs",
+        deck.deck_id,
+        updated_count,
+        len(candidates),
+        len(batches),
+        time.monotonic() - t0,
+    )
+    return updated_count
 
 
 async def build_study_deck_from_image(
